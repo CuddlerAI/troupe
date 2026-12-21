@@ -1,0 +1,10 @@
+{
+  "plugins": ["react", "typescript"],
+  "categories": { "correctness": "off" },
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "error",
+    "typescript/no-floating-promises": "error",
+    "typescript/no-explicit-any": "error"
+  }
+}

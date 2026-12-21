@@ -1,0 +1,92 @@
+{
+  "SessionStart": {
+    "session_id": "@session",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "SessionStart",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "source": "startup"
+  },
+  "UserPromptSubmit": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "UserPromptSubmit",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "prompt": "Fixture request"
+  },
+  "Stop": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "Stop",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "stop_hook_active": false,
+    "last_assistant_message": "Fixture reply"
+  },
+  "PreToolUse": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo fixture"
+    },
+    "tool_use_id": "tool_fixture"
+  },
+  "PermissionRequest": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "PermissionRequest",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo fixture",
+      "description": "Fixture command"
+    }
+  },
+  "Interrupt": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "Interrupt",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default"
+  },
+  "PostToolUse": {
+    "session_id": "@session",
+    "turn_id": "10000000-0000-4000-8000-000000000001",
+    "transcript_path": "@transcript",
+    "cwd": "@cwd",
+    "hook_event_name": "PostToolUse",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "tool_name": "request_user_input_async",
+    "tool_input": {
+      "questions": [
+        {
+          "title": "fixture",
+          "options": [
+            "fixture",
+            "fixture"
+          ]
+        }
+      ]
+    },
+    "tool_response": "{\"result\":\"fixture\"}",
+    "tool_use_id": "tool_fixture"
+  }
+}

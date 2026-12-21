@@ -1,0 +1,309 @@
+use super::*;
+use crate::config::{Catalog, primary_repository};
+use crate::prepare::DirectoryResponse;
+use troupe_contract::config::ProjectConfig;
+
+fn archived_sessions(
+    state: &State,
+    catalog: &Catalog,
+    id: &ProjectId,
+) -> Result<Vec<(SessionId, ShortId)>, Fault> {
+    let managers: Vec<_> = catalog
+        .project_managers(id)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    let mut query = state.store.db.prepare(
+        "SELECT s.value FROM runtime_entities s LEFT JOIN session_locations l ON l.id=s.id
+         WHERE s.kind='session' AND (l.project=?1 OR json_extract(s.value,'$.managerId') IN
+            (SELECT value FROM json_each(?2))) ORDER BY s.id",
+    )?;
+    let mut sessions = Vec::new();
+    for row in query.query_map(params![id.0, json!(managers).to_string()], |r| {
+        r.get::<_, String>(0)
+    })? {
+        let session: Session = serde_json::from_str(&row?).map_err(anyhow::Error::from)?;
+        if !matches!(session.phase, SessionPhase::Archived) {
+            return Err(Fault::invalid(format!(
+                "Project has an unarchived Session '{}'. Archive all tasks before closing or removing the Project.",
+                session.name
+            )));
+        }
+        sessions.push((session.id, session.manager_short_id));
+    }
+    Ok(sessions)
+}
+
+pub(super) async fn set_closed(
+    state: &Shared,
+    id: &ProjectId,
+    closed: bool,
+) -> Result<Value, Fault> {
+    let inventory = state.borrow().inventory_lock.clone();
+    let _guard = inventory.lock().await;
+    let (project, shells) = {
+        let mut s = state.borrow_mut();
+        let catalog = Catalog::read(&s.config)?;
+        catalog.project(&id.0)?;
+        catalog.validate()?;
+        let shells = if closed {
+            archived_sessions(&s, &catalog, id)?;
+            project_terminals::list(&s.store.db, id)?
+        } else {
+            Vec::new()
+        };
+        s.publish_config_with(catalog, |tx| {
+            if closed {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_closed(project_id,closed_at) VALUES(?,unixepoch())",
+                    [&id.0],
+                )?;
+                project_terminals::remove(tx, &shells)?;
+            } else {
+                tx.execute("DELETE FROM project_closed WHERE project_id=?", [&id.0])?;
+            }
+            Ok(())
+        })?;
+        if closed {
+            s.stop_project_metrics(id);
+        }
+        (s.accepted.project(&id.0)?, shells)
+    };
+    project_terminals::stop_all(&shells).await;
+    Ok(json!(project))
+}
+
+pub(super) async fn delete(state: &Shared, id: &ProjectId) -> Result<Value, Fault> {
+    let sessions = {
+        let s = state.borrow();
+        let mut catalog = Catalog::read(&s.config)?;
+        catalog.project(&id.0)?;
+        let sessions = archived_sessions(&s, &catalog, id)?;
+        catalog.prepare_project_delete(&id.0)?;
+        sessions
+    };
+    plugins::cleanup_project(state, id).await?;
+    for (session_id, short) in sessions {
+        delete_archived_session(state, &session_id, &short).await?;
+    }
+    let inventory = state.borrow().inventory_lock.clone();
+    let _guard = inventory.lock().await;
+    let shells = {
+        let mut s = state.borrow_mut();
+        let mut catalog = Catalog::read(&s.config)?;
+        let shells = project_terminals::list(&s.store.db, id)?;
+        let commit = catalog.delete_project(&id.0)?;
+        s.publish_config_with(catalog, |tx| project_terminals::remove(tx, &shells))
+            .map_err(|error| commit.revert(error))?;
+        s.stop_project_metrics(id);
+        shells
+    };
+    project_terminals::stop_all(&shells).await;
+    Ok(Value::Null)
+}
+
+fn browser_core(state: &State, machine_id: &MachineId) -> Result<String, Fault> {
+    if state.control_machine.as_ref() != Some(machine_id) {
+        let machine = state
+            .store
+            .machines()?
+            .into_iter()
+            .find(|machine| machine.id == *machine_id)
+            .ok_or_else(|| Fault::invalid(format!("Machine {} is not registered", machine_id.0)))?;
+        if !matches!(machine.connection, Connection::Online) {
+            return Err(Fault::invalid(format!(
+                "Machine {} is disconnected",
+                machine_id.0
+            )));
+        }
+    }
+    Ok(identity(state, machine_id)
+        .with_context(|| format!("Machine {} is disconnected", machine_id.0))?)
+}
+
+async fn directory_command<T: DeserializeOwned>(
+    state: &Shared,
+    machine_id: &MachineId,
+    core: &str,
+    argv: &[&str],
+) -> Result<T, Fault> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let local = state
+        .borrow()
+        .control_machine
+        .as_ref()
+        .is_some_and(|id| id == machine_id || id.0.strip_prefix("machine:") == Some(core));
+    let on = (!local).then_some(core);
+    let offline = || format!("Machine {} is disconnected", machine_id.0);
+    let mut peer = Peer::bounded(TIMEOUT).await.with_context(offline)?;
+    let output = peer
+        .call(
+            "machine.exec",
+            json!({"on":on, "argv":argv, "timeout":TIMEOUT.as_secs()}),
+        )
+        .await
+        .with_context(offline)?;
+    let output = exec_output(output)?;
+    Ok(serde_json::from_str(&output).context("Invalid directory command result")?)
+}
+
+async fn browser_command<T: DeserializeOwned>(
+    state: &Shared,
+    machine_id: &MachineId,
+    argv: &[&str],
+) -> Result<T, Fault> {
+    let core = browser_core(&state.borrow(), machine_id)?;
+    match directory_command(state, machine_id, &core, argv).await? {
+        DirectoryResponse::Success(value) => Ok(value),
+        DirectoryResponse::Invalid { invalid_input } => Err(Fault::invalid(invalid_input)),
+    }
+}
+
+pub(super) async fn list_directories(
+    state: &Shared,
+    input: ListDirectoriesParams,
+) -> Result<DirectoryListResult, Fault> {
+    let mut argv = vec!["trp", "list-directories"];
+    if let Some(path) = input.path.as_deref() {
+        if path.chars().any(char::is_control) {
+            return Err(Fault::invalid(
+                "Directory path cannot contain control characters".into(),
+            ));
+        }
+        argv.push(path);
+    }
+    browser_command(state, &input.machine_id, &argv).await
+}
+
+pub(super) async fn create_directory(
+    state: &Shared,
+    input: CreateDirectoryParams,
+) -> Result<DirectoryEntry, Fault> {
+    crate::prepare::validate_create_directory(&input.parent_path, &input.name)
+        .map_err(|error| Fault::invalid(error.to_string()))?;
+    let argv = ["trp", "create-directory", &input.parent_path, &input.name];
+    browser_command(state, &input.machine_id, &argv).await
+}
+
+pub(super) async fn probe(
+    state: &Shared,
+    input: ProbeDirectoryParams,
+) -> Result<DirectoryProbeResult, Fault> {
+    if input.path.trim().is_empty() || input.path.chars().any(char::is_control) {
+        return Err(Fault::invalid(
+            "Directory path cannot be empty or contain control characters".into(),
+        ));
+    }
+    let offline = || format!("Machine {} is disconnected", input.machine_id.0);
+    let core = {
+        let state = state.borrow();
+        if state.store.machines()?.iter().any(|machine| {
+            machine.id == input.machine_id && matches!(machine.connection, Connection::Offline)
+        }) {
+            return Err(Fault::invalid(offline()));
+        }
+        identity(&state, &input.machine_id).with_context(offline)?
+    };
+    let argv = ["trp", "probe-directory", &input.path, "probe"];
+    let probed: crate::prepare::DirectoryProbe =
+        directory_command(state, &input.machine_id, &core, &argv).await?;
+    crate::db::record_directory_kind(
+        &state.borrow().store.db,
+        &core,
+        Path::new(&input.path),
+        probed.kind,
+    )?;
+    let kind = probed.kind.existing();
+    Ok(DirectoryProbeResult {
+        exists: kind.is_some(),
+        kind,
+        branch: probed.branch,
+    })
+}
+
+pub(in crate::control) async fn ensure_board_directory(
+    state: &Shared,
+    project: &ProjectId,
+) -> Result<()> {
+    let input = {
+        let state = state.borrow();
+        let Ok(project) = state.accepted.project(&project.0) else {
+            return Ok(());
+        };
+        let Some(repo) = primary_repository(&project.config) else {
+            return Ok(());
+        };
+        let Some(core) = crate::db::machine_core(&state.store.db, &repo.machine_id)? else {
+            return Ok(());
+        };
+        if crate::db::cached_directory_kind(&state.store.db, &core, Path::new(&repo.path))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        ProbeDirectoryParams {
+            machine_id: repo.machine_id.clone(),
+            path: repo.path.clone(),
+        }
+    };
+    let result = probe(state, input)
+        .await
+        .map_err(|fault| anyhow::anyhow!(fault.message))?;
+    if result.exists {
+        state
+            .borrow_mut()
+            .read_config()
+            .map_err(|fault| anyhow::anyhow!(fault.message))?;
+    }
+    Ok(())
+}
+
+pub(in crate::control) async fn probe_project_change(
+    state: &Shared,
+    method: &str,
+    req: &Value,
+) -> Result<(), Fault> {
+    let (id, config): (Option<ProjectId>, ProjectConfig) = if method == "project.update" {
+        let update: Update<ProjectId, ProjectConfig> = super::super::params(req)?;
+        (Some(update.id), update.config)
+    } else {
+        (None, super::super::params(req)?)
+    };
+    let Some(repo) = primary_repository(&config) else {
+        return Ok(());
+    };
+    if repo.path.trim().is_empty() || repo.path.chars().any(char::is_control) {
+        return Err(Fault::invalid(
+            "Directory path cannot be empty or contain control characters".into(),
+        ));
+    }
+    {
+        let state = state.borrow();
+        let Some(core) = crate::db::machine_core(&state.store.db, &repo.machine_id)? else {
+            return Ok(());
+        };
+        let changed = id
+            .and_then(|id| state.accepted.project(&id.0).ok())
+            .is_some_and(|old| {
+                primary_repository(&old.config)
+                    .is_none_or(|prev| prev.machine_id != repo.machine_id || prev.path != repo.path)
+            });
+        if !changed
+            && crate::db::cached_directory_kind(&state.store.db, &core, Path::new(&repo.path))?
+                .is_some()
+        {
+            return Ok(());
+        }
+    }
+    let input = ProbeDirectoryParams {
+        machine_id: repo.machine_id.clone(),
+        path: repo.path.clone(),
+    };
+    if let Err(fault) = probe(state, input).await {
+        eprintln!(
+            "Directory probe failed while saving Project: {}",
+            fault.message
+        );
+    }
+    Ok(())
+}

@@ -1,0 +1,158 @@
+name: Release Troupe
+
+on:
+  push:
+    tags: ['v*', 'trp-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      identity: ${{ steps.release.outputs.identity }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts
+      - run: node scripts/contract-version.mjs
+      - name: Check the tag, workspace version and client version
+        id: release
+        run: |
+          tag=$GITHUB_REF_NAME
+          if [[ $GITHUB_REF_TYPE != tag ]]; then
+            tag="v$(node scripts/check-version-sync.mjs)"
+          fi
+          sha=$(git rev-parse HEAD)
+          identity=$(node scripts/build-release-manifest.mjs --identity "$tag" "${sha:0:12}")
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      RELEASE: ${{ needs.prepare.outputs.identity }}
+      TROUPE_BUILD_CHANNEL: ${{ fromJSON(needs.prepare.outputs.identity).channel }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install target and native C compiler
+        run: |
+          rustup target add "$TARGET"
+          if [[ $TARGET == *-musl ]]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+            cc_var="CC_${TARGET//-/_}"
+            echo "$cc_var=musl-gcc" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/setup-node@v7
+        if: runner.os == 'macOS'
+        with:
+          node-version-file: .nvmrc
+      - name: Build and validate native assets
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then
+            ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
+            npm run package:mac -w @troupe/client
+            dmg="Troupe-$(jq -r .version <<< "$RELEASE")-darwin-$(node -p process.arch).dmg"
+            cp "client/release/$dmg" target/trp-bin/
+            cp client/release/SHA256SUMS "target/trp-bin/$dmg.sha256"
+          else
+            bash scripts/build-trp.sh "$TARGET"
+            binary="target/trp-bin/trp-$TARGET"
+            if readelf -lW "$binary" | grep -q INTERP || readelf -dW "$binary" | grep -q NEEDED; then
+              echo "$TARGET must be statically linked; check the configured Rust linker" >&2
+              exit 1
+            fi
+          fi
+          cd target/trp-bin || exit 1
+          ./trp-"$TARGET" --build-info | jq -e --arg sha "$(git rev-parse HEAD | cut -c1-12)" --argjson release "$RELEASE" \
+            '.buildCommit == $sha and .buildChannel == $release.channel and
+             .controlVersion == $release.version and .contractVersion == $release.contractVersion'
+          shasum -a 256 "trp-$TARGET" > "trp-$TARGET.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trp-${{ matrix.target }}
+          path: target/trp-bin/
+          if-no-files-found: error
+
+  checksums:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: trp-*
+          merge-multiple: true
+      - name: Verify six native checksums and generate the update manifest
+        env:
+          TAG: ${{ fromJSON(needs.prepare.outputs.identity).tag }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          notes=$(git log -1 --format=%s)
+          node scripts/build-release-manifest.mjs dist "$TAG" "${sha:0:12}" "$(date -u +%FT%TZ)" "$notes"
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: |
+            dist/SHA256SUMS
+            dist/release-manifest.json
+            dist/Troupe-*.dmg
+            dist/trp-*
+            !dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: checksums
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Publish the desktop installers and trp together
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --strict --check SHA256SUMS
+          jq -e --arg tag "$GITHUB_REF_NAME" '.tag == $tag' release-manifest.json
+          flags=()
+          if [[ $GITHUB_REF_NAME == trp-* ]]; then
+            flags+=(--latest=false)
+          elif [[ $(jq -r .channel release-manifest.json) != stable ]]; then
+            flags+=(--prerelease)
+          fi
+          mapfile -t assets < <(awk '{print $2}' SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes="$(jq -r .notes release-manifest.json)" "${flags[@]}" \
+            SHA256SUMS release-manifest.json "${assets[@]}"

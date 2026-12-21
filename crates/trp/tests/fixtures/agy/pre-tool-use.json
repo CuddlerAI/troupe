@@ -1,0 +1,22 @@
+{
+  "artifactDirectoryPath": "/fixture/artifacts",
+  "conversationId": "session",
+  "cwd": "/fixture",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Request",
+  "modelName": "gemini-3.8-flash-medium",
+  "stepIdx": 4,
+  "toolCall": {
+    "args": {
+      "CommandLine": "echo fixture",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Run the fixture"
+    },
+    "id": "tool",
+    "name": "run_command"
+  },
+  "transcriptPath": "/fixture/transcript.jsonl",
+  "workspacePaths": [
+    "/fixture"
+  ]
+}

@@ -1,0 +1,107 @@
+.sidebar-update {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  color: var(--blue);
+}
+.sidebar-update:hover { background: var(--sidebar-accent); }
+.sidebar-update[data-status="available"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--blue);
+  box-shadow: 0 0 0 2px var(--sidebar);
+}
+.sidebar-update[data-status="downloading"] svg { animation: update-spin 1s linear infinite; }
+.sidebar-update[data-status="downloaded"] { color: var(--green-foreground); background: var(--green-soft); }
+@keyframes update-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-update[data-status="downloading"] svg { animation: none; }
+}
+
+.settings-updates {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 9px 8px;
+  font-size: var(--text-sm);
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.settings-updates [role="status"] { color: var(--green-foreground); }
+.settings-updates [role="alert"], .desktop-update-dialog [role="alert"] { color: var(--red); }
+.update-versions { margin: 0; display: grid; gap: 4px; color: var(--muted-foreground); }
+.update-versions div, .update-release, .update-progress div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.update-versions dt, .update-release time { flex: none; }
+.update-versions dd { margin: 0; text-align: right; color: var(--foreground); }
+.update-versions dd, .update-progress span span, .update-progress strong { font-family: var(--font-mono); }
+
+dialog.desktop-update-dialog {
+  max-width: 490px;
+  -webkit-app-region: no-drag;
+  overflow-wrap: anywhere;
+  font-size: var(--text-base);
+}
+.desktop-update-dialog h2 { font-size: var(--text-lg); font-weight: 600; margin: 0; }
+.desktop-update-dialog .update-close { width: 26px; height: 26px; padding: 0; }
+.update-release strong { font-size: var(--text-xl); font-weight: 600; }
+.update-release time { color: var(--muted-foreground); font-size: var(--text-sm); }
+.update-notes {
+  flex: none;
+  max-height: 22vh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.update-notes h3 { margin: 0 0 8px; font-size: var(--text-base); font-weight: 600; }
+.desktop-update-dialog p { margin: 0; }
+.update-notes p { white-space: pre-wrap; color: var(--muted-foreground); line-height: 1.55; }
+.update-progress progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin-top: 8px;
+  appearance: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.update-progress progress::-webkit-progress-bar { background: var(--accent); }
+.update-progress progress::-webkit-progress-value { background: var(--blue); }
+.update-ready { line-height: 1.55; }
+.update-ready strong { display: flex; align-items: center; gap: 4px; color: var(--green-foreground); margin-bottom: 4px; }
+.desktop-update-dialog .modal-foot { flex-wrap: wrap; }
+.desktop-update-dialog .modal-foot .btn-ghost { margin-right: auto; padding-inline: 0; }
+
+.required-update {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-base);
+  overflow-wrap: anywhere;
+}
+.required-update p { margin: 0; }
+.required-update p strong { font-family: var(--font-mono); }
+.required-update [role="alert"] { color: var(--red); }
+.required-update-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.required-update-actions .btn-ghost { margin-right: auto; padding-inline: 0; }
+.required-update-actions .btn-primary { max-width: 100%; height: auto; min-height: 30px; white-space: normal; }

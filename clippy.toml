@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Return an ExitCode from main so that stack values are dropped." },
+    { path = "std::thread::sleep", reason = "Use tokio::time::sleep(...).await in asynchronous code to keep the executor responsive." },
+]

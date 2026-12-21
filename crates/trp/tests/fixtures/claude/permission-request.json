@@ -1,0 +1,17 @@
+{
+  "session_id": "session",
+  "transcript_path": "/fixture/transcript.jsonl",
+  "cwd": "/fixture",
+  "scratchpad_dir": "/fixture/scratch",
+  "prompt_id": "prompt",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo fixture",
+    "description": "Run the fixture"
+  }
+}

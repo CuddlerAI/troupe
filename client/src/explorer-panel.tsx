@@ -1,0 +1,286 @@
+import { useCallback, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ContextMenu } from "./context-menu";
+import type { ControlClient } from "./control-client";
+import { ExplorerStore } from "./explorer-store";
+import type { ExplorerContentMatch, ExplorerEntryKind, ExplorerRoot, Machine } from "./generated/contract";
+import { machineLabel } from "./machine-label";
+import type { Notify } from "./toast-stack";
+
+type State = ReturnType<ExplorerStore["getSnapshot"]>;
+interface ExplorerPanelProps {
+  rpc: Pick<ControlClient, "call">;
+  sessionId: string;
+  machines?: Machine[];
+  controlMachineId?: string | null;
+  onMention?(path: string): void;
+  onNotify: Notify;
+}
+
+const icons = {
+  collapse: "m2 3 2 2-2 2m0 2 2 2-2 2M7 5h7M7 11h7",
+  refresh: "M14 2v4h-4M2 14v-4h4M13.7 6a6 6 0 0 0-10.9-1M2.3 10a6 6 0 0 0 10.9 1",
+  more: "M2.5 8h.8M7.6 8h.8M12.7 8h.8",
+  filter: "M1 3h14M3.5 8h9M6.5 13h3",
+  clear: "m4 4 8 8M12 4l-8 8",
+  folder: "M1.5 4a1 1 0 0 1 1-1H6l1.5 2h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z",
+  file: "M4 1.5h5l3.5 3.5v8.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1ZM8.5 2v4h3.5M5.5 8.5h4.5M5.5 11h4.5",
+  symlink: "M7 4.5 9 2.5a3.2 3.2 0 0 1 4.5 4.5L11 9.5M9 11.5l-2 2A3.2 3.2 0 0 1 2.5 9L5 6.5M5.5 10.5l5-5",
+  chevron: "m6 4 4 4-4 4",
+  back: "M13.5 8h-11m4.5-4.5L2.5 8l4.5 4.5",
+  copy: "M6 6h7v8H6zM3 10V2h7",
+};
+
+function Icon({ name }: { name: keyof typeof icons }) {
+  return <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={name === "more" ? 2.4 : 1.4}
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={icons[name]} /></svg>;
+}
+
+function EntryIcon({ kind }: { kind: ExplorerEntryKind }) {
+  return <Icon name={kind === "directory" ? "folder" : kind} />;
+}
+
+function Notice({ children }: { children: ReactNode }) {
+  return <p className="explorer-notice" role="status">{children}</p>;
+}
+
+function Failure({ message, retry }: { message: string; retry(): void }) {
+  return <div className="explorer-error" role="alert"><span>{message}</span>
+    <button type="button" className="btn btn-xs" onClick={retry}>Retry</button></div>;
+}
+
+export async function copyPath(path: string, onNotify: Notify) {
+  try {
+    await navigator.clipboard.writeText(path);
+    onNotify("Path copied.", "success");
+  } catch {
+    onNotify("Clipboard unavailable. Copy the path manually.", "error", path);
+  }
+}
+
+function rootMachineName(
+  root: ExplorerRoot,
+  machines?: Machine[],
+  controlMachineId: string | null = null,
+): string | null {
+  if (!machines || !root.machineId) return null;
+  return machineLabel(machines, controlMachineId, root.machineId);
+}
+
+function formatRootLabel(
+  root: ExplorerRoot,
+  machines?: Machine[],
+  controlMachineId: string | null = null,
+): string {
+  const name = root.label + (root.kind === "project" ? " (Project)" : "");
+  const machine = rootMachineName(root, machines, controlMachineId);
+  const parts = [name, machine, root.branch].filter(Boolean).join(" · ");
+  return root.available ? parts : `${parts} (Offline)`;
+}
+
+function Toolbar({ state, store, root, machines, controlMachineId, onNotify }: {
+  state: State; store: ExplorerStore; root?: ExplorerRoot; machines?: Machine[]; controlMachineId?: string | null; onNotify: Notify;
+}) {
+  const [menu, setMenu] = useState<{ trigger: HTMLButtonElement; x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  return <header className="explorer-header">
+    {root && state.roots.length > 1
+      ? <select aria-label="Root directory" title={root.path} className="explorer-root"
+          data-offline={!root.available || undefined} value={root.id}
+          onChange={event => store.selectRoot(event.currentTarget.value)}>
+          {state.roots.map(item => <option key={item.id} value={item.id} disabled={!item.available}
+            data-offline={!item.available || undefined}>
+            {formatRootLabel(item, machines, controlMachineId)}
+          </option>)}
+        </select>
+      : <strong className="explorer-root" data-offline={root && !root.available ? true : undefined} title={root?.path}>
+          {root ? formatRootLabel(root, machines, controlMachineId) : "Explorer"}
+        </strong>}
+    <div className="explorer-actions">
+      <button type="button" aria-label="Collapse all" title="Collapse all" disabled={!state.expanded.size}
+        onClick={() => store.collapseAll()}><Icon name="collapse" /></button>
+      <button type="button" aria-label="Refresh" title="Refresh" onClick={() => store.refresh()}><Icon name="refresh" /></button>
+      <button type="button" aria-label="More" title="More" aria-haspopup="menu" aria-expanded={!!menu}
+        onClick={event => {
+          if (menu) return closeMenu();
+          const trigger = event.currentTarget;
+          const { right, bottom } = trigger.getBoundingClientRect();
+          setMenu({ trigger, x: right, y: bottom });
+        }}><Icon name="more" /></button>
+    </div>
+    {menu && <ContextMenu {...menu} toggleTrigger label="Explorer options" onClose={closeMenu} items={[
+      { id: "hidden", label: state.showHidden ? "Hide hidden files" : "Show hidden files", disabled: !root, onSelect: () => store.toggleHidden() },
+      { id: "copy", label: "Copy root path", disabled: !root, onSelect: () => root && copyPath(root.path, onNotify) },
+    ]} />}
+  </header>;
+}
+
+function SearchBox({ state, store }: { state: State; store: ExplorerStore }) {
+  const placeholder = state.mode === "names" ? "Find files" : "Search in files";
+  return <div className="explorer-controls">
+    <div className="explorer-modes" role="group" aria-label="Search mode">
+      {(["names", "contents"] as const).map(mode => <button type="button" key={mode} aria-pressed={state.mode === mode}
+        onClick={() => store.setMode(mode)}>{mode === "names" ? "Names" : "Contents"}</button>)}
+    </div>
+    <div className="explorer-search"><Icon name="filter" />
+      <input aria-label={placeholder} placeholder={placeholder} value={state.query} spellCheck={false}
+        onChange={event => store.setQuery(event.currentTarget.value)} />
+      {state.query && <button type="button" aria-label="Clear search" title="Clear search" onClick={() => store.setQuery("")}><Icon name="clear" /></button>}
+    </div>
+  </div>;
+}
+
+function revealRow(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function Directory({ path, state, store, depth = 0 }: { path: string; state: State; store: ExplorerStore; depth?: number }) {
+  const resource = state.directories.get(path);
+  if (resource?.error) return <Failure message={resource.error} retry={() => store.retryDirectory(path)} />;
+  if (!resource?.data) return <Notice>Loading directory…</Notice>;
+  const { entries, truncated } = resource.data;
+  const visible = entries.filter(entry => state.showHidden || !entry.hidden);
+  return <ul className="explorer-list" aria-label={path || "Root entries"}>
+    {visible.map(entry => {
+      const directory = entry.kind === "directory";
+      const open = directory && state.expanded.has(entry.path);
+      return <li key={entry.path}>
+        <button type="button" className="explorer-entry" title={entry.path} aria-label={entry.path}
+          aria-expanded={directory ? open : undefined} ref={entry.path === state.revealedPath ? revealRow : undefined}
+          style={{ paddingInlineStart: 4 + Math.min(depth, 6) * 10 }}
+          onClick={() => directory ? store.toggleDirectory(entry.path) : store.openFile(entry.path)}>
+          <span className="explorer-disclosure" data-open={open}>{directory && <Icon name="chevron" />}</span>
+          <EntryIcon kind={entry.kind} /><span className="explorer-ellipsis">{entry.name}</span>
+        </button>
+        {open && <Directory path={entry.path} depth={depth + 1} state={state} store={store} />}
+      </li>;
+    })}
+    {!visible.length && <li><Notice>{entries.length ? "No visible entries." : "Empty directory."}</Notice></li>}
+    {truncated && <li><Notice>Directory listing truncated.</Notice></li>}
+  </ul>;
+}
+
+function HighlightedLine({ matches, query }: { matches: ExplorerContentMatch[]; query: string }) {
+  const characters = Array.from(matches[0].text);
+  const needleLength = query.toLowerCase().length;
+  const parts: ReactNode[] = [];
+  let end = 0;
+  for (const { column } of matches) {
+    const start = column - 1;
+    if (start < end || start >= characters.length) continue;
+    parts.push(characters.slice(end, start).join(""));
+    end = start;
+    let length = 0;
+    while (length < needleLength && end < characters.length) length += characters[end++].toLowerCase().length;
+    parts.push(<mark key={start}>{characters.slice(start, end).join("")}</mark>);
+  }
+  const beyondSnippet = matches.some(hit => hit.column > characters.length);
+  return <>{parts}{characters.slice(end).join("")}{beyondSnippet && <> … <mark>{query}</mark></>}</>;
+}
+
+function ContentMatches({ matches, query, store }: { matches: ExplorerContentMatch[]; query: string; store: ExplorerStore }) {
+  const groups = new Map<string, Map<number, ExplorerContentMatch[]>>();
+  for (const match of matches) {
+    const lines = groups.get(match.path) ?? new Map<number, ExplorerContentMatch[]>();
+    const sameLine = lines.get(match.line) ?? [];
+    sameLine.push(match);
+    lines.set(match.line, sameLine);
+    groups.set(match.path, lines);
+  }
+  return <>{Array.from(groups, ([path, lines]) => <section className="explorer-group" key={path} aria-label={path}>
+    <h3 title={path}><Icon name="file" /><span className="explorer-ellipsis">{path}</span></h3>
+    {Array.from(lines, ([line, hits]) => <button type="button" key={line} className="explorer-match" title={hits[0].text}
+      aria-label={`${path}, line ${line}`} onClick={() => store.openFile(path, line)}>
+      <span className="explorer-line-number">{line}</span><span className="explorer-snippet"><HighlightedLine matches={hits} query={query} /></span>
+    </button>)}
+  </section>)}</>;
+}
+
+function Results({ state, store }: { state: State; store: ExplorerStore }) {
+  if (!state.query.trim()) return state.mode === "names" ? <Directory path="" state={state} store={store} /> : <Notice>Type to search file contents.</Notice>;
+  if (state.search.error) return <Failure message={state.search.error} retry={() => store.refresh()} />;
+  const results = state.search.data;
+  if (!results || state.search.loading) return <Notice>Searching…</Notice>;
+  return <>
+    {results.files.map(file => <button type="button" className="explorer-name-result" key={file.path} aria-label={file.path} title={file.path}
+      onClick={() => file.kind === "directory" ? store.revealDirectory(file.path) : store.openFile(file.path)}>
+      <EntryIcon kind={file.kind} /><span><strong className="explorer-ellipsis">{file.path.split("/").pop()}</strong><small className="explorer-ellipsis">{file.path}</small></span>
+    </button>)}
+    {results.matches.length > 0 && <ContentMatches matches={results.matches} query={results.query} store={store} />}
+    {!results.matches.length && !results.files.length && <Notice>No matches found.</Notice>}
+    {results.truncated && <Notice>Search results truncated.</Notice>}
+  </>;
+}
+
+function centerLine(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "center", inline: "nearest" });
+}
+
+function fitsNarrowPreview(line: string) {
+  return line.length <= 16 && line.replaceAll("\t", "    ").length <= 16;
+}
+
+function SourceLines({ content, selected }: { content: string; selected?: number }) {
+  const lines = useMemo(() => content.split(/\r?\n/), [content]);
+  const grouped = lines.length > 2000;
+  const rows: ReactNode[] = [];
+  for (let start = 0; start < lines.length;) {
+    const first = start + 1;
+    const current = first === selected;
+    let end = start + 1;
+    if (grouped && !current && fitsNarrowPreview(lines[start])) {
+      while (end < lines.length && end - start < 128 && end + 1 !== selected && fitsNarrowPreview(lines[end])) end++;
+    }
+    const chunk = lines.slice(start, end);
+    rows.push(<div className="explorer-source-line" key={first} data-line={first}
+      ref={current ? centerLine : undefined} aria-current={current ? "location" : undefined}>
+      <span className="explorer-line-number" aria-hidden="true">{chunk.map((_, i) => first + i).join("\n")}</span>
+      <code>{chunk.join("\n")}</code>
+    </div>);
+    start = end;
+  }
+  return <div className="explorer-source" aria-label="File contents" tabIndex={0} data-grouped={grouped}>{rows}</div>;
+}
+
+function Viewer({ preview, store, onMention, onNotify }: Pick<ExplorerPanelProps, "onMention" | "onNotify"> & {
+  preview: NonNullable<State["preview"]>; store: ExplorerStore;
+}) {
+  const { path, data, error, line } = preview;
+  const previewBytes = useMemo(() => data?.truncated && !data.binary ? new TextEncoder().encode(data.content).length : null, [data]);
+  return <>
+    <div className="explorer-preview-header">
+      <button type="button" aria-label="Back" title="Back" onClick={() => store.back()}><Icon name="back" />Back</button>
+      <strong title={path} className="explorer-ellipsis explorer-preview-path">{path}</strong>
+      <button type="button" aria-label="Copy path" title="Copy path" onClick={() => void copyPath(path, onNotify)}><Icon name="copy" /><span>Copy path</span></button>
+      <button type="button" aria-label="@ Mention" title="@ Mention" disabled={!onMention} onClick={() => onMention?.(path)}>@ Mention</button>
+    </div>
+    {error ? <Failure message={error} retry={() => store.refresh()} />
+      : !data || preview.loading ? <Notice>Loading file…</Notice>
+      : data.binary ? <Notice>Binary file preview is not supported. ({data.sizeBytes.toLocaleString("en-US")} bytes)</Notice>
+      : <>
+        {previewBytes !== null && <Notice>Preview truncated to first {previewBytes.toLocaleString("en-US")} bytes.</Notice>}
+        {preview.lineOutsidePreview && <Notice>Line {line} is beyond the preview limit.</Notice>}
+        {!data.sizeBytes ? <Notice>Empty file</Notice>
+          : <SourceLines content={data.content} selected={preview.lineOutsidePreview ? undefined : line} />}
+      </>}
+  </>;
+}
+
+export function ExplorerPanel({ rpc, sessionId, machines, controlMachineId = null, onMention, onNotify }: ExplorerPanelProps) {
+  const store = useMemo(() => new ExplorerStore(rpc, sessionId), [rpc, sessionId]);
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const root = state.roots.find(item => item.id === state.rootId);
+  const offlineMachine = root && !root.available ? rootMachineName(root, machines, controlMachineId) : null;
+  let body: ReactNode;
+  if (state.rootsError) body = <Failure message={state.rootsError} retry={() => store.refresh()} />;
+  else if (!root) body = <Notice>{state.rootsLoading ? "Loading directories…" : "No directory is associated with this session."}</Notice>;
+  else if (!root.available) body = <Failure
+    message={offlineMachine ? `Machine ${offlineMachine} is offline.` : "The target Machine is offline."}
+    retry={() => store.refresh()} />;
+  else if (state.preview) body = <Viewer store={store} preview={state.preview} onMention={onMention} onNotify={onNotify} />;
+  else body = <><SearchBox store={store} state={state} /><div className="explorer-results"><Results state={state} store={store} /></div></>;
+  return <section className="stage-pane right-split explorer-panel" aria-label="Explorer panel">
+    <Toolbar key={JSON.stringify([sessionId, state.rootId])} store={store} state={state} root={root}
+      machines={machines} controlMachineId={controlMachineId} onNotify={onNotify} />
+    {body}
+  </section>;
+}

@@ -1,0 +1,93 @@
+dialog.folder-browser-dialog {
+  max-width: 620px;
+  height: min(540px, calc(100vh - var(--dialog-top-gap, 24px) - 24px));
+}
+.folder-browser-dialog .modal-head { gap: 8px; }
+.folder-browser-dialog .modal-head strong,
+.folder-browser-dialog .modal-foot .btn-primary span,
+.folder-list .badge,
+.folder-entry-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.folder-browser-dialog .modal-head strong { margin-right: auto; }
+.folder-browser-dialog .modal-head .btn,
+.folder-browser-dialog .modal-foot .btn:not(.btn-primary) { flex: none; }
+.folder-browser-dialog .modal-body { flex: 1; gap: 10px; }
+.folder-path-bar, .folder-tools, .folder-new-row, .folder-shortcuts, .folder-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.folder-path-bar {
+  border: 1px solid var(--input-border);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  padding: 3px;
+}
+.folder-path-bar:focus-within { border-color: var(--selected-border); }
+.folder-path-bar .input, .folder-new-row .input, .folder-crumbs { flex: 1; }
+.folder-path-bar .btn { flex: none; }
+.folder-path-bar .input { border: none; height: 26px; }
+.folder-shortcuts { flex-wrap: wrap; }
+.folder-crumbs {
+  overflow-x: auto;
+  scrollbar-width: thin;
+  color: var(--dim-foreground);
+  gap: 0;
+  font-size: var(--text-sm);
+}
+.folder-crumbs button, .folder-shortcuts .btn { flex: none; }
+.folder-crumbs button { overflow: hidden; text-overflow: ellipsis; padding: 3px 5px; border-radius: var(--radius-sm); white-space: nowrap; }
+.folder-crumbs button:last-child { color: var(--foreground); }
+.folder-crumbs button:hover { background: var(--secondary); }
+.folder-tools { justify-content: space-between; }
+.folder-tools .input { flex: 0 0 30%; font-size: var(--text-sm); height: 27px; }
+.folder-list {
+  flex: 1;
+  min-height: 80px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  background: var(--background);
+  border-radius: var(--radius-md);
+  padding: 4px;
+}
+.folder-list > div {
+  display: flex;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  gap: 8px;
+  color: var(--dim-foreground);
+}
+.folder-list > [role="alert"] { color: var(--red); height: auto; min-height: 100%; }
+.folder-list [role="option"] {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 7px 9px;
+  gap: 9px;
+  border-radius: var(--radius-sm);
+  color: var(--muted-foreground);
+  text-align: left;
+}
+.folder-list [role="option"]:hover { background: var(--card-elevated); }
+.folder-list [aria-selected="true"] { background: var(--secondary); box-shadow: inset 0 0 0 1px var(--selected-border); }
+.folder-entry-name { flex: 1; color: var(--foreground); }
+.folder-list .badge { max-width: 48%; display: block; }
+.folder-list .folder-git { background: var(--green-soft); color: var(--green-foreground); }
+.folder-browser-dialog .modal-foot .btn-ghost { margin-right: auto; }
+.folder-browser-dialog .modal-foot .btn-primary { max-width: 55%; }
+@media (max-width: 520px) {
+  .folder-browser-dialog :is(.modal-head, .modal-body, .modal-foot) { padding-inline: 10px; }
+  .folder-browser-dialog .modal-head .badge { display: none; }
+  .folder-tools { flex-direction: column; align-items: stretch; }
+  .folder-tools .input { flex: none; }
+  .folder-browser-dialog .modal-foot { flex-wrap: wrap; }
+  .folder-browser-dialog .modal-foot .btn-primary { flex: 1 0 100%; max-width: 100%; }
+  .folder-new-row .btn { flex: none; padding-inline: 6px; }
+}

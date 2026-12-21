@@ -1,0 +1,20 @@
+import type { Session, Snapshot } from "./generated/contract";
+
+export function isManagerStarting(session: Session) {
+  return session.phase !== "archived" && !session.managerTerminal
+    && session.managerState.kind === "unknown" && session.managerState.reason === "startup";
+}
+
+export function canDispatchToManager(session: Session) {
+  return isManagerStarting(session) || (!!session.managerTerminal && session.conversationState.kind !== "stopped");
+}
+
+export function projectSessions(snapshot: Snapshot, projectId: string) {
+  const managers = new Set(snapshot.managers.filter(manager => manager.projectId === projectId).map(manager => manager.id));
+  return snapshot.sessions.filter(session => managers.has(session.managerId));
+}
+
+export function closedManagerIds(snapshot: Snapshot) {
+  const closed = new Set(snapshot.projects.filter(project => project.closed).map(project => project.id));
+  return new Set(snapshot.managers.filter(manager => closed.has(manager.projectId)).map(manager => manager.id));
+}

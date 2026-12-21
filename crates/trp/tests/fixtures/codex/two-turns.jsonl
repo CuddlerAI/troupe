@@ -1,0 +1,4 @@
+{"ordinal":11,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First request"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]}}}
+{"ordinal":14,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First reply"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["unknown"]}}}
+{"ordinal":21,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Second request"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]}}}
+{"ordinal":24,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second reply"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["unknown"]}}}

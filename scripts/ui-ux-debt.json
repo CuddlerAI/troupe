@@ -1,0 +1,34 @@
+{
+  "text-icon": {},
+  "font-size": {},
+  "bare-dialog": {},
+  "native-dialog": {},
+  "reduced-motion": {},
+  "raw-color": {
+    "client/src/attachment-preview.css": 4,
+    "client/src/composer-queue.css": 1,
+    "client/src/control-connections.css": 3,
+    "client/src/model-combobox.css": 1,
+    "client/src/org-templates.css": 4,
+    "client/src/pcb-circuit.css": 31,
+    "client/src/project-home.css": 1,
+    "client/src/style.css": 106,
+    "client/src/templates.css": 26
+  },
+  "font-size-token": {
+    "client/src/composer-context-usage.css": 5,
+    "client/src/explorer.css": 5,
+    "client/src/org-templates.css": 9,
+    "client/src/right-split.css": 3,
+    "client/src/templates.css": 20
+  },
+  "raw-radius": {
+    "client/src/org-templates.css": 4,
+    "client/src/project-home.css": 1,
+    "client/src/templates.css": 6
+  },
+  "fixed-drag-region": {
+    "client/src/control-connections.css": 1,
+    "client/src/style.css": 3
+  }
+}

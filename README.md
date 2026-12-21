@@ -1,0 +1,127 @@
+# Troupe
+
+Troupe is a macOS desktop app and a control plane for running teams of coding agents across Machines. Give a Manager a task, watch each Role work in a live terminal, and review the resulting branches from one Session. Agents run through the `claude`, `codex`, or `agy` command-line tools on the Machines you choose.
+
+## How a task runs
+
+1. A **Project** points to a Git repository and its integration branch, or to a plain directory.
+2. A **Manager** owns a scope of work in the Project. Start a **Session** to discuss a task with that Manager.
+3. The Manager starts a **Worktree** to track the task, its working directories, and its deliverables. Each Role gets a **Pane** connected to a terminal on a Machine.
+4. Follow the conversation, inspect a Pane, or respond to a request for input. Review the deliverables before archiving the Session.
+
+The desktop connects over SSH to `trp`, the control plane. It stores Project and Session state in SQLite. [herdr-core](protocol/hc-doc.md) runs the terminals. See the [glossary](GLOSSARY.md) for the domain model and the [protocol directory](protocol/) for the [client API](protocol/client.md), [OpenRPC schema](protocol/openrpc.json), and [SSH transport](protocol/stdio.md).
+
+## Requirements
+
+| Component | Platforms and tools |
+| --- | --- |
+| Desktop | macOS on Apple Silicon (`arm64`) or Intel (`x64`) |
+| Control plane | Linux or macOS on x86_64 or arm64, with Git and SSH access |
+| Terminals | herdr-core (`hc`) at the version in [HC_VERSION](HC_VERSION) |
+| Coding agents | At least one supported CLI installed and signed in under the account that will run it on each execution Machine |
+
+Use matching desktop and control plane builds from the same [GitHub release](https://github.com/CuddlerAI/troupe/releases). Download `SHA256SUMS` with the assets, compute the SHA-256 digest of each download with `shasum -a 256` or `sha256sum`, and compare it with the corresponding entry before installing.
+
+## Install the desktop
+
+Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<version>-darwin-x64.dmg` for Intel. Open the disk image, drag **Troupe.app** into **Applications**, and open it.
+
+The first public macOS builds are unsigned by an identified developer and have not been notarized by Apple. If Gatekeeper blocks the app because the developer cannot be verified, check the download and its digest first. If you trust the build, open **System Settings > Privacy & Security**, find Troupe under **Security**, select **Open Anyway**, and confirm. Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
+
+## Connect a control plane
+
+Install herdr-core with the [upstream installer](https://releases.herdr.dev/core/install.sh) on the Machines that run terminals. From the matching source checkout, review the installer and use the pinned version.
+
+```sh
+curl -fsSL https://releases.herdr.dev/core/install.sh -o hc-install.sh
+less hc-install.sh
+HC_VERSION="$(cat HC_VERSION)" sh hc-install.sh
+export PATH="$HOME/.local/bin:$PATH"
+hc --version
+```
+
+For example, on a Linux x86_64 Machine with a systemd user session, download the matching `trp` binary, verify it, and run the following commands in the download directory.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 trp-x86_64-unknown-linux-musl "$HOME/.local/bin/trp"
+trp --version
+trp control install
+```
+
+On Linux arm64, use `trp-aarch64-unknown-linux-musl`. The macOS binaries are `trp-aarch64-apple-darwin` and `trp-x86_64-apple-darwin`. Make sure a non-interactive SSH session can find `trp` and `hc`. For an SSH alias named `devbox`, check from your Mac with `ssh -o BatchMode=yes devbox 'trp --version && hc --version'`.
+
+In Troupe, select the SSH alias in the connection settings. Check the available CLIs under **Machines & Models**, register a Project, and start a Session with its Manager. Agents inherit the permissions of their local accounts. Review [SECURITY.md](SECURITY.md) before giving them access to a repository.
+
+## Build Troupe.app from source
+
+On the Mac that will run Troupe, install the Xcode Command Line Tools, Git, [rustup](https://rustup.rs/), and Node.js with npm. The checkout pins Rust in [rust-toolchain.toml](rust-toolchain.toml) and Node.js in [.nvmrc](.nvmrc). With nvm installed, run the following from the repository root.
+
+```sh
+nvm install
+nvm use
+rustup show active-toolchain
+rustup target add "$(rustc -vV | awk '/^host:/ {print $2}')"
+make install
+npm run package:mac -w @troupe/client
+open "client/release/Troupe-darwin-$(node -p 'process.arch')/Troupe.app"
+```
+
+Use a native Node.js build for your Mac. The packaging command builds the matching `trp`, bundles it with the desktop app, and writes a DMG and `SHA256SUMS` under `client/release/`.
+
+## Control plane timing
+
+Set these environment variables in the control plane process to override the defaults. All values are in seconds.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `TROUPE_SKILL_PACK_CHECK_SECS` | 600 | Check Skill Pack sources for updates. |
+| `TROUPE_ORG_REGISTRY_CHECK_SECS` | 600 | Check Organization registries for new commits. |
+| `TROUPE_GIT_TIMEOUT_SECS` | 300 | Limit each Skill Pack Git command. |
+| `TROUPE_DELIVERY_CHECK_SECS` | 60 | Refresh code hosting access and delivery pull requests. |
+| `TROUPE_ARCHIVE_WAIT_SECS` | 120 | Wait for the Manager to finish the current turn during archive. |
+| `TROUPE_HANDOFF_READY_SECS` | 30 | Wait for the new CLI to signal readiness during a Handoff. |
+| `TROUPE_STALLED_SECS` | 120 | Mark a working Pane's status as unknown if the terminal stops changing. |
+
+<details>
+<summary>Test settings and browser checks</summary>
+
+Builds with `trp/test-support` accept 1 or 2 seconds for `TROUPE_TEST_CONTROL_TIMEOUT_SECS` (control commands), `TROUPE_TEST_COLLECTOR_TIMEOUT_SECS` (collection), `TROUPE_TEST_STARTUP_WATCH_SECS` (startup observation), `TROUPE_TEST_PROMPT_READY_SECS` (prompt readiness), and `TROUPE_TEST_CONTINUE_SECS` (resuming after quota recovery).
+
+After `make install`, run `npx playwright-core install chromium-headless-shell`. The browser checks use a simulated control plane and save screenshots under `client/dist/layout/`.
+
+| Command | Browser scenarios |
+| --- | --- |
+| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Organization templates](client/tests/layout/org-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [Catch-up](client/tests/layout/catch-up-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
+
+To reproduce a single scenario after the build, run `node` from the repository root with one of these entry points.
+
+```text
+client/dist/tests/layout/flow-layout.js
+client/dist/tests/layout/control-layout.js
+client/dist/tests/layout/pane-layout.js
+client/dist/tests/layout/project-home-layout.js
+client/dist/tests/layout/attachment-layout.js
+client/dist/tests/layout/board-nav-layout.js
+client/dist/tests/layout/org-layout.js
+client/dist/tests/layout/sidebar-rail-layout.js
+client/dist/tests/layout/efficiency-layout.js
+client/dist/tests/layout/catch-up-layout.js
+client/dist/tests/layout/form-validation-layout.js
+client/dist/tests/layout/right-split-browser-layout.js
+client/dist/tests/layout/board-pcb-layout.js
+client/dist/tests/layout/project-terminal-layout.js
+client/dist/tests/layout/right-sidebar-explorer-layout.js
+client/dist/tests/layout/offline-layout.js
+client/dist/tests/layout/skill-layout.js
+client/dist/tests/layout/plugin-layout.js
+client/dist/tests/layout/ui-baseline-layout.js
+```
+
+</details>
+
+## Feedback and license
+
+Development takes place in a private repository. We publish one-way source snapshots here for each release. We welcome [bug reports and feature requests](https://github.com/CuddlerAI/troupe/issues/new/choose). We do not currently merge external pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and ways to help.
+
+Troupe is available under the [Apache License 2.0](LICENSE).

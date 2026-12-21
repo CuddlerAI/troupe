@@ -1,0 +1,46 @@
+{
+  "screen": "\nredacted\nredacted\nredacted\nredacted\nredacted\n\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n? for shortcuts",
+  "hooks": [
+    {
+      "artifactDirectoryPath": "redacted",
+      "conversationId": "redacted",
+      "cwd": "redacted",
+      "hookEventName": "SessionStart",
+      "lastUserInput": "Reply with exactly PROBE_OK.",
+      "modelName": "redacted",
+      "transcriptPath": "redacted",
+      "workspacePaths": [
+        "redacted"
+      ]
+    },
+    {
+      "artifactDirectoryPath": "redacted",
+      "continuationActive": false,
+      "conversationId": "redacted",
+      "cwd": "redacted",
+      "error": "",
+      "executionNum": 0,
+      "fullyIdle": true,
+      "hookEventName": "Stop",
+      "lastUserInput": "Reply with exactly PROBE_OK.",
+      "modelName": "redacted",
+      "terminationReason": "NO_TOOL_CALL",
+      "transcriptPath": "redacted",
+      "workspacePaths": [
+        "redacted"
+      ]
+    }
+  ],
+  "transcript": [
+    {
+      "type": "USER_INPUT",
+      "step_index": 0,
+      "content": "<USER_REQUEST>\nReply with exactly PROBE_OK.\n</USER_REQUEST>"
+    },
+    {
+      "type": "PLANNER_RESPONSE",
+      "step_index": 1,
+      "content": "PROBE_OK"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "name": "@troupe/client",
+  "version": "0.1.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Troupe desktop client for managing CLI coding agent teams across machines.",
+  "homepage": "https://github.com/CuddlerAI/troupe",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CuddlerAI/troupe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/CuddlerAI/troupe/issues"
+  },
+  "main": "dist/src/main.js",
+  "scripts": {
+    "lint": "oxlint --type-aware src",
+    "typecheck": "node ../scripts/typecheck.mjs",
+    "package:mac": "bash ../scripts/package-mac.sh",
+    "build": "tsc && esbuild src/renderer.tsx --bundle --platform=browser --define:process.env.NODE_ENV=\\\"production\\\" --outfile=dist/renderer.js && esbuild src/preload.ts --bundle --platform=node --format=iife --external:electron --outfile=dist/preload.js && tailwindcss -i src/style.css --content src/connection-status.tsx -o dist/style.css --minify && cp index.html assets/favicon.svg dist/",
+    "test": "node --test dist/tests/*.test.js tests/*.test.cjs",
+    "bench:electron:build": "tsc && esbuild bench/electron-renderer.ts --bundle --platform=browser --outfile=dist/bench/page/electron-renderer.js && esbuild bench/electron-preload.ts --bundle --platform=node --format=iife --external:electron --outfile=dist/bench/page/electron-preload.js && cp bench/electron.html dist/bench/page/electron.html",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-webgl": "0.19.0",
+    "@xterm/xterm": "6.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "semver": "^7.8.6",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/semver": "^7.8.0",
+    "@xterm/headless": "6.0.0",
+    "electron": "45.5.0",
+    "esbuild": "^0.25.0",
+    "happy-dom": "21.0.4",
+    "oxlint": "1.12.0",
+    "playwright-core": "1.65.1",
+    "pngjs": "7.0.0",
+    "postcss": "8.5.34",
+    "tailwindcss": "^3.4.19",
+    "typescript": "~5.9.3"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "troupe",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Orchestrate CLI coding agent teams across machines.",
+  "homepage": "https://github.com/CuddlerAI/troupe",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CuddlerAI/troupe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/CuddlerAI/troupe/issues"
+  },
+  "workspaces": [
+    "client"
+  ],
+  "scripts": {
+    "generate": "bash scripts/contract.sh generate",
+    "check:contract": "bash scripts/contract.sh check"
+  },
+  "devDependencies": {
+    "@ast-grep/cli": "0.51.3",
+    "@json-schema-tools/meta-schema": "^1.8.3",
+    "@open-rpc/meta-schema": "1.14.9",
+    "ajv": "8.20.0",
+    "entities": "7.0.1",
+    "json-schema-to-typescript": "15.0.4",
+    "postcss-value-parser": "4.2.0",
+    "semver": "^7.8.6",
+    "toml-eslint-parser": "0.10.1"
+  },
+  "overrides": {
+    "oxlint": {
+      "oxlint-tsgolint": "0.0.4"
+    }
+  }
+}

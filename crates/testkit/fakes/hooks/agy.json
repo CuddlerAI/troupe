@@ -1,0 +1,104 @@
+{
+  "SessionStart": {
+    "artifactDirectoryPath": "@artifacts",
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "hookEventName": "SessionStart",
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  },
+  "PreInvocation": {
+    "artifactDirectoryPath": "@artifacts",
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "hookEventName": "PreInvocation",
+    "initialNumSteps": 1,
+    "invocationNum": 0,
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  },
+  "PostInvocation": {
+    "artifactDirectoryPath": "@artifacts",
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "hookEventName": "PostInvocation",
+    "initialNumSteps": 1,
+    "invocationNum": 0,
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  },
+  "Stop": {
+    "artifactDirectoryPath": "@artifacts",
+    "continuationActive": false,
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "error": "",
+    "executionNum": 0,
+    "fullyIdle": true,
+    "hookEventName": "Stop",
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "terminationReason": "NO_TOOL_CALL",
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  },
+  "PreToolUse": {
+    "artifactDirectoryPath": "@artifacts",
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "hookEventName": "PreToolUse",
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "stepIdx": 4,
+    "toolCall": {
+      "args": {
+        "CommandLine": "echo fixture",
+        "WaitMsBeforeAsync": 5000,
+        "toolSummary": "Fixture command"
+      },
+      "id": "tool_fixture",
+      "name": "run_command"
+    },
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  },
+  "PostToolUse": {
+    "artifactDirectoryPath": "@artifacts",
+    "conversationId": "@session",
+    "cwd": "@cwd",
+    "error": "",
+    "hookEventName": "PostToolUse",
+    "lastUserInput": "Fixture request",
+    "modelName": "gemini-3.8-flash-medium",
+    "stepIdx": 4,
+    "toolCall": {
+      "args": {
+        "CommandLine": "echo fixture",
+        "WaitMsBeforeAsync": 5000,
+        "toolSummary": "Fixture command"
+      },
+      "id": "tool_fixture",
+      "name": "run_command"
+    },
+    "transcriptPath": "@transcript",
+    "workspacePaths": [
+      "@cwd"
+    ]
+  }
+}

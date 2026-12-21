@@ -1,0 +1,53 @@
+{
+  "screen": "\nredacted\nredacted\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\nredacted\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n› Ask Codex to do anything\n\nredacted",
+  "hooks": [
+    {
+      "session_id": "redacted",
+      "transcript_path": "redacted",
+      "cwd": "redacted",
+      "hook_event_name": "SessionStart",
+      "model": "gpt-6.2-sol",
+      "permission_mode": "redacted",
+      "source": "startup"
+    },
+    {
+      "session_id": "redacted",
+      "turn_id": "redacted",
+      "transcript_path": "redacted",
+      "cwd": "redacted",
+      "hook_event_name": "Stop",
+      "model": "gpt-6.2-sol",
+      "permission_mode": "redacted",
+      "stop_hook_active": false,
+      "last_assistant_message": "PROBE_OK"
+    }
+  ],
+  "transcript": [
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Reply with exactly PROBE_OK."
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "PROBE_OK"
+          }
+        ]
+      }
+    }
+  ]
+}

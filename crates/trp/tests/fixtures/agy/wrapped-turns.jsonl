@@ -1,0 +1,4 @@
+{"step_index":8,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nFirst request\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nMetadata\n</ADDITIONAL_METADATA>"}
+{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"First reply"}
+{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nSecond request\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nMetadata\n</ADDITIONAL_METADATA>"}
+{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Second reply"}

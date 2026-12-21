@@ -1,0 +1,14 @@
+> /model
+  ⎿  Model set to Gemini 4 Neon (Low)
+
+> /model
+  ⎿  Model set to Orchestrator (Neon)
+
+
+ ┃ Introducing Gemini 4 Neon
+ ┃ Our best balance of intelligence, cost, and latency. Get building today with Neon.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                                                                                               auto · Orchestrator · Gemini 4 Neon · high

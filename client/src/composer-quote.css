@@ -1,0 +1,73 @@
+.quote-entry { position: relative; min-width: 0; padding-bottom: 4px; border-radius: var(--radius-sm); }
+.message-actions {
+  position: absolute;
+  z-index: 1;
+  top: calc(100% - 4px);
+  display: flex;
+  gap: 3px;
+}
+.quote-entry:has(.msg-user-wrap) .message-actions { right: 0; }
+.message-actions button, .quote-remove {
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+.message-actions button:is(:hover, :focus-visible), .quote-remove:is(:hover, :focus-visible) { color: var(--foreground); background: var(--accent); }
+.quote-entry .conversation-card:has(> [data-quote-text]) { white-space: normal; }
+.quote-entry.quote-highlight { animation: quote-flash 1.2s ease-out; }
+@keyframes quote-flash {
+  from { background-color: var(--blue-soft); box-shadow: 0 0 0 2px var(--blue); }
+  to { background-color: transparent; box-shadow: 0 0 0 2px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .quote-entry.quote-highlight { animation: quote-flash 0s 1.2s backwards; }
+}
+.composer-quote-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 6px;
+  background: var(--secondary);
+  border-left: 2px solid var(--blue);
+  border-radius: var(--radius-sm);
+}
+.draft-quote-source, .history-quote {
+  min-width: 0;
+  margin: 0;
+  text-align: left;
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
+}
+.draft-quote-source { flex: 1; display: flex; align-items: baseline; gap: 6px; }
+.draft-quote-source strong, .draft-quote-source span, .history-quote strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-quote-source strong { flex: none; max-width: 35%; }
+.quote-remove { flex: none; font-size: var(--text-lg); }
+.history-quote {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 3px;
+  padding: 2px 6px;
+  border-left: 2px solid var(--border-strong);
+}
+.history-quote span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; }
+.selection-quote {
+  position: fixed;
+  -webkit-app-region: no-drag;
+  z-index: 440;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--popover);
+  color: var(--foreground);
+  box-shadow: var(--shadow-popover);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}

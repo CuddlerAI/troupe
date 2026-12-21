@@ -1,0 +1,42 @@
+.msg-user-wrap.user-attachments { flex-direction: column; align-items: flex-end; gap: 6px; }
+.sent-img-row, .sent-file-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; gap: 8px; }
+.sent-img-tile {
+  width: 80px; height: 80px; position: relative; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--card); cursor: zoom-in;
+}
+.sent-img-tile img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.sent-img-tile span {
+  position: absolute; inset: auto 0 0; background: linear-gradient(transparent, #000c);
+  padding: 10px 5px 3px; font-size: var(--text-xs); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sent-file-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; max-width: min(260px, 100%);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--card); color: var(--muted-foreground); font-size: var(--text-sm);
+}
+.sent-file-chip:hover, .sent-img-tile:hover { border-color: var(--selected-border); }
+.sent-file-name { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sent-file-chip span:last-child { flex: none; white-space: nowrap; font-size: var(--text-xs); color: var(--dim-foreground); }
+.sent-file-ext {
+  flex: none; white-space: nowrap; padding: 2px 5px; background: var(--secondary); border-radius: var(--radius-sm); font: 600 var(--text-xs) var(--font-mono);
+  text-transform: uppercase;
+}
+dialog.attachment-dialog { max-width: min(920px, 94vw); max-height: min(88vh, calc(100vh - var(--dialog-top-gap, 24px) - 24px)); }
+.attachment-dialog[aria-label="File preview"] { max-width: min(760px, 94vw); }
+.attachment-dialog .modal-head { flex-wrap: wrap; padding: 10px 14px; }
+.attachment-dialog-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+.attachment-dialog-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-dialog-title span, .attachment-actions span { white-space: nowrap; font-size: var(--text-sm); color: var(--muted-foreground); }
+.attachment-actions { display: flex; align-items: center; gap: 5px; }
+.attachment-actions span { width: 4ch; text-align: center; font-variant-numeric: tabular-nums; }
+.attachment-image-stage {
+  min-height: min(260px, 50vh); overflow: auto; padding: 16px; background: #070707; display: flex;
+}
+.attachment-image-stage img { flex: none; display: block; margin: auto; max-width: 100%; max-height: 66vh; object-fit: contain; }
+.attachment-image-stage p { margin: auto; }
+.attachment-text-page {
+  margin: 0; padding: 14px 16px; overflow: auto; background: #080808; font: var(--text-sm)/1.62 var(--font-mono);
+  color: #d4d4d4; white-space: pre; display: flex; gap: 14px;
+}
+.attachment-line-numbers { flex: none; color: var(--dim-foreground); text-align: right; user-select: none; }
+.attachment-preview-limit { margin: 0; padding: 6px 16px; color: var(--muted-foreground); font-size: var(--text-sm); }
