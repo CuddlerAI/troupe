@@ -46,13 +46,13 @@
 
 ## How it works
 
-```mermaid
-flowchart LR
-    Desktop["Troupe.app (macOS)"] <-->|"SSH stdio / OpenRPC"| Control["Control plane Machine<br/>trp (SQLite), herdr-core (hc)"]
-    Desktop -.->|"Live terminal stream (hc)"| Control
-    Control -->|"Schedule & terminals (hc)"| Primary["Primary Machine (hc)<br/>Manager & Role Panes"]
-    Control -->|"Schedule & Handoff (hc)"| Remote["Execution Machine (hc)<br/>Role Panes (claude / codex / agy)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img src="docs/assets/architecture-dark.svg" alt="Troupe architecture diagram showing Troupe.app connecting to the Control plane Machine (trp and herdr-core) over SSH stdio/OpenRPC and live terminal streams, which schedules Manager and Role Panes across Primary and Execution Machines" width="100%" />
+  </picture>
+</p>
 
 1. A **Project** points to a Git repository and its integration branch, or to a plain directory, with a designated primary **Machine**.
 2. A **Manager** owns a scope of work in the Project. Start a **Session** to plan and discuss a task with that Manager.

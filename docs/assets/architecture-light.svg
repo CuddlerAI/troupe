@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 320" width="1040" height="320" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Troupe Architecture</title>
+  <desc id="arch-desc">Troupe.app on macOS connects over SSH stdio/OpenRPC and live terminal streams to the Control plane Machine running trp (SQLite) and herdr-core (hc), which schedules Manager and Role Panes across the Primary Machine and Execution Machines.</desc>
+  <defs>
+    <pattern id="grid-light" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.85" fill="#cfd7df" fill-opacity="0.75" />
+    </pattern>
+    <marker id="arrow-blue-light" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0969da" />
+    </marker>
+    <marker id="arrow-cyan-light" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0e7490" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1039" height="319" rx="14" fill="#fafbfc" stroke="#d0d7de" stroke-width="1" />
+  <rect x="1" y="1" width="1038" height="318" rx="13.5" fill="url(#grid-light)" />
+
+  <g>
+    <rect x="20" y="84" width="204" height="152" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2" />
+    <text x="36" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#656d76">DESKTOP CLIENT</text>
+    <rect x="36" y="117" width="24" height="24" rx="6" fill="#1f2328" />
+    <g transform="translate(39, 120) scale(0.75)" fill="#ffffff">
+      <path d="M3.2 4.5H9.1C10.55 4.5 11.45 5.45 11.45 6.95V19.5H8.55V7.85C8.55 7.4 8.2 7.1 7.75 7.1H3.2V4.5Z" />
+      <path d="M20.8 4.5H14.9C13.45 4.5 12.55 5.45 12.55 6.95V19.5H15.45V7.85C15.45 7.4 15.8 7.1 16.25 7.1H20.8V4.5Z" />
+    </g>
+    <text x="69" y="135" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#1f2328">Troupe.app</text>
+    <text x="36" y="159" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#57606a">macOS (arm64 &#183; x64)</text>
+    <line x1="36" y1="176" x2="208" y2="176" stroke="#e5e9ee" stroke-width="1" />
+    <rect x="36" y="192" width="40" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="56" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Chat</text>
+    <rect x="82" y="192" width="68" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="116" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Task Board</text>
+    <rect x="156" y="192" width="52" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="182" y="207" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Explorer</text>
+  </g>
+
+  <g>
+    <line x1="232" y1="118" x2="396" y2="118" stroke="#0969da" stroke-width="1.6" marker-start="url(#arrow-blue-light)" marker-end="url(#arrow-blue-light)" />
+    <text x="314" y="103" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="500" fill="#0969da">SSH stdio &#183; OpenRPC</text>
+
+    <line x1="232" y1="196" x2="396" y2="196" stroke="#0e7490" stroke-width="1.6" stroke-dasharray="5 4" marker-start="url(#arrow-cyan-light)" marker-end="url(#arrow-cyan-light)" />
+    <text x="314" y="217" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#0e7490">Live terminal stream (hc)</text>
+  </g>
+
+  <g>
+    <rect x="401" y="31" width="238" height="258" rx="14" fill="none" stroke="#0969da" stroke-opacity="0.05" stroke-width="5" />
+    <rect x="404" y="34" width="232" height="252" rx="12" fill="#f6f8fa" stroke="#8c959f" stroke-width="1.5" />
+    <circle cx="422" cy="54" r="3.5" fill="#1a7f37" />
+    <text x="433" y="57.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#57606a">CONTROL PLANE MACHINE</text>
+
+    <rect x="418" y="72" width="204" height="76" rx="8" fill="#ffffff" stroke="#d8dee4" stroke-width="1" />
+    <rect x="426" y="86" width="3" height="48" rx="1.5" fill="#0969da" />
+    <text x="439" y="105" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="14" font-weight="600" fill="#1f2328">trp</text>
+    <text x="439" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Control plane &#183; SQLite state</text>
+
+    <rect x="418" y="160" width="204" height="76" rx="8" fill="#ffffff" stroke="#d8dee4" stroke-width="1" />
+    <rect x="426" y="174" width="3" height="48" rx="1.5" fill="#0e7490" />
+    <text x="439" y="193" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="13.5" font-weight="600" fill="#1f2328">herdr-core (hc)</text>
+    <text x="439" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Terminal hub &amp; routing</text>
+
+    <text x="520" y="266" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#656d76">Always-on &#183; Linux or macOS</text>
+  </g>
+
+  <g>
+    <path d="M 636 152 C 674 152 664 87 702 87 L 792 87" fill="none" stroke="#0969da" stroke-width="1.6" marker-end="url(#arrow-blue-light)" />
+    <text x="734" y="72" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#0969da">Schedule &amp; terminals</text>
+
+    <path d="M 636 168 C 674 168 664 233 702 233 L 792 233" fill="none" stroke="#0969da" stroke-width="1.6" marker-end="url(#arrow-blue-light)" />
+    <text x="734" y="253" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#0969da">Schedule &amp; Handoff</text>
+  </g>
+
+  <g>
+    <rect x="800" y="24" width="220" height="126" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2" />
+    <circle cx="817" cy="43" r="3" fill="#1a7f37" />
+    <text x="826" y="46.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9" font-weight="600" letter-spacing="0.6" fill="#656d76">PRIMARY MACHINE &#183; herdr-core</text>
+    <text x="816" y="72" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1f2328">Repository &amp; Baseline</text>
+    <rect x="816" y="84" width="62" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="847" y="99" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Manager</text>
+    <rect x="884" y="84" width="74" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="921" y="99" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Role Panes</text>
+    <text x="816" y="132" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#57606a">claude &#183; codex &#183; agy</text>
+
+    <rect x="800" y="170" width="220" height="126" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2" />
+    <circle cx="817" cy="189" r="3" fill="#1a7f37" />
+    <text x="826" y="192.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9" font-weight="600" letter-spacing="0.6" fill="#656d76">EXECUTION MACHINES &#183; herdr-core</text>
+    <text x="816" y="218" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600" fill="#1f2328">Remote Role Panes</text>
+    <rect x="816" y="230" width="34" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="833" y="245" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">RD</text>
+    <rect x="856" y="230" width="62" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="887" y="245" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">Reviewer</text>
+    <rect x="924" y="230" width="34" height="23" rx="6" fill="#eff2f5" stroke="#d0d7de" stroke-width="1" />
+  <text x="941" y="245" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#24292f">QA</text>
+    <text x="816" y="278" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#57606a">claude &#183; codex &#183; agy</text>
+  </g>
+</svg>
