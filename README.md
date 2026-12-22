@@ -16,6 +16,8 @@
   <img src="https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20agy-262626?style=flat-square&labelColor=171717" alt="Supported agents: claude, codex, agy" />
 </p>
 
+<p><strong>English</strong> &middot; <a href="README.zh-CN.md">简体中文</a></p>
+
 <p>
   <a href="#features">Features</a> &middot;
   <a href="#how-it-works">How it works</a> &middot;

@@ -121,3 +121,38 @@ test("compatibility lines are accepted once in their own file only", t => {
     for (const n of [2, 3, 4]) assert.ok(result.stderr.includes(file + ":" + n), result.stderr);
   }
 });
+
+test("only the root README.zh-CN.md is exempt from the English check", t => {
+  const { write, check } = fixture(t);
+  write("README.zh-CN.md", "# Troupe\n\n" + han + comma + "\n");
+  const clean = check();
+  assert.equal(clean.status, 0, clean.stderr);
+  const targeted = check("README.zh-CN.md");
+  assert.equal(targeted.status, 0, targeted.stderr);
+
+  write("README.fr.md", han);
+  write("docs/README.zh-CN.md", han);
+  const blocked = check();
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /README\.fr\.md:1/);
+  assert.match(blocked.stderr, /docs\/README\.zh-CN\.md:1/);
+  assert.doesNotMatch(blocked.stderr, /(?:^|\n)README\.zh-CN\.md:/);
+});
+
+test("the root README language switcher line is accepted once in README.md only", t => {
+  const { write, check } = fixture(t);
+  const switcher = "<p><strong>English</strong> &middot; <a href=\"README.zh-CN.md\">\u7b80\u4f53\u4e2d\u6587</a></p>";
+  write("README.md", "# Troupe\n" + switcher + "\n");
+  const clean = check();
+  assert.equal(clean.status, 0, clean.stderr);
+
+  write("README.md", [switcher, switcher, switcher + han, han].join("\n"));
+  write("docs/README.md", switcher);
+  write("README.other.md", switcher);
+  const blocked = check();
+  assert.equal(blocked.status, 1);
+  assert.doesNotMatch(blocked.stderr, /(?:^|\n)README\.md:1\b/);
+  for (const line of ["README.md:2", "README.md:3", "README.md:4", "docs/README.md:1", "README.other.md:1"]) {
+    assert.ok(blocked.stderr.includes(line), blocked.stderr);
+  }
+});

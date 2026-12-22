@@ -5,7 +5,9 @@ import { excluded, repositoryRules } from "./repository.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const localizedReadmes = new Set(["README.zh-CN.md"]);
 const compatibility = new Map([
+  ["README.md", "<p><strong>English</strong> &middot; <a href=\"README.zh-CN.md\">\u7b80\u4f53\u4e2d\u6587</a></p>"],
   ["client/src/plugins.tsx", "const words = (text: string) => text.split(/[\\s,\uff0c\u3001]+/).filter(Boolean);"],
   ["crates/trp/src/control/board_links.rs", "text.split(|c: char| c.is_whitespace() || \"[]()<>\\\"'`\uff0c\u3002\uff1b\uff1a\u3001\uff01\uff1f\uff08\uff09\u3010\u3011,;\".contains(c))"],
   ["crates/trp/src/control/quota.rs", "const CLI_QUOTA_MESSAGES: [&str; 3] = [\"\u989d\u5ea6\u5df2\u7528\u5b8c\", \"\u989d\u5ea6\u7528\u5b8c\", \"\u989d\u5ea6\u4e0d\u8db3\"];"],
@@ -48,7 +50,7 @@ export function englishViolations() {
   const allowed = new Map(compatibility);
   return (name, text) => {
     const errors = [];
-    if (!nonEnglish.test(text)) return errors;
+    if (localizedReadmes.has(name) || !nonEnglish.test(text)) return errors;
     for (const [index, line] of text.split(/\r?\n/).entries()) {
       if (!nonEnglish.test(line)) continue;
       if (allowed.get(name) === line.trim()) {
