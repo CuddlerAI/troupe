@@ -1,15 +1,65 @@
-# Troupe
+<div align="center">
 
-Troupe is a macOS desktop app and a control plane for running teams of coding agents across Machines. Give a Manager a task, watch each Role work in a live terminal, and review the resulting branches from one Session. Agents run through the `claude`, `codex`, or `agy` command-line tools on the Machines you choose.
+<img src="client/assets/icon.png" width="96" height="96" alt="Troupe" />
 
-## How a task runs
+<h1>Troupe</h1>
 
-1. A **Project** points to a Git repository and its integration branch, or to a plain directory.
-2. A **Manager** owns a scope of work in the Project. Start a **Session** to discuss a task with that Manager.
-3. The Manager starts a **Worktree** to track the task, its working directories, and its deliverables. Each Role gets a **Pane** connected to a terminal on a Machine.
-4. Follow the conversation, inspect a Pane, or respond to a request for input. Review the deliverables before archiving the Session.
+<p>
+  Orchestrate teams of CLI coding agents across Machines from one macOS desktop app.<br />
+  Brief a Manager, watch each Role in a live terminal, and review delivery branches in one Session.
+</p>
 
-The desktop connects over SSH to `trp`, the control plane. It stores Project and Session state in SQLite. [herdr-core](protocol/hc-doc.md) runs the terminals. See the [glossary](GLOSSARY.md) for the domain model and the [protocol directory](protocol/) for the [client API](protocol/client.md), [OpenRPC schema](protocol/openrpc.json), and [SSH transport](protocol/stdio.md).
+<p>
+  <a href="https://github.com/CuddlerAI/troupe/releases"><img src="https://img.shields.io/github/v/release/CuddlerAI/troupe?style=flat-square&label=release&labelColor=171717&color=262626" alt="Latest release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-262626?style=flat-square&labelColor=171717" alt="Apache License 2.0" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%20(arm64%20%C2%B7%20x64)-262626?style=flat-square&labelColor=171717" alt="Platform: macOS arm64 and x64" />
+  <img src="https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20agy-262626?style=flat-square&labelColor=171717" alt="Supported agents: claude, codex, agy" />
+</p>
+
+<p>
+  <a href="#features">Features</a> &middot;
+  <a href="#how-it-works">How it works</a> &middot;
+  <a href="#quick-start">Quick start</a> &middot;
+  <a href="#build-troupeapp-from-source">Build from source</a> &middot;
+  <a href="#control-plane-timing">Configuration</a> &middot;
+  <a href="#documentation">Documentation</a>
+</p>
+
+</div>
+
+<p align="center">
+  <img src="docs/assets/session-workspace.png" alt="Troupe Session view showing a Manager conversation, delivery status strip, and a live RD Role terminal running on a remote Machine" width="100%" />
+</p>
+
+## Features
+
+- **Manager-led Bot Teams:** Discuss work with a Project's Manager in a Session; the Manager breaks down tasks, starts a Worktree, dispatches specialized Roles (`RD`, `Reviewer`, `QA`, `Expert`), and summarizes deliverables.
+- **Native CLI Agents, No API Keys:** Launch `claude`, `codex`, and `agy` directly under the CLI accounts already signed in on each execution Machine using ordered CLI Profiles.
+- **Multi-Machine Execution and Handoff:** Place Manager and Role Panes across local or remote Machines, and transfer active branches, uncommitted changes, and context between CLI providers or Machines through Handoff.
+- **Live Terminals, Task Board, and Explorer:** Follow live `herdr-core` terminals side by side, inspect dispatch topology and step-by-step replay on the visual Task Board, and preview referenced code or reports inline in the built-in Explorer.
+- **Project Home and Reusable Configuration:** Track repository health with built-in and custom Widgets on Project Home, and standardize environments with reusable Teams, Roles, Skill Packs, Machine Profiles, and Plugins backed by the Auth Broker.
+
+| Task Board & live dispatch | Project Home & quality dashboard |
+| :---: | :---: |
+| ![Troupe Task Board displaying live dispatch topology, work items, and execution activity](docs/assets/task-board.png) | ![Troupe Project Home showing repository metadata, default Team, and quality Widgets](docs/assets/project-home.png) |
+| Real-time Role signal topology, work items, and step replay. | Primary Machine status, integration branch, and configurable Widgets. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    Desktop["Troupe.app (macOS)"] <-->|"SSH stdio / OpenRPC"| Control["Control plane Machine<br/>trp (SQLite), herdr-core (hc)"]
+    Desktop -.->|"Live terminal stream (hc)"| Control
+    Control -->|"Schedule & terminals (hc)"| Primary["Primary Machine (hc)<br/>Manager & Role Panes"]
+    Control -->|"Schedule & Handoff (hc)"| Remote["Execution Machine (hc)<br/>Role Panes (claude / codex / agy)"]
+```
+
+1. A **Project** points to a Git repository and its integration branch, or to a plain directory, with a designated primary **Machine**.
+2. A **Manager** owns a scope of work in the Project. Start a **Session** to plan and discuss a task with that Manager.
+3. The Manager starts a **Worktree** to track the task file, working directories (such as a `git worktree` or review directory), and delivery branches. Each Role gets a **Pane** attached to a **Terminal** managed by [herdr-core](protocol/hc-doc.md) on the target Machine (defaulting to the Project's primary Machine, or another Machine bound by its CLI Profile).
+4. Follow the conversation, inspect live Role terminals or the Task Board, and review deliverables before **Archiving** the Session.
+
+The macOS desktop app connects over SSH stdio to `trp`, the **control plane**, which stores authoritative Project, Session, and Worktree state in SQLite while teams keep running even after you close your laptop. Live terminal streams route through `herdr-core` on the control plane Machine by default, and switch to a direct local `hc` connection automatically when your Mac already has a connected route to the target Machine.
 
 ## Requirements
 
@@ -17,20 +67,24 @@ The desktop connects over SSH to `trp`, the control plane. It stores Project and
 | --- | --- |
 | Desktop | macOS on Apple Silicon (`arm64`) or Intel (`x64`) |
 | Control plane | Linux or macOS on x86_64 or arm64, with Git and SSH access |
-| Terminals | herdr-core (`hc`) at the version in [HC_VERSION](HC_VERSION) |
-| Coding agents | At least one supported CLI installed and signed in under the account that will run it on each execution Machine |
+| Terminals | herdr-core (`hc`) at the version pinned in [HC_VERSION](HC_VERSION) |
+| Coding agents | At least one supported CLI (`claude`, `codex`, or `agy`) installed and signed in under the account that runs it on each execution Machine |
 
-Use matching desktop and control plane builds from the same [GitHub release](https://github.com/CuddlerAI/troupe/releases). Download `SHA256SUMS` with the assets, compute the SHA-256 digest of each download with `shasum -a 256` or `sha256sum`, and compare it with the corresponding entry before installing.
+> [!TIP]
+> Use matching desktop and control plane builds from the same [GitHub release](https://github.com/CuddlerAI/troupe/releases). Download `SHA256SUMS` alongside the release assets, compute each digest with `shasum -a 256` or `sha256sum`, and verify it against the checksum file before installing.
 
-## Install the desktop
+## Quick start
 
-Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<version>-darwin-x64.dmg` for Intel. Open the disk image, drag **Troupe.app** into **Applications**, and open it.
+### Install the desktop
 
-The first public macOS builds are unsigned by an identified developer and have not been notarized by Apple. If Gatekeeper blocks the app because the developer cannot be verified, check the download and its digest first. If you trust the build, open **System Settings > Privacy & Security**, find Troupe under **Security**, select **Open Anyway**, and confirm. Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
+Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<version>-darwin-x64.dmg` for Intel from [GitHub Releases](https://github.com/CuddlerAI/troupe/releases). Open the disk image, drag **Troupe.app** into **Applications**, and launch it.
 
-## Connect a control plane
+> [!NOTE]
+> The initial public macOS builds are unsigned by an identified developer and are not notarized by Apple. If Gatekeeper blocks launch because the developer cannot be verified, verify the download and its `SHA256SUMS` digest first. If you trust the build, open **System Settings > Privacy & Security**, locate Troupe under **Security**, select **Open Anyway**, and confirm. Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
 
-Install herdr-core with the [upstream installer](https://releases.herdr.dev/core/install.sh) on the Machines that run terminals. From the matching source checkout, review the installer and use the pinned version.
+### Connect a control plane
+
+1. **Install `herdr-core`** on each Machine that runs terminals using the [upstream installer](https://releases.herdr.dev/core/install.sh). From the matching source checkout, review the installer and pin the version from [HC_VERSION](HC_VERSION):
 
 ```sh
 curl -fsSL https://releases.herdr.dev/core/install.sh -o hc-install.sh
@@ -40,7 +94,7 @@ export PATH="$HOME/.local/bin:$PATH"
 hc --version
 ```
 
-For example, on a Linux x86_64 Machine with a systemd user session, download the matching `trp` binary, verify it, and run the following commands in the download directory.
+2. **Install and start `trp`** on the control plane Machine. For example, on a Linux `x86_64` Machine with a systemd user session, download the matching `trp` binary, verify its digest, and run the following commands in the download directory:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -49,13 +103,22 @@ trp --version
 trp control install
 ```
 
-On Linux arm64, use `trp-aarch64-unknown-linux-musl`. The macOS binaries are `trp-aarch64-apple-darwin` and `trp-x86_64-apple-darwin`. Make sure a non-interactive SSH session can find `trp` and `hc`. For an SSH alias named `devbox`, check from your Mac with `ssh -o BatchMode=yes devbox 'trp --version && hc --version'`.
+On Linux `arm64`, use `trp-aarch64-unknown-linux-musl`. The macOS binaries are `trp-aarch64-apple-darwin` and `trp-x86_64-apple-darwin`.
 
-In Troupe, select the SSH alias in the connection settings. Check the available CLIs under **Machines & Models**, register a Project, and start a Session with its Manager. Agents inherit the permissions of their local accounts. Review [SECURITY.md](SECURITY.md) before giving them access to a repository.
+3. **Verify SSH and connect in Troupe.** Make sure a non-interactive SSH login can resolve both `trp` and `hc`. For an SSH alias named `devbox`, check from your Mac:
+
+```sh
+ssh -o BatchMode=yes devbox 'trp --version && hc --version'
+```
+
+In Troupe, select the SSH alias in the connection settings, check available CLIs under **Machines & Models**, register a Project, and start a Session with its Manager.
+
+> [!IMPORTANT]
+> Coding agents inherit the permissions of the local accounts under which they run. Review [SECURITY.md](SECURITY.md) before granting them access to a repository or Machine.
 
 ## Build Troupe.app from source
 
-On the Mac that will run Troupe, install the Xcode Command Line Tools, Git, [rustup](https://rustup.rs/), and Node.js with npm. The checkout pins Rust in [rust-toolchain.toml](rust-toolchain.toml) and Node.js in [.nvmrc](.nvmrc). With nvm installed, run the following from the repository root.
+On the Mac that will run Troupe, install the Xcode Command Line Tools, Git, [rustup](https://rustup.rs/), and Node.js with npm. The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml) and Node.js in [.nvmrc](.nvmrc). With `nvm` installed, run the following from the repository root:
 
 ```sh
 nvm install
@@ -67,11 +130,11 @@ npm run package:mac -w @troupe/client
 open "client/release/Troupe-darwin-$(node -p 'process.arch')/Troupe.app"
 ```
 
-Use a native Node.js build for your Mac. The packaging command builds the matching `trp`, bundles it with the desktop app, and writes a DMG and `SHA256SUMS` under `client/release/`.
+Use a native Node.js build for your Mac architecture. The packaging command compiles the matching `trp` binary, bundles it inside `Troupe.app`, and writes a DMG and `SHA256SUMS` under `client/release/`.
 
 ## Control plane timing
 
-Set these environment variables in the control plane process to override the defaults. All values are in seconds.
+Set these environment variables in the control plane process to override the default polling and timeout intervals. All values are in seconds.
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
@@ -119,6 +182,18 @@ client/dist/tests/layout/ui-baseline-layout.js
 ```
 
 </details>
+
+## Documentation
+
+| Document | Scope |
+| --- | --- |
+| [GLOSSARY.md](GLOSSARY.md) | Domain model and official terminology |
+| [protocol/client.md](protocol/client.md) | Client API, lifecycle, reconnection, and event semantics |
+| [protocol/openrpc.json](protocol/openrpc.json) | Generated OpenRPC schema for control plane methods and events |
+| [protocol/stdio.md](protocol/stdio.md) | SSH stdio frame layout, flow control, and scheduling |
+| [protocol/hc-doc.md](protocol/hc-doc.md) | `herdr-core` document channels, transcript reads, and delivery commands |
+| [SECURITY.md](SECURITY.md) | Security model, account permissions, and vulnerability reporting |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Issue reporting guidelines and local build/test checks |
 
 ## Feedback and license
 
