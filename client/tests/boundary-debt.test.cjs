@@ -471,3 +471,167 @@ test("a single commit without remotes still rejects new parser dependencies", t 
   write(existing, sqlImport);
   check(1, [existing]);
 });
+
+test("control plane keeps the LocalSet responsive during remote I/O", t => {
+  const { write, check } = repository(t);
+  const file = "crates/trp/src/control/nested/write.rs";
+  write(file, [
+    "fn save() { std::thread::scope(|s| s.spawn(write).join()); }",
+    "fn wait() { runtime.block_on(write()); }",
+    "fn wait_local() { futures::executor::block_on(write()); }",
+  ].join("\n"));
+  write("crates/trp/src/control.rs", "fn dispatch() { thread::scope(run); }");
+  check(1, [
+    file + ":1 [control-async/blocking-wait]",
+    file + ":2 [control-async/blocking-wait]",
+    file + ":3 [control-async/blocking-wait]",
+    "control.rs:1 [control-async/blocking-wait]",
+    "await remote I/O",
+  ]);
+  write(file, [
+    "async fn save() { write().await; }",
+    "#[cfg(test)]",
+    "mod tests { fn drive() { runtime.block_on(write()); } }",
+  ].join("\n"));
+  write("crates/trp/src/control.rs", 'const NOTE: &str = "std::thread::scope(run)";');
+  write("crates/trp/src/main.rs", "fn main() { runtime.block_on(serve()); }");
+  check(0);
+});
+
+const happyDomDebt = "scripts/happy-dom-query-debt.json";
+const queryNullRule = "[happy-dom-query/query-selector-null]";
+
+test("happy-dom query rule rejects direct querySelector null or undefined assertions in client/tests/*.{ts,tsx}", t => {
+  const { write, check } = repository(t);
+  const badTsx = [
+    'assert.equal(view.querySelector(".a"), null);',
+    'assert.strictEqual(view.querySelector(".a"), null);',
+    'assert.notEqual(view.querySelector(".a"), null);',
+    'assert.notStrictEqual(view.querySelector(".a"), null);',
+    'assert.equal(view.querySelector(".a"), undefined);',
+    'assert.strictEqual(view.querySelector(".a"), undefined);',
+    'assert.notEqual(view.querySelector(".a"), undefined);',
+    'assert.notStrictEqual(view.querySelector(".a"), undefined);',
+    'assert.equal(null, view.querySelector(".a"));',
+    'assert.strictEqual(undefined, view.querySelector(".a"));',
+    'assert.notEqual(null, view.querySelector(".a"));',
+    'assert.notStrictEqual(undefined, view.querySelector(".a"), "must exist");',
+    'assert.equal(view?.querySelector(".a"), null);',
+    'assert.equal(view.querySelector?.(".a"), undefined);',
+    'assert.equal(view.querySelector<HTMLButtonElement>("button"), null);',
+    'assert.equal((view.querySelector(".a")), (null));',
+    'assert.equal(view.querySelector(".a")!, null);',
+    'assert.equal(view.querySelector(".a") as Element | null, null);',
+    'assert.equal(view.querySelector(".a") satisfies Element | null, null as Element | null);',
+    'assert.strict.equal(document.body.querySelector(".a"), null);',
+    'assert.equal(find(view, "article").querySelector(".a"), null, "hidden");',
+  ];
+  const badTs = [
+    'assert.equal(<Element | null>view.querySelector(".a"), null);',
+    'assert.equal(null, <Element | null>view.querySelector(".a"));',
+    "assert.equal(\n  view.querySelector(\".multiline\"),\n  null,\n);",
+  ];
+  const tsxFile = "client/tests/new-dom.test.tsx";
+  const tsFile = "client/tests/new-dom.test.ts";
+  write(tsxFile, badTsx.join("\n"));
+  write(tsFile, badTs.join("\n"));
+  check(1, [
+    ...badTsx.map((_, i) => `${tsxFile}:${i + 1} ${queryNullRule}`),
+    `${tsFile}:1 ${queryNullRule}`,
+    `${tsFile}:2 ${queryNullRule}`,
+    `${tsFile}:3 ${queryNullRule}`,
+    "assert.equal(el.querySelectorAll(...).length, 0)",
+    "assert.ok(!el.querySelector(...))",
+  ]);
+});
+
+test("happy-dom query rule allows safe DOM assertions and non-Happy-DOM directories", t => {
+  const { write, check } = repository(t);
+  const safeCases = [
+    'assert.equal(view.querySelector(".a")?.textContent, undefined);',
+    'assert.equal(view.querySelector(".a")?.textContent, null);',
+    'assert.equal(view.querySelector(".a")?.getAttribute("aria-current"), null);',
+    'assert.equal(view.querySelector(".a")!.getAttribute("title"), null);',
+    'assert.equal(view.querySelector<HTMLInputElement>("input")?.value, undefined);',
+    'assert.equal(view.querySelector(".a")?.textContent ?? null, null);',
+    'assert.ok(!view.querySelector(".a"));',
+    'assert.ok(view.querySelector(".a"));',
+    'assert.equal(Boolean(view.querySelector(".a")), false);',
+    'assert.equal(!view.querySelector(".a"), true);',
+    'assert.equal(!!view.querySelector(".a"), false);',
+    'assert.equal(view.querySelector(".a") === null, true);',
+    'assert.equal(view.querySelector(".a") !== null, false);',
+    'assert.equal(view.querySelectorAll(".a").length, 0);',
+    'assert.strictEqual(view.querySelectorAll(".a").length, 0);',
+    'assert.equal(fieldMessage(view.querySelector("#x")!), null);',
+    'assert.equal(document.activeElement, view.querySelector("button"));',
+    'assert.equal(document.activeElement, view.querySelector("button"), undefined);',
+    'assert.equal(view.querySelector("button"), palette as Element | null);',
+    'assert.equal(view.querySelector("button"), other as null);',
+    'assert.equal(view.querySelector("button"), other as undefined);',
+    'assert.equal(view.querySelector("button"), other satisfies null);',
+    'const sample = "assert.equal(view.querySelector(\'.a\'), null)";',
+    'other.equal(view.querySelector(".a"), null);',
+  ].join("\n");
+  write("client/tests/safe-dom.test.tsx", safeCases);
+  write("client/tests/safe-dom.test.ts", safeCases);
+  for (const outside of [
+    "client/tests/layout/flow-layout.ts",
+    "client/tests/hc/link.test.ts",
+    "client/src/view.tsx",
+    "client/tests/other.cjs",
+  ]) {
+    write(outside, 'assert.equal(view.querySelector(".a"), null);');
+  }
+  check(0);
+});
+
+test("happy-dom query debt is monotonic and rejects same-hunk and cross-hunk additions", t => {
+  const file = "client/tests/legacy-dom.test.tsx";
+  const filler = Array.from({ length: 14 }, (_, i) => `export const step${i} = ${i};`);
+  const legacy = [
+    'assert.equal(view.querySelector(".old"), null);',
+    ...filler,
+    'assert.equal(view.querySelector(".safe")?.textContent, null);',
+  ].join("\n");
+  const { git, write, check } = repository(t, {
+    [file]: legacy,
+    [happyDomDebt]: JSON.stringify({ [file]: 1 }),
+  });
+  check(0);
+
+  write(file, legacy.replace('".old"', '".renamed"'));
+  check(0);
+
+  write(file, legacy.replace('".old"), null);', '".old"), null);\nassert.equal(view.querySelector(".same-hunk"), null);'));
+  check(1, [`${file}:2 ${queryNullRule}`, "actual 2", "debt 1", "base limit 1"]);
+
+  write(happyDomDebt, JSON.stringify({ [file]: 2 }));
+  check(1, [`${file}:2 ${queryNullRule}`, "debt 2", "base limit 1"]);
+
+  write(happyDomDebt, JSON.stringify({ [file]: 1 }));
+  const crossHunk = legacy
+    .replace('assert.equal(view.querySelector(".old"), null);', 'assert.equal(view.querySelectorAll(".old").length, 0);')
+    .replace('?.textContent', "");
+  write(file, crossHunk);
+  check(1, [
+    `${file}:${filler.length + 2} ${queryNullRule}`,
+    "cannot offset",
+    `lower the recorded count for ${file} in ${happyDomDebt}`,
+  ]);
+
+  const cleaned = legacy.replace('assert.equal(view.querySelector(".old"), null);', 'assert.ok(!view.querySelector(".old"));');
+  write(file, cleaned);
+  check(1, [file, "actual 0", "debt 1", happyDomDebt]);
+  write(happyDomDebt, "{}");
+  check(0);
+
+  write(file, legacy);
+  write(happyDomDebt, JSON.stringify({ [file]: 1 }));
+  const renamed = "client/tests/renamed-dom.test.tsx";
+  git("mv", file, renamed);
+  write(happyDomDebt, JSON.stringify({ [renamed]: 1 }));
+  check(0);
+  write(renamed, crossHunk);
+  check(1, [`${renamed}:${filler.length + 2} ${queryNullRule}`]);
+});

@@ -4,7 +4,7 @@ import type { Locator, Page } from "playwright-core";
 import type { Entity, Session } from "../../src/generated/contract";
 import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
-import { checkUiBaseline, eachWindow, usesColorToken } from "./browser";
+import { checkUiBaseline, dragSeparator, eachWindow, measureContrast, usesColorToken } from "./browser";
 import { checkRailFooter } from "./desktop-updates";
 import { showcaseScenario } from "./workspace-showcase";
 
@@ -12,6 +12,7 @@ const machine = "gpu-box-01-prod-01-accelerator-remote-machine";
 const model = "gpt-5.4-codex-2026-03-05";
 const project = "Troupe desktop navigation and delivery infrastructure";
 const waiting = "Check multi-instance release status and recovery paths · Verify release readiness for every target";
+const blockedError = "Diagnose worktree prepare failure across remote build machines";
 const archiveName = "Verify cross-platform delivery and review the final integration notes";
 const archiveDate = (day: number) => new Date(2026, 11, day, 15, 47).toISOString();
 
@@ -33,27 +34,35 @@ function busyWorkspace() {
 
   for (let index = 1; index < 20; index++) {
     const id = "session:rail-" + index;
-    const name = index === 1 ? waiting : "Review cross-platform release notes and integration status · Release history " + index;
+    const name = index === 1 ? waiting : index === 7 ? blockedError : "Review cross-platform release notes and integration status · Release history " + index;
     if (index % 3 === 0) {
       publish({ resource: "session", value: { ...draft, id, name } });
       continue;
     }
     const worktreeId = "wt:rail-" + index;
     const delivered = index % 3 === 2;
-    const count = index === 1 ? 5 : 1;
+    const count = index === 1 || index === 4 ? 5 : 1;
     publish({ resource: "session", value: { ...base, id, name, worktreeId, phase: delivered ? "delivered" : "executing",
       managerTerminal: { machineId: "machine:primary", hcTerminalId: "primary/manager-" + index } } });
+    const roles = [{ ...team.config.roles[0], count }];
+    if (index === 1) {
+      roles.push(team.config.roles[1]);
+      publish({ resource: "pane", value: { ...pane("pane:shell", "shell", "primary/shell"), sessionId: id, worktreeId } });
+    }
     publish({ resource: "worktree", value: { ...worktree, id: worktreeId, sessionId: id,
-      frozenTeam: { ...worktree.frozenTeam, team: { ...team, config: { ...team.config, roles: [{ ...team.config.roles[0], count }] } } },
+      frozenTeam: { ...worktree.frozenTeam, team: { ...team, config: { ...team.config, roles } } },
       activity: { kind: delivered ? "done" : "working" },
       deliveryBranches: [{ branch: "rd/release-" + index, state: delivered ? "merged" : "open",
         prUrl: "https://github.com/example/desktop/pull/" + (12344 + index) }] } });
     for (let i = 1; i <= count; i++) {
       const agent = "rd-" + index + "-" + i;
+      const activity = index === 1 && i === 5
+        ? { kind: "blocked" as const, reason: "question" as const, message: "Ship this build?", actions: ["openTerminal" as const] }
+        : index === 7
+          ? { kind: "blocked" as const, reason: "error" as const, message: "Prepare exited 1", actions: ["openTerminal" as const] }
+          : { kind: delivered ? "done" as const : "working" as const };
       publish({ resource: "pane", value: { ...pane("pane:" + agent, agent, "primary/" + agent), sessionId: id, worktreeId,
-        role: { roleId: "role:rd", agent }, state: { kind: "known", activity: i === 5
-          ? { kind: "blocked", reason: "question", message: "Ship this build?", actions: ["openTerminal"] }
-          : { kind: delivered ? "done" : "working" } } } });
+        role: { roleId: "role:rd", agent }, state: { kind: "known", activity } } });
     }
   }
   function archive(id: string, name: string, archivedAt?: string, managerId = draft.managerId) {
@@ -111,7 +120,7 @@ async function checkRail(rail: Locator, width: number) {
   assert.ok(await rail.locator("button").evaluateAll((nodes, size) => nodes.every(node => {
     const box = node.getBoundingClientRect();
     return box.width === size && box.height === size;
-  }), tileSize), "Size every Project and footer button to " + tileSize + "px square");
+  }), tileSize), "Keep all Project rail buttons at " + tileSize + "px square");
   const last = (await projects.last().boundingBox())!;
   const add = (await scroll.getByRole("button", { name: "New project" }).boundingBox())!;
   const footer = (await rail.locator(".sidebar-app-foot").boundingBox())!;
@@ -214,16 +223,18 @@ async function checkFilter(sidebar: Locator, size: string, width: number, mode: 
   assert.ok(await input.evaluate(el => el === document.activeElement), "Return focus to the field after clearing");
 }
 
-async function checkRows(sidebar: Locator, state: string, groupedIndent: number) {
-  const problems = await sidebar.evaluate((root, indent) => {
+async function checkRows(sidebar: Locator, state: string) {
+  const problems = await sidebar.evaluate(root => {
+    const compact = root.clientWidth < 260;
+    const indent = compact ? 4 : 8;
+    const caretWidth = compact ? 16 : 20;
     const issues: string[] = [];
     const containers = [
       ".project-rail", ".rail-scroll", ".rail-projects", ".sidebar-app-foot", ".project-focus-pane", ".project-focus-header", ".tree-hosting-row",
-      ".sidebar-progress-card", ".tree-filter", ".tree-filter-field", ".session-sidebar", ".tree-action-row", ".tree-task-row", ".task-indicators",
-      ".task-pr", ".mini-role-dots", ".tree-team-block", ".role-strip-main", ".instance-pill", ".overview-blocked",
-      ".overview-project-heading", ".overview-counts", ".sidebar-task", ".bench-toggle", ".bench-bar", ".bench-panel", ".bench-list",
-      ".session-sidebar details > summary",
-      ".archive-bucket-head", ".archive-bucket-rows", ".archived-time",
+      ".sidebar-progress-card", ".progress-filters button", ".tree-filter", ".tree-filter-field", ".session-sidebar", ".task-lane-header", ".lane-sub-badge",
+      ".tree-action-row", ".tree-task-row", ".task-indicators", ".task-pr", ".task-reason-chip", ".mini-role-dots", ".tree-team-block", ".role-strip-main",
+      ".instance-pill", ".role-summary-pill", ".overview-blocked", ".overview-project-heading", ".overview-counts", ".sidebar-task", ".bench-toggle", ".bench-bar",
+      ".bench-panel", ".bench-list", ".session-sidebar details > summary", ".archive-bucket-head", ".archive-bucket-rows", ".archived-time",
     ];
     for (const node of root.querySelectorAll(containers.join(","))) {
       if (node.scrollWidth > node.clientWidth + 1) issues.push(node.className + " needs " + node.scrollWidth + "px in " + node.clientWidth + "px");
@@ -237,7 +248,8 @@ async function checkRows(sidebar: Locator, state: string, groupedIndent: number)
       let end = outer.left;
       for (const item of row.children) {
         const box = item.getBoundingClientRect();
-        if (item.matches(".task-indicators:empty") || (item.matches(".archived-project-tag") && !box.width)) continue;
+        if (item.matches(".task-indicators:empty") || (item.matches(".archived-project-tag, .task-reason-chip, .task-indicators, .inline-pills, .role-grid-button, .role-summary-pill")
+          && getComputedStyle(item).display === "none")) continue;
         if (!box.width || box.left < end - 1 || box.right > outer.right + 1 || box.top < outer.top - 1 || box.bottom > outer.bottom + 1
           || Math.abs(box.top + box.height / 2 - outer.top - outer.height / 2) > 1) {
           issues.push(row.className + " / " + item.getAttribute("class") + " clipped, overlapping or off center");
@@ -253,6 +265,11 @@ async function checkRows(sidebar: Locator, state: string, groupedIndent: number)
       const lane = task.closest(".task-lane")?.querySelector(".task-lane-header");
       const header = task.querySelector(".tree-task-header")!.getBoundingClientRect();
       const team = task.querySelector(".tree-team-block");
+      const caret = task.querySelector(".tree-caret-btn, .tree-caret-spacer")!.getBoundingClientRect();
+      const icon = task.querySelector(".task-status svg")!.getBoundingClientRect();
+      if (caret.width !== caretWidth || icon.left !== caret.right + (compact ? 1 : 4)) {
+        issues.push("Keep the task caret and spacer equally wide and inset the task icon consistently");
+      }
       const expected = lane || team ? indent : 0;
       if (header.left - (lane ?? list).getBoundingClientRect().left !== expected) {
         issues.push((lane ? "Grouped" : "Flat") + " task header must start " + expected + "px inside its parent");
@@ -272,10 +289,29 @@ async function checkRows(sidebar: Locator, state: string, groupedIndent: number)
       }
       if (team.getBoundingClientRect().top - header.bottom !== 2 || drawer.paddingTop !== "0px" || drawer.paddingLeft !== "0px"
         || drawer.borderTopWidth !== "0px" || drawer.borderLeftWidth !== "0px" || drawer.gap !== "1px"
-        || (root.clientWidth > 284 && drawer.marginLeft !== "20px")) {
+        || parseFloat(drawer.marginLeft) !== caretWidth) {
         issues.push("Indent Team rows without top or left borders, leaving 2px after the header and 1px between rows");
       }
-      const caret = task.querySelector(".tree-caret-btn")!.getBoundingClientRect();
+      for (const marker of team.querySelectorAll(".tree-rail-slot > *")) {
+        const offset = marker.getBoundingClientRect().left - icon.left;
+        if (offset !== 0) issues.push(marker.getAttribute("class") + " is " + offset + "px away from the task icon's left edge");
+      }
+      for (const row of team.querySelectorAll(".role-strip-row:has(.inline-pills)")) {
+        const pills = row.querySelector(".inline-pills")!;
+        const grid = row.querySelector(".role-grid-button")!;
+        const summary = row.querySelector(".role-summary-pill")!;
+        if (pills.checkVisibility() === compact || grid.checkVisibility() === compact || summary.checkVisibility() !== compact) {
+          issues.push("Switch between the summary and the separate instance pills and grid at 260px");
+        }
+        const label = row.querySelector(".tree-role-name")!;
+        const name = label.getBoundingClientRect();
+        const text = document.createElement("canvas").getContext("2d")!;
+        text.font = getComputedStyle(label).font;
+        const gap = (compact ? summary : pills).getBoundingClientRect().left - name.right;
+        if (name.width < text.measureText("RD…").width || gap < (compact ? 2 : 3)) {
+          issues.push("Keep RD readable before the ellipsis and separate from the pills. Role width " + name.width + "px, gap " + gap + "px");
+        }
+      }
       if (style.position !== "relative" || rail.position !== "absolute" || rail.content === "none" || rail.width !== "2px"
         || rail.top !== "4px" || rail.bottom !== "4px" || rail.borderRadius !== "999px" || rail.left !== (indent === 4 ? "0px" : "1px")
         || box.left + parseFloat(rail.left) + parseFloat(rail.width) >= caret.left) {
@@ -291,17 +327,19 @@ async function checkRows(sidebar: Locator, state: string, groupedIndent: number)
         }
       }
     }
-    for (const pill of root.querySelectorAll(".task-pr, .mini-role-dots, .mini-role-dots > span")) {
+    for (const pill of root.querySelectorAll(".task-pr, .mini-role-dots, .mini-role-dots > span, .task-reason-chip, .lane-sub-badge")) {
+      if (getComputedStyle(pill).display === "none") continue;
       const range = document.createRange();
       range.selectNodeContents(pill);
       if (!pill.checkVisibility({ opacityProperty: true, visibilityProperty: true })
-        || pill.scrollHeight > pill.clientHeight + 1 || (pill.matches(".task-pr") && range.getClientRects().length !== 1)) {
+        || pill.scrollHeight > pill.clientHeight + 1
+        || (pill.matches(".task-pr, .task-reason-chip, .lane-sub-badge") && range.getClientRects().length !== 1)) {
         issues.push(pill.className + " is hidden or wraps vertically");
       }
     }
     for (const team of root.querySelectorAll(".tree-team-block")) {
       const manager = team.querySelector(".tree-node-left > span:last-child")!.getBoundingClientRect();
-      for (const role of team.querySelectorAll(".tree-role-name, .bench-label")) {
+      for (const role of team.querySelectorAll(".tree-role-name, .tree-inst-label, .bench-label")) {
         const label = role.getBoundingClientRect();
         if (!label.width) issues.push("Reserve space for Role and On call labels");
         if (!role.closest(".bench-panel") && Math.abs(manager.left - label.left) > 1) {
@@ -310,7 +348,7 @@ async function checkRows(sidebar: Locator, state: string, groupedIndent: number)
       }
     }
     return [...new Set(issues)];
-  }, groupedIndent);
+  });
   assert.deepEqual(problems, [], state + ": keep sidebar controls aligned and badges fully visible on one line");
 }
 
@@ -322,7 +360,7 @@ async function check(page: Page, size: string, out: string) {
   const card = sidebar.locator(".sidebar-progress-card");
   const width = size === "800x600" ? 200 : 308;
   const capture = async (state: string) => {
-    await checkRows(sidebar, size + " " + state, width === 200 ? 4 : 8);
+    await checkRows(sidebar, size + " " + state);
     await checkUiBaseline(page, size + " sidebar " + state);
     await page.screenshot({ path: join(out, "sidebar-rail-" + state + "-" + size + ".png"), animations: "disabled" });
   };
@@ -335,25 +373,48 @@ async function check(page: Page, size: string, out: string) {
   await header.getByRole("button", { name: "Check hosting access for " + project }).click({ trial: true });
   assert.equal(await card.locator(".sidebar-progress-heading strong").textContent(), "6/20 done · 30%");
   assert.equal(await list.locator(".sidebar-task").count(), 20);
-  assert.deepEqual(await list.locator(".task-lane-header span:first-of-type").allTextContents(), ["Waiting", "Running", "Done", "Draft / Idle"]);
+  assert.deepEqual(await list.locator(".task-lane-header span:first-of-type").allTextContents(), ["Waiting", "Running", "Done"]);
   await page.mouse.move(0, 0);
   const chevrons = list.locator(".task-lane-header .tree-caret-btn .troupe-icon");
-  assert.equal(await chevrons.count(), 4, "Give each task lane a disclosure arrow");
+  assert.equal(await chevrons.count(), 3, "Give each task lane a disclosure arrow");
   assert.ok(await chevrons.evaluateAll(nodes => nodes.every(icon =>
     getComputedStyle(icon).stroke === getComputedStyle(icon.closest(".task-lane-header")!).color)),
     "Inherit each lane's status color on its arrow when not hovered");
+  const waitFilter = card.getByRole("button", { name: "Wait 8", exact: true });
+  const dotSize = width < 260 ? 4 : 5;
+  assert.deepEqual(await waitFilter.locator(".wait-alert-dot").evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return [box.width, box.height];
+  }), [dotSize, dotSize], "Render the Wait alert dot at " + dotSize + "px");
+  const subBadge = list.locator(".lane-sub-badge");
+  assert.equal(await subBadge.textContent(), "2 blocked");
+  assert.equal(await subBadge.isVisible(), width >= 260, "Hide the blocked lane badge below 260px");
+  assert.equal(await list.locator(".task-indicators span", { hasText: /^Draft$/ }).count(), 0, "Remove trailing Draft labels");
   assert.equal(await list.locator(".archived-sessions summary").textContent(), "Archived (4)");
   const multi = list.locator(".sidebar-task").filter({ hasText: waiting });
+  const errorTask = list.locator(".sidebar-task").filter({ hasText: blockedError });
+  const workingMulti = list.locator(".sidebar-task").filter({ hasText: "Release history 4" });
   assert.equal(await multi.locator(".task-pr.open").textContent(), "#12345");
   assert.equal(await list.locator(".task-pr.merged").filter({ hasText: "#12346" }).count(), 1);
-  assert.equal(await multi.locator(".mini-role-dots .dot").count(), 4);
-  assert.equal(await multi.locator(".mini-role-dots").textContent(), "+1");
+  assert.equal(await multi.locator(".task-reason-chip").textContent(), "Question");
+  assert.equal(await multi.locator(".task-reason-chip").isVisible(), width >= 260, "Hide task reason chips below 260px");
+  assert.equal(await multi.locator(".mini-role-dots").count(), 0, "Replace mini-role-dots with reason chip on blocked rows");
+  assert.equal(await errorTask.locator(".task-reason-chip.is-error").textContent(), "Error");
+  assert.equal(await errorTask.locator(".task-reason-chip.is-error").isVisible(), width >= 260);
+  assert.equal(await workingMulti.locator(".mini-role-dots .dot").count(), 4);
+  assert.equal(await workingMulti.locator(".mini-role-dots").textContent(), "+1");
+  assert.deepEqual(await list.locator(".task-lane").first().locator(".sidebar-task").evaluateAll(nodes =>
+    nodes.slice(0, 3).map(node => node.getAttribute("data-status"))), ["blocked", "blocked", "idle"],
+    "Pin blocked tasks ahead of calm waiting tasks inside Waiting");
   assert.equal(await list.locator(".tree-team-block").count(), 0);
   await capture("grouped");
+  await errorTask.locator(".tree-task-row").hover();
+  await checkUiBaseline(page, size + " blocked error hover");
+  await page.mouse.move(0, 0);
   await checkFilter(sidebar, size, width, "project");
 
-  const waitFilter = card.getByRole("button", { name: "Wait 1", exact: true });
   await waitFilter.click();
+  assert.equal(await list.locator(".sidebar-task").count(), 8, "Wait filter includes both blocked and idle tasks");
   const laneToggle = list.getByRole("button", { name: "Toggle Waiting tasks" });
   assert.ok(await laneToggle.isDisabled(), "Disable lane toggles while filtering");
   await laneToggle.hover();
@@ -390,30 +451,61 @@ async function check(page: Page, size: string, out: string) {
   await multi.locator(".tree-caret-btn").click();
   const team = multi.locator(".tree-team-block");
   await team.scrollIntoViewIfNeeded();
-  await checkRows(sidebar, size + " expanded", width === 200 ? 4 : 8);
+  await checkRows(sidebar, size + " expanded");
   assert.ok(await usesColorToken(multi.locator(".tree-task-row"), "color", "--foreground"), "Brighten the expanded task title");
   assert.equal(await team.locator(".instance-pill").count(), 5);
   assert.equal(await team.locator(".instance-pill").last().textContent(), "+1");
-  assert.ok(await team.evaluate(el => {
-    const name = el.querySelector(".tree-role-name")!.getBoundingClientRect();
-    const strip = el.querySelector(".inline-pills")!.getBoundingClientRect();
-    return name.width >= 16 && strip.left - name.right >= 2;
-  }), "Leave room for the Role name and a gap before the five-instance strip even at 200px");
   await page.emulateMedia({ reducedMotion: "reduce" });
   const opacity = () => multi.evaluate(el => getComputedStyle(el, "::before").opacity);
   await page.mouse.move(0, 0);
   assert.equal(await opacity(), "0.95", "Brighten the rail while the chevron has focus");
   await sidebar.getByRole("button", { name: "Grouped", exact: true }).focus();
   assert.equal(await opacity(), "0.62", "Dim an inactive rail");
-  await team.locator(".role-grid-button").hover();
+  await team.locator(".role-grid-button:visible, .role-summary-pill:visible").hover();
   assert.equal(await opacity(), "0.95", "Brighten the rail on Team hover");
   assert.equal(await multi.evaluate(el => getComputedStyle(el, "::before").transitionDuration), "0s");
   await capture("team");
+  const widths = size === "800x600" ? [200] : size === "1280x800" ? [259, 260, 277, 284, 285, 308] : [420, 308];
+  for (const target of widths) {
+    const delta = target - (await sidebar.boundingBox())!.width;
+    if (delta) await dragSeparator(page, "Resize sidebar", delta);
+    assert.equal((await sidebar.boundingBox())!.width, target);
+    const compact = target < 260;
+    const summary = team.locator(".role-summary-pill");
+    assert.deepEqual(await team.locator(".instance-pill:visible").allTextContents(), compact ? [] : ["1", "2", "3", "4", "+1"]);
+    assert.equal(await team.locator(".role-grid-button").isVisible(), !compact);
+    assert.equal(await summary.isVisible(), compact);
+    await multi.scrollIntoViewIfNeeded();
+    await (compact ? summary : team.locator(".role-grid-button")).hover();
+    assert.equal(await team.locator(".role-strip-row > :is(.tree-more, .role-add):visible").count(), 2);
+    for (const theme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      if (compact) {
+        assert.equal(await summary.textContent(), "5");
+        assert.equal(await summary.getAttribute("data-activity"), "blocked");
+        assert.ok(await usesColorToken(summary, "backgroundColor", "--amber-soft"));
+        const warning = summary.locator("svg");
+        assert.ok(await warning.evaluate(el => getComputedStyle(el).stroke === getComputedStyle(el).color
+          && el.getBoundingClientRect().width === 12), "Pair the count with a visible warning icon");
+        const text = await measureContrast(summary);
+        const icon = await measureContrast(warning);
+        console.log(`${target}px ${theme} summary contrast: text=${text.ratio}, icon=${icon.ratio}`);
+        assert.ok(Math.min(text.ratio, icon.ratio) >= 4.5, "Keep the count and warning legible over the hovered row");
+      }
+      await capture(`team-${theme}-${target}`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: null });
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await multi.locator(".tree-caret-btn").click();
   const single = list.getByRole("button", { name: "Toggle Workspace navigation team" });
   await single.click();
   await list.locator(".tree-team-block .role-strip-status").scrollIntoViewIfNeeded();
+  const reviewer = list.locator(".role-strip-main", { hasText: "Reviewer" });
+  assert.equal(await reviewer.locator(".role-strip-status").innerText(), width < 260 ? "Run" : "Working");
+  assert.ok(await reviewer.locator(".tree-role-name, .role-strip-status").evaluateAll(nodes =>
+    nodes.every(node => node.scrollWidth <= node.clientWidth)), "Fit the single Reviewer name and status beside both actions");
   await capture("single");
   await list.getByRole("button", { name: /^On call/ }).click();
   await list.locator(".bench-bar").scrollIntoViewIfNeeded();
@@ -449,11 +541,18 @@ async function check(page: Page, size: string, out: string) {
   await rail.getByRole("button", { name: "All projects overview" }).click();
   assert.equal(await sidebar.locator(".overview-heading").textContent(), "All Projects");
   assert.equal(await card.locator(".sidebar-progress-heading strong").textContent(), "6/22 done · 27%");
+  assert.ok(await card.getByRole("button", { name: "Wait 10", exact: true }).locator(".wait-alert-dot").isVisible());
   assert.deepEqual(await list.locator("h3").allTextContents(), ["Needs input", "Projects"]);
-  assert.equal(await list.locator(".overview-blocked .tree-task-name").textContent(), waiting);
+  assert.deepEqual(await list.locator(".overview-blocked .tree-task-name").allTextContents(), [waiting, blockedError]);
   assert.equal(await list.locator(".overview-project .sidebar-progress-bar").count(), 4);
+  const primaryOverviewWait = list.locator(".overview-project").first().locator(".overview-wait-chip");
+  assert.equal(await primaryOverviewWait.textContent(), "8 wait");
+  assert.equal(await primaryOverviewWait.locator(".wait-alert-dot").count(), 1);
+  const docsOverviewWait = list.locator(".overview-project", { hasText: "docs ·" }).locator(".overview-wait-chip");
+  assert.equal(await docsOverviewWait.textContent(), "1 wait");
+  assert.equal(await docsOverviewWait.locator(".wait-alert-dot").count(), 0);
   assert.equal(await list.locator(".closed-projects summary").textContent(), "Closed Projects (1)");
-  await list.locator(".overview-blocked .tree-task-row").hover();
+  await list.locator(".overview-blocked .tree-task-row").first().hover();
   await capture("all");
   const warning = list.locator(".tree-unrecognized > summary");
   const warningColor = await warning.evaluate(el => getComputedStyle(el).color);
@@ -497,11 +596,47 @@ async function check(page: Page, size: string, out: string) {
   assert.equal(await time.textContent(), "Dec 17, 2026, 15:47");
   assert.equal(await time.getAttribute("datetime"), archiveDate(17));
   await archive.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const today = archive.locator('.archive-bucket[aria-label="Today"]');
+  const toggle = today.locator(".archive-bucket-head");
+  const selected = today.locator('.tree-task-row[aria-current="true"] .tree-task-name');
+  assert.equal(await selected.textContent(), archiveName);
+  assert.ok(await toggle.isEnabled(), "Allow collapsing Today while its archive is selected");
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await today.locator(".tree-task-row").count(), 0);
+  assert.ok(await time.isVisible());
+  await capture("archive-collapsed");
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  assert.ok(await selected.isVisible());
+  assert.equal(await selected.textContent(), archiveName);
   await capture("archive-summary");
 
+  await rail.getByRole("button", { name: "Focus project: docs · Cross-team deployment and release archive" }).click();
+  assert.equal(await card.getByRole("button", { name: "Wait 1", exact: true }).locator(".wait-alert-dot").count(), 0,
+    "Omit the Wait alert dot when a project has only calm waiting tasks");
+  assert.equal(await list.locator(".task-lane-header.progress-wait-calm").count(), 1);
+  assert.equal(await list.locator(".lane-sub-badge").count(), 0);
+  await capture("calm");
+
   await rail.getByRole("button", { name: "Focus project: Empty" }).click();
+  assert.ok(await page.locator(".project-home").isVisible());
   await checkFilter(sidebar, size, width, "no-manager");
   await capture("no-manager");
+  await rail.getByRole("button", { name: "Focus project: " + project }).click();
+  assert.equal(await page.locator(".topbar-task").textContent(), "Workspace navigation");
+  assert.equal(await list.locator(".tree-task-row.active .tree-task-name").textContent(), "Workspace navigation");
+  await list.evaluate(el => { el.scrollTop = 0; });
+  await capture("switch-back");
+  await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await sidebar.locator(".pending-pill").click();
+  const selectedPill = team.locator(width < 260 ? ".role-summary-pill[aria-current]" : ".instance-pill[aria-current]");
+  await selectedPill.waitFor();
+  assert.ok(await selectedPill.evaluate(el => {
+    const viewport = el.closest(".session-sidebar")!.getBoundingClientRect();
+    const pill = el.getBoundingClientRect();
+    return pill.top >= viewport.top && pill.bottom <= viewport.bottom;
+  }), "Scroll the visible control for the fifth blocked instance into view");
   console.log(size + " passed 20 tasks at " + width + "px, pinned progress, Team, Flat, All and hosting warning");
 }
 

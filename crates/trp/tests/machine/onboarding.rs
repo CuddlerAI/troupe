@@ -399,11 +399,6 @@ exec hc "$@"
             json!({"name":"Codex","cli":"codex","model":"fixture","flags":[]}),
             RPC_TIMEOUT,
         );
-        let team = client.call(
-            "team.create",
-            json!({"config":{"name":"RD","roles":[]}}),
-            RPC_TIMEOUT,
-        );
         let repo = core.root().join("repo");
         fs::create_dir(&repo).unwrap();
         let project = client.call(
@@ -411,6 +406,11 @@ exec hc "$@"
             json!({"name":"sample","repository":"repo","integrationBranch":"integration","hostingUrl":"",
                 "worktreeRoot":core.root().join("trees"),"repositories":[{"machineId":id,"path":repo}],
                 "primaryMachineId":id,"rules":"","prepareCommand":""}),
+            RPC_TIMEOUT,
+        );
+        let team = client.call(
+            "team.create",
+            json!({"projectId":project["id"],"config":{"name":"RD","roles":[]}}),
             RPC_TIMEOUT,
         );
         let manager = client.call(
@@ -960,17 +960,17 @@ fn isolated_hc_registers_installs_checks_and_removes_a_linux_machine() {
         json!({"name":"Claude","cli":"claude","model":"fixture","flags":[]}),
         RPC_TIMEOUT,
     );
-    let team = reader.call(
-        "team.create",
-        json!({"config":{"name":"RD","roles":[]}}),
-        RPC_TIMEOUT,
-    );
     fs::create_dir(remote.root().join("repo")).unwrap();
     let project = reader.call(
         "project.create",
         json!({"name":"sample","repository":"repo","integrationBranch":"integration","hostingUrl":"",
             "worktreeRoot":remote.root().join("trees"),"repositories":[{"machineId":m["id"],"path":remote.root().join("repo")}],
             "primaryMachineId":m["id"],"rules":"","prepareCommand":""}),
+        RPC_TIMEOUT,
+    );
+    let team = reader.call(
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"RD","roles":[]}}),
         RPC_TIMEOUT,
     );
     let manager = reader.call(

@@ -22,10 +22,10 @@ type Gesture = {
 
 const wideScreen = "(min-width: 900px)";
 const health = {
-  ok: { label: "Healthy", icon: "check" },
+  ok: { label: "Healthy", icon: "check-circle" },
   warn: { label: "Warning", icon: "warning" },
-  error: { label: "Unhealthy", icon: "close" },
-  neutral: { label: "Neutral", icon: "minus" },
+  error: { label: "Unhealthy", icon: "alert-circle" },
+  neutral: { label: "Neutral", icon: "dot" },
 } as const;
 
 function position({ x, y, w, h }: BoardPlacement): CSSProperties {
@@ -134,11 +134,14 @@ export function WidgetCanvas({ board, layout, store, saving }: {
     const target = event.target;
     if (!grid.current || !(target instanceof Element) || target.closest("button, [tabindex]") || gesture ||
         saving || event.button !== 0 || !event.isPrimary || !matchMedia(wideScreen).matches) return;
+    const resizeHandle = target.closest(".widget-resize");
+    const moveHandle = target.closest("header");
+    if (!resizeHandle && !moveHandle) return;
     const rect = grid.current.getBoundingClientRect();
     grid.current.setPointerCapture(event.pointerId);
     event.preventDefault();
     setGesture({
-      kind: target.closest(".widget-resize") ? "resize" : "move",
+      kind: resizeHandle ? "resize" : "move",
       tile, revision: board.revision, pointerId: event.pointerId,
       startX: event.clientX - rect.left, startY: event.clientY - rect.top,
       dx: 0, dy: 0, candidate: tile, valid: true,
@@ -181,13 +184,17 @@ export function WidgetCanvas({ board, layout, store, saving }: {
       const payload = board.snapshots[asset.id];
       const status = health[payload?.status ?? "neutral"];
       const active = gesture?.tile.widgetId === tile.widgetId ? gesture : null;
-      const style = position(active?.kind === "resize" && active.valid ? active.candidate : tile);
+      const placement = active?.kind === "resize" && active.valid ? active.candidate : tile;
+      const style = position(placement);
       if (active?.kind === "move") style.transform = `translate(${active.dx}px, ${active.dy}px)`;
-      return <article key={tile.widgetId} data-widget-id={tile.widgetId} data-status={payload?.status ?? "neutral"} aria-label={asset.title}
+      return <article key={tile.widgetId} data-widget-id={tile.widgetId} data-h={placement.h} data-status={payload?.status ?? "neutral"} aria-label={asset.title}
         className={`widget-card${active ? " widget-active" : ""}`} style={style} onPointerDown={event => start(event, tile)}>
         <header>
-          <span className="widget-health" role="img" aria-label={status.label} title={status.label}>
-            <span className="widget-status-dot" /><Icon name={status.icon} size={14} />
+          <span className="widget-head-left">
+            <span className="widget-grip" title="Drag to move" aria-hidden="true"><Icon name="grip" size={14} /></span>
+            <span className="widget-health" role="img" aria-label={status.label} title={status.label}>
+              <Icon name={status.icon} size={14} />
+            </span>
           </span>
           <h2 title={asset.title}>{asset.title}</h2>
           <WidgetActions tile={tile} asset={asset} layout={layout} index={index} saving={saving}

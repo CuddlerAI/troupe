@@ -12,12 +12,14 @@ import { ModalDialog } from "./modal-dialog";
 import { buildCliOrder } from "./model-spec";
 import type { ProjectAction } from "./project-actions";
 import { ProjectTeamFields, resolveTeamRoles } from "./project-team-fields";
+import type { RepoConfigEdit } from "./repo-config";
 import { RpcError } from "./rpc";
 import type { Notify } from "./toast-stack";
 
-function EditDialog({ title, submitLabel, className = "", locked = false, validate, onSave, onClose, children }: {
+function EditDialog({ title, submitLabel, initialFocus, className = "", locked = false, validate, onSave, onClose, children }: {
   title: string;
   submitLabel: string;
+  initialFocus?: string;
   className?: string;
   locked?: boolean;
   validate(form: HTMLFormElement): boolean;
@@ -26,6 +28,7 @@ function EditDialog({ title, submitLabel, className = "", locked = false, valida
   children: ReactNode;
 }) {
   const formId = useId();
+  const scrollTarget = useRef(initialFocus);
   const saving = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const busy = submitting || locked;
@@ -58,12 +61,17 @@ function EditDialog({ title, submitLabel, className = "", locked = false, valida
     }
   }
 
-  return <ModalDialog aria-label={title} className={className} onDismiss={dismiss} initialFocus='input[name="name"]'>
+  return <ModalDialog aria-label={title} className={className} onDismiss={dismiss} initialFocus={initialFocus ?? 'input[name="name"]'}>
     <div className="modal-head">
       <strong>{title}</strong>
       <button type="button" className="btn btn-ghost btn-sm" aria-label="Close" disabled={busy} onClick={dismiss}><Icon name="close" size={14} /></button>
     </div>
-    <form id={formId} className="modal-body" noValidate onSubmit={submit}>
+    <form id={formId} className="modal-body" noValidate onSubmit={submit} onFocus={event => {
+      if (scrollTarget.current && event.target.matches(scrollTarget.current)) {
+        scrollTarget.current = undefined;
+        event.target.scrollIntoView({ block: "center" });
+      }
+    }}>
       <fieldset className="form-stack" disabled={busy}>{children}</fieldset>
     </form>
     <div className="modal-foot">
@@ -100,15 +108,13 @@ const projectFields = {
 
 function projectTeamSettings(snapshot: Snapshot, project: Project, profileIds: Set<string>, roleDefaultModels: Record<string, string>) {
   const manager = snapshot.managers.find(item => item.projectId === project.id);
-  const team = snapshot.teams.find(item => item.id === manager?.config.defaultTeamId && (!item.projectId || item.projectId === project.id))
+  const team = snapshot.teams.find(item => item.id === manager?.config.defaultTeamId && item.projectId === project.id)
     ?? snapshot.teams.find(item => item.projectId === project.id);
-  const owned = team?.projectId === project.id;
   return {
     managerId: manager?.id,
-    teamId: owned ? team.id : undefined,
-    templateName: owned ? undefined : team?.config.name,
+    teamId: team?.id,
     config: {
-      name: owned ? team.config.name : `${project.config.name} Team`,
+      name: team?.config.name ?? `${project.config.name} Team`,
       roles: resolveTeamRoles(team?.config.roles ?? [], profileIds, roleDefaultModels),
     },
   };
@@ -119,9 +125,10 @@ function teamDraftError(config: TeamConfig, profileIds: Set<string>) {
   if (config.roles.some(member => !profileIds.has(member.cliOrder[0]))) return "Select a model for every role before saving.";
 }
 
-export function EditProjectModal({ client, project, snapshot, roleDefaultModels, desktopFiles, onNotify, onClose, onProjectAction, projectBusy }: {
+export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefaultModels, desktopFiles, onNotify, onClose, onProjectAction, projectBusy }: {
   client: ControlClient;
   project: Project;
+  repoEdit?: RepoConfigEdit;
   snapshot: Snapshot;
   roleDefaultModels: Record<string, string>;
   desktopFiles?: DesktopFiles;
@@ -137,6 +144,11 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
   const [teamEdits, setTeamEdits] = useState<{ target: ReturnType<typeof projectTeamSettings>; draft: TeamConfig }>();
   const target = teamEdits?.target ?? projectTeamSettings(snapshot, project, profileIds, roleDefaultModels);
   const teamDraft = teamEdits?.draft ?? target.config;
+  const source = repoEdit?.setting.kind;
+  const manager = source === "manager" ? snapshot.managers.find(item => item.id === target.managerId) : undefined;
+  const [managerChanges, setManagerChanges] = useState<{ handbook?: string; scope?: string }>({});
+  const managerChanged = manager && (managerChanges.handbook !== undefined && managerChanges.handbook !== manager.config.handbook ||
+    managerChanges.scope !== undefined && managerChanges.scope !== manager.config.scope);
   const [pendingDefaultTeamId, setPendingDefaultTeamId] = useState<string>();
   const [savedGeneral, setSavedGeneral] = useState<ProjectConfig>();
   const [changes, setChanges] = useState<Partial<ProjectConfig>>({});
@@ -204,7 +216,7 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
       try {
         const team = target.teamId ? await client.call("team.update", { id: target.teamId, config })
           : await client.call("team.create", { projectId: project.id, config });
-        setTeamEdits({ target: { ...target, teamId: team.id, config, templateName: undefined }, draft: { ...teamDraft, roles } });
+        setTeamEdits({ target: { ...target, teamId: team.id, config }, draft: { ...teamDraft, roles } });
         if (!target.teamId && target.managerId) {
           defaultTeamId = team.id;
           setPendingDefaultTeamId(team.id);
@@ -214,19 +226,27 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
         throw Error(`${generalProgress}Could not save the team. ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (defaultTeamId) {
+    if (defaultTeamId || managerChanged) {
       try {
-        const manager = client.store.getState().snapshot.managers.find(item => item.id === target.managerId);
-        if (!manager) throw Error("The Manager is no longer available.");
-        if (manager.config.defaultTeamId !== defaultTeamId) {
-          await client.call("manager.update", { id: manager.id, config: { ...manager.config, defaultTeamId } });
+        const latest = client.store.getState().snapshot.managers.find(item => item.id === target.managerId);
+        if (!latest) throw Error("The Manager is no longer available.");
+        if (managerChanged || (defaultTeamId && latest.config.defaultTeamId !== defaultTeamId)) {
+          const config = { ...latest.config, ...managerChanges, defaultTeamId: defaultTeamId ?? latest.config.defaultTeamId };
+          await client.call("manager.update", { id: latest.id, config });
         }
       } catch (err) {
+        if (managerChanged) {
+          setTab("General");
+          throw err;
+        }
         setTab("Team & roles");
         throw Error(`${generalProgress}Team saved. Could not switch the Manager's default team. ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    if (generalChanged || teamChanged || defaultTeamId) onNotify("Project settings saved", "success");
+    if (generalChanged || teamChanged || defaultTeamId || managerChanged) {
+      onNotify("Project settings saved", "success");
+      repoEdit?.onSaved();
+    }
   }
 
   function setMachineCommands(id: string, value?: MachineCommands) {
@@ -258,6 +278,16 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
     <label className="field">Project rules
       <textarea className="input" name="rules" value={draft.rules ?? ""} onChange={event => setChanges({ ...changes, rules: event.currentTarget.value })} />
     </label>
+    {manager && <>
+      <label className="field">Manager handbook
+        <textarea className="input" name="handbook" value={managerChanges.handbook ?? manager.config.handbook}
+          onChange={event => setManagerChanges({ ...managerChanges, handbook: event.currentTarget.value })} />
+      </label>
+      <label className="field">Manager scope
+        <textarea className="input" name="scope" value={managerChanges.scope ?? manager.config.scope}
+          onChange={event => setManagerChanges({ ...managerChanges, scope: event.currentTarget.value })} />
+      </label>
+    </>}
     <fieldset className="settings-group form-card">
       <legend>Repository paths</legend>
       {rows.map((row, index) => {
@@ -347,6 +377,7 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
   </div>;
 
   return <EditDialog title="Edit project settings" submitLabel="Save changes" className="project-settings-modal" onSave={save} onClose={onClose}
+    initialFocus={source === "rules" ? '[name="rules"]' : source === "commands" ? '[name="prepareCommand"]' : manager ? '[name="handbook"]' : undefined}
     locked={projectBusy}
     validate={form => {
       const firstError = Object.keys(fieldErrors).find(field => fieldErrors[field]);
@@ -361,8 +392,6 @@ export function EditProjectModal({ client, project, snapshot, roleDefaultModels,
         className={tab === item ? "seg-tab active" : "seg-tab"} onClick={() => setTab(item)}>{item}</button>)}
     </div>
     {tab === "General" ? generalFields : <div role="tabpanel" aria-label={tab} className="form-stack">
-      {target.templateName && <p className="dim-copy">This Project uses the global template "{target.templateName}".
-        Saving team changes will create a Project team copy and set it as the Manager's default team.</p>}
       {target.managerId || target.teamId ? <ProjectTeamFields validation={validation} snapshot={snapshot} config={teamDraft} onChange={nextTeam => setTeamEdits({ target, draft: nextTeam })}
         controlId={controlId} primaryMachineId={draft.primaryMachineId} roleDefaultModels={roleDefaultModels} profileIds={profileIds} />
         : <p className="dim-copy">This Project has no Manager or team to edit.</p>}

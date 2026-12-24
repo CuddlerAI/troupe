@@ -1,11 +1,12 @@
 mod build_info;
 mod cli_parsers;
+mod cli_rewind;
 pub(crate) use cli_parsers::{agy, claude, codex};
 pub(crate) use trp::{hook, transcript};
 mod archive;
 pub mod board;
 mod config;
-mod control;
+pub(crate) mod control;
 mod conversation_files;
 mod custom_collect;
 mod db;
@@ -14,12 +15,11 @@ mod doc_body;
 mod doc_cli;
 mod doc_control;
 mod explorer;
+mod guide;
 mod hc;
 mod hook_body;
 mod machine;
 mod model_default;
-mod org_provider;
-mod org_publish_scan;
 mod plugin;
 mod plugin_env;
 mod plugin_probe;
@@ -70,6 +70,8 @@ trp pane move AGENT --machine MACHINE  Switch a Role to a CLI Profile on another
 trp deliver --file PATH [--file PATH]...  Announce delivery with conclusion files as Manager
 trp worktree abandon [--prs-closed] Abandon the current Worktree as Manager
 trp archive                     Start archiving the current Worktree as Manager
+trp guide list [--json]         List built-in collaboration guides
+trp guide get TOPIC [--references | --reference NAME | --full] [--json]  Read a built-in guide
 trp version                     Query the control plane via the Pane doc
 trp hook | trp statusline       Report CLI data via the Pane doc
 trp transcript read PATH --from POSITION --max BYTES
@@ -162,6 +164,7 @@ fn main() -> ExitCode {
         ["worktree", "abandon", "--prs-closed"] => {
             doc_cli::archive("worktree.abandon", serde_json::json!({"prsClosed":true}))
         }
+        ["guide", args @ ..] => guide::run(args),
         ["reconcile-preparation", plan] => prepare::reconcile(plan),
         ["project-collect", "--hosting", request] => project_collect::run_hosting(request),
         ["project-collect", repository, branch] => {
@@ -282,6 +285,15 @@ fn main() -> ExitCode {
         ["check-reviewer-directory", repo, cwd] => {
             role_cli::reviewer_directory(Path::new(repo), Path::new(cwd))
         }
+        ["codex-revert", thread, turn] => role_cli::login(&["codex-revert-run"], &[thread, turn]),
+        ["codex-revert-run", thread, turn] => {
+            cli_rewind::codex(thread, turn).and_then(cli_rewind::print)
+        }
+        ["claude-fork-jsonl", path, previous] => {
+            cli_rewind::fork(Path::new(path), previous).and_then(cli_rewind::print)
+        }
+        ["rewind-context", id] => cli_rewind::install_context(id),
+        ["rewind-cleanup", kind, id] => cli_rewind::cleanup(kind, id),
         ["agy-prepare", args @ ..] => role_cli::login(&["agy-config"], args),
         [
             "agy-config",
@@ -297,15 +309,41 @@ fn main() -> ExitCode {
         ["conclusion-path", mode @ ("read" | "write"), root, relative] => {
             prepare::conclusion_path(mode, Path::new(root), Path::new(relative))
         }
-        ["send-manager-notice", data, session] => control::send_notice(Path::new(data), session),
+        ["send-manager-notice", data, session] => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(control::send_notice(Path::new(data), session))),
         ["explorer", payload] => explorer::run(payload),
         ["list-conversation-files", repo, args @ ..] => {
             conversation_files::run(Path::new(repo), args)
         }
         ["list-conversation-skills", cli, repo] => skill_discovery::run(cli, Path::new(repo)),
-        ["probe-directory", dir, project] => prepare::probe_directory_cli(Path::new(dir), project),
-        ["list-directories"] => prepare::list_directories_cli(None),
-        ["list-directories", path] => prepare::list_directories_cli(Some(Path::new(path))),
+        ["list-conversation-skills", cli, repo, "--effective"] => {
+            skill_discovery::run_effective(cli, Path::new(repo))
+        }
+        ["repo-config", dir] => config::repo::files::cli(Path::new(dir), None, false, None),
+        ["repo-config", dir, "--file", file] => {
+            config::repo::files::cli(Path::new(dir), Some(Path::new(file)), false, None)
+        }
+        ["repo-config", dir, "--file", file, "--create"] => {
+            config::repo::files::cli(Path::new(dir), Some(Path::new(file)), true, None)
+        }
+        ["repo-config", dir, "--remove", expected] => {
+            config::repo::files::cli(Path::new(dir), None, false, Some(expected))
+        }
+        ["probe-directory", dir, project] => {
+            prepare::probe_directory_cli(Path::new(dir), project, true)
+        }
+        ["probe-directory", dir, project, "--skip-repo-config"] => {
+            prepare::probe_directory_cli(Path::new(dir), project, false)
+        }
+        ["list-directories"] => prepare::list_directories_cli(None, None),
+        ["list-directories", "--query", query] => prepare::list_directories_cli(None, Some(query)),
+        ["list-directories", path] => prepare::list_directories_cli(Some(Path::new(path)), None),
+        ["list-directories", path, "--query", query] => {
+            prepare::list_directories_cli(Some(Path::new(path)), Some(query))
+        }
         ["create-directory", parent, name] => {
             prepare::create_directory_cli(Path::new(parent), name)
         }

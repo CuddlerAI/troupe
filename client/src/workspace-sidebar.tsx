@@ -1,27 +1,44 @@
-import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { formatBucketArchiveTime, formatCompactArchiveTime, formatFullArchiveTime, groupArchivedByTimeBucket,
-  recordArchiveTime, sortArchivedSessions, type ArchiveBucketKey } from "./archive-time";
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useStore } from "zustand";
+import { archiveBucketOf, archiveTimestampOf, formatBucketArchiveTime, formatCompactArchiveTime, formatFullArchiveTime,
+  groupArchivedByTimeBucket, recordArchiveTime, sortArchivedSessions, type ArchiveBucketKey } from "./archive-time";
 import type { WorkspaceStorage } from "./control-storage";
+import { AppearanceNavItem } from "./appearance-controls";
+import { BrowserNavItem } from "./browser-settings";
+import { browserPreference } from "./browser-preference";
 import { SidebarProjectRail, type RailProject } from "./sidebar-project-rail";
 import { ProjectPanel, ProjectCard, TaskLanes, type StatusFilter } from "./sidebar-project-panel";
-import { isDraftTask, loadSidebarGrouping, primaryDeliveryPr, projectProgressSummary, saveSidebarGrouping, taskProgressKind,
-  workspaceProgressSummary, type SidebarTaskStatus } from "./sidebar-progress";
+import { loadSidebarGrouping, primaryDeliveryPr, projectProgressSummary, saveSidebarGrouping, taskBlockedBadge, taskProgressKind,
+  taskSidebarLane, workspaceProgressSummary, type SidebarTaskLane } from "./sidebar-progress";
 import { TreeMenuButton, TreeMenus, type OpenTreeMenu } from "./sidebar-tree-menu";
 import { Icon } from "./icons";
 import { safeBrowserUrl } from "./browser-url";
 import type { ControlClient } from "./control-client";
-import { ConnectionStatus } from "./connection-status";
+import { ConnectionStatus, ControlConnectionsContext } from "./connection-status";
 import type { DesktopUpdaterApi } from "./desktop-updater-api";
-import { DesktopUpdates } from "./desktop-updates";
-import type { BoardLink, BoardLinkKind, Pane, Project, Role, Session, Snapshot, Team, Worktree } from "./generated/contract";
+import { DesktopUpdates, useDesktopUpdateState } from "./desktop-updates";
+import { useEscapeHandler } from "./escape-stack";
+import type { BoardLink, BoardLinkKind, Pane, Project, Role, Session, Snapshot, Worktree } from "./generated/contract";
 import { leaves } from "./layout";
 import { findMachine, useControlMachineId, useMachineLabel } from "./machine-label";
+import type { MachineRoutesHandle } from "./machine-routes";
+import type { ModelVerification } from "./model-spec";
 import { ProgressRing, setupProgress } from "./onboarding";
+import { useOverlayPresence } from "./overlay-guard";
 import { activityDot, activityLabel, activityLabels, aggregatePaneActivity, paneActivityKind } from "./pane-activity";
 import { comparePanes } from "./pane-order";
-import { closedManagerIds, isManagerStarting, projectSessions } from "./project-sessions";
+import { closedManagerIds, isManagerStarting, projectSessions, resolveSessionTeam } from "./project-sessions";
+import type { ExplorerOpenRequest } from "./explorer-store";
 import type { InspectorTab } from "./right-split";
-import type { SettingsTab } from "./settings-view";
+import {
+  computeFleetKpis,
+  computeNeedsAttention,
+  groupSearchHits,
+  searchSettingsEntities,
+  type FleetContext,
+  type SettingsJumpTarget,
+  type SettingsTab,
+} from "./settings-fleet";
 import { isSessionFrozen, type TreeMenuActions } from "./tree-context-menu";
 import { useConfirmDialog } from "./confirm-dialog";
 import { useRequest } from "./use-request";
@@ -69,7 +86,9 @@ export type RoleSplitTarget =
 
 export type ArchiveSplitTarget = { kind: "archive" };
 
-export type SplitTarget = RoleSplitTarget | { kind: "roles" } | BrowserSplitTarget | ArchiveSplitTarget | { kind: "terminal" } | { kind: "explorer" };
+export type ExplorerSplitTarget = { kind: "explorer"; request?: ExplorerOpenRequest };
+
+export type SplitTarget = RoleSplitTarget | { kind: "roles" } | BrowserSplitTarget | ArchiveSplitTarget | { kind: "terminal" } | ExplorerSplitTarget;
 
 export interface ExpandSessionRequest {
   sessionId: string;
@@ -105,13 +124,6 @@ export function isGitProject(project: Project, hasDeliveryBranch = false): boole
     || project.hostingAccess !== "unsupported"
     || hasDeliveryBranch,
   );
-}
-
-export function resolveSessionTeam(snapshot: Snapshot, session: Session): { effectiveTeamId: string; team?: Team; isMissing: boolean } {
-  const manager = snapshot.managers.find(item => item.id === session.managerId);
-  const effectiveTeamId = session.teamId || manager?.config.defaultTeamId || "";
-  const team = effectiveTeamId ? snapshot.teams.find(item => item.id === effectiveTeamId) : undefined;
-  return { effectiveTeamId, team, isMissing: Boolean(effectiveTeamId && !team) };
 }
 
 export function sessionRolesAndPanes(snapshot: Snapshot, session: Session) {
@@ -243,17 +255,21 @@ function ActiveRoleStrip({ session, worktree, project, role, roleId, panes, sele
   const roleName = role?.config.name ?? roleId;
   const gridActive = selected?.kind === "role-grid" && selected.roleId === roleId;
   const paneActive = (pane: Pane) => selected?.kind === "instance" && selected.paneId === pane.id;
+  const active = gridActive || panes.some(paneActive);
   const openGrid = () => actions.onSelectTarget({ id: session.id, split: { kind: "role-grid", roleId, configOpen: false } });
   const single = panes.length === 1;
   const groupActivity = aggregatePaneActivity(panes);
   const overflow = panes.slice(4);
   const blockedOverflow = overflow.filter(pane => paneActivityKind(pane) === "blocked").length;
+  const blocked = panes.filter(pane => paneActivityKind(pane) === "blocked").length;
+  const gridLabel = `Open ${roleName} terminals grid · ${panes.length} instances${blocked ? ` · ${blocked} waiting for input` : ""}`;
   const menuLabel = `Role actions: ${roleName}`;
   const add = !isSessionFrozen(session, worktree) && <SpawnRoleButton worktree={worktree} roleId={roleId} roleName={roleName} />;
   function instanceButton(pane: Pane, index: number) {
     const kind = paneActivityKind(pane);
     const dot = <span className={`dot ${activityDot(kind)}`} aria-hidden="true" />;
     const summary = paneSummary(pane);
+    const compact = kind === "blocked" ? "Wait" : kind === "working" ? "Run" : undefined;
     return <TreeMenuButton key={pane.id} type="button"
       menuLabel={single ? menuLabel : undefined} controls={single && add}
       className={single ? "role-strip-main" : "instance-pill"} data-activity={kind} aria-current={paneActive(pane) || undefined}
@@ -263,11 +279,14 @@ function ActiveRoleStrip({ session, worktree, project, role, roleId, panes, sele
       {single ? <>
         <span className="tree-rail-slot">{dot}</span>
         <span className="tree-role-name">{roleName}</span>
-        <span className="role-strip-status">{summary}</span>
+        <span className="role-strip-status">{compact ? <>
+          <span className="role-status-full">{summary}</span>
+          <span className="role-status-compact">{compact}</span>
+        </> : summary}</span>
       </> : <>{dot}{index + 1}</>}
     </TreeMenuButton>;
   }
-  return <div className={`role-strip-row tree-action-row${gridActive || panes.some(paneActive) ? " active" : ""}`}>
+  return <div className={`role-strip-row tree-action-row${active ? " active" : ""}`}>
     {single ? instanceButton(panes[0], 0) :
       <TreeMenuButton type="button" className="role-strip-main tree-role-row" title={`${roleName} · ${activityLabels[groupActivity]}`}
         aria-description={activityLabels[groupActivity]}
@@ -276,11 +295,16 @@ function ActiveRoleStrip({ session, worktree, project, role, roleId, panes, sele
           <div className="inline-pills">
             {panes.slice(0, 4).map(instanceButton)}
             {overflow.length > 0 && <button type="button" className="instance-pill" data-activity={blockedOverflow ? "blocked" : undefined}
+              aria-current={overflow.some(paneActive) || undefined}
               title={`Open all ${panes.length} instances${blockedOverflow ? ` (${blockedOverflow} waiting for input)` : ""}`}
               onClick={openGrid}>+{overflow.length}</button>}
           </div>
           <button type="button" className="role-grid-button" aria-current={gridActive || undefined}
             aria-label={`Open ${roleName} terminals grid`} title={`Open ${roleName} terminals grid`} onClick={openGrid}><Icon name="grid" size={14} /></button>
+          <button type="button" className="role-summary-pill" data-activity={blocked ? "blocked" : undefined}
+            aria-current={active || undefined} aria-label={gridLabel} title={gridLabel} onClick={openGrid}>
+            {blocked > 0 && <Icon name="warning" size={12} />}{panes.length}
+          </button>
           {add}
         </>}>
         <span className="tree-rail-slot" aria-hidden="true">
@@ -350,6 +374,9 @@ export function WorkspaceSidebar({
   sidebarToggle,
   settingsTab,
   onSettingsTab,
+  onNavigateSettings,
+  verifications,
+  routes,
   onEnterSettings,
   mac,
   onOpenCommandPalette,
@@ -358,6 +385,7 @@ export function WorkspaceSidebar({
   selectedSessionId,
   selectedProjectId,
   onSelectProject,
+  onSwitchProject,
   expandSessionRequest,
   splitTarget,
   onSelectTarget,
@@ -371,7 +399,6 @@ export function WorkspaceSidebar({
   checklistDismissed,
   onDismissChecklist,
   onOpenOnboarding,
-  onReopenCatchUp,
 }: {
   client: ControlClient;
   updater?: DesktopUpdaterApi;
@@ -382,6 +409,9 @@ export function WorkspaceSidebar({
   sidebarToggle: ReactNode;
   settingsTab: SettingsTab;
   onSettingsTab(tab: SettingsTab): void;
+  onNavigateSettings?(target: SettingsJumpTarget): void;
+  verifications?: Record<string, ModelVerification>;
+  routes?: MachineRoutesHandle;
   onEnterSettings(): void;
   mac: boolean;
   onOpenCommandPalette(): void;
@@ -390,6 +420,7 @@ export function WorkspaceSidebar({
   selectedSessionId?: string;
   selectedProjectId?: string;
   onSelectProject(id: string): void;
+  onSwitchProject(id: string): void;
   expandSessionRequest?: ExpandSessionRequest | null;
   splitTarget: SplitTarget | null;
   onSelectTarget(target: SessionTarget): void;
@@ -403,26 +434,39 @@ export function WorkspaceSidebar({
   checklistDismissed: boolean;
   onDismissChecklist(): void;
   onOpenOnboarding(): void;
-  onReopenCatchUp?(): void;
 }) {
+  const browsers = useStore(browserPreference, state => state.installed);
   const [settingsSearch, setSettingsSearch] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
+  const searchListboxId = useId();
+  const settingsSearchInput = useRef<HTMLInputElement>(null);
+  const controlConnections = useContext(ControlConnectionsContext);
+  const controlInfo = useStore(client.store, state => state.controlInfo);
+  const controlVersion = useStore(client.store, state => state.controlVersion);
+  const updateState = useDesktopUpdateState(updater);
   const filterInput = useRef<HTMLInputElement>(null);
   const [keyword, setKeyword] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [grouping, setGrouping] = useState(() => loadSidebarGrouping(storage));
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
-  const [collapsedLanes, setCollapsedLanes] = useState<Record<string, Partial<Record<SidebarTaskStatus, boolean>>>>({});
+  const [collapsedLanes, setCollapsedLanes] = useState<Record<string, Partial<Record<SidebarTaskLane, boolean>>>>({});
   const [closedRows, setClosedRows] = useState<Record<string, boolean>>({});
   const [collapsedBuckets, setCollapsedBuckets] = useState<Record<string, boolean>>({});
   const query = keyword.trim().toLowerCase();
   const filtering = Boolean(query) || statusFilter !== "all";
   const openProjects = snapshot.projects.filter(project => !project.closed);
+  const now = new Date();
+  const selectedSession = snapshot.sessions.find(item => item.id === selectedSessionId);
   function projectOf(id?: string) {
-    const session = snapshot.sessions.find(item => item.id === id);
+    const session = id === selectedSessionId ? selectedSession : snapshot.sessions.find(item => item.id === id);
     return snapshot.managers.find(item => item.id === session?.managerId)?.projectId;
   }
-  const selection = selectedProjectId ?? projectOf(selectedSessionId);
-  const selectedOpenId = openProjects.find(project => project.id === selection)?.id;
+  const targetProjectId = selectedProjectId ?? projectOf(selectedSessionId);
+  const selectedProject = snapshot.projects.find(project => project.id === targetProjectId);
+  const selection = selectedProject?.id;
+  const selectedOpenId = selectedProject?.closed ? undefined : selection;
   const [railProjectId, setRailProjectId] = useState<string | null | undefined>(selectedOpenId ?? openProjects[0]?.id);
   const focusId = railProjectId === null ? null
     : openProjects.find(project => project.id === railProjectId)?.id ?? openProjects[0]?.id;
@@ -430,7 +474,8 @@ export function WorkspaceSidebar({
 
   function scrollTarget(row: HTMLDivElement | null) {
     if (!row) return;
-    const pane = row.querySelector(".tree-team-block [aria-current], .tree-inst-row.active");
+    const pane = [...row.querySelectorAll(".tree-team-block [aria-current], .tree-inst-row.active")]
+      .find(node => node.checkVisibility());
     (pane ?? row).scrollIntoView?.({ block: "nearest" });
     setScrollToTask(undefined);
   }
@@ -440,26 +485,53 @@ export function WorkspaceSidebar({
     setStatusFilter("all");
   }
 
+  function switchProject(id: string | null) {
+    focusProject(id);
+    if (id !== null) onSwitchProject(id);
+  }
+
+  function revealArchiveBucket(projectId: string | null | undefined, bucket: ArchiveBucketKey) {
+    const stateKey = `${projectId ?? "all"}:${bucket}`;
+    setCollapsedBuckets(prev => {
+      if (prev[stateKey] !== true) return prev;
+      const next = { ...prev };
+      delete next[stateKey];
+      return next;
+    });
+  }
+
   function revealTask(sessionId: string, projectId: string, expand: boolean) {
-    focusProject(openProjects.some(project => project.id === projectId) ? projectId : null);
+    const targetFocusId = openProjects.some(project => project.id === projectId) ? projectId : null;
+    focusProject(targetFocusId);
     setKeyword("");
     const session = snapshot.sessions.find(item => item.id === sessionId);
-    if (session && session.phase !== "archived") {
+    if (session?.phase === "archived") {
+      revealArchiveBucket(targetFocusId, archiveBucketOf(archiveTimestampOf(snapshot, sessionId), now));
+    } else if (session) {
       const { worktree, activePanes } = sessionRolesAndPanes(snapshot, session);
-      const kind = taskProgressKind(session, worktree, activePanes);
-      setCollapsedLanes(prev => ({ ...prev, [projectId]: { ...prev[projectId], [kind]: false } }));
+      const lane = taskSidebarLane(taskProgressKind(session, worktree, activePanes));
+      setCollapsedLanes(prev => ({ ...prev, [projectId]: { ...prev[projectId], [lane]: false } }));
       if (expand) setExpandedTasks(prev => ({ ...prev, [sessionId]: true }));
       setScrollToTask(sessionId);
     }
   }
 
   const [previousSelection, setPreviousSelection] = useState({ selectedProjectId, selectedSessionId, selection });
+  const selectedArchiveBucket = selectedSession?.phase === "archived"
+    ? archiveBucketOf(archiveTimestampOf(snapshot, selectedSession.id), now) : undefined;
+  const selectedArchiveKey = selectedSession && selectedArchiveBucket ? `${selectedSession.id}:${selectedArchiveBucket}` : undefined;
+  const [revealedArchiveKey, setRevealedArchiveKey] = useState(selectedArchiveKey);
   const [handledRequest, setHandledRequest] = useState<number>();
-  if (focusId !== railProjectId) focusProject(focusId);
-  if (previousSelection.selectedProjectId !== selectedProjectId || previousSelection.selectedSessionId !== selectedSessionId
-    || previousSelection.selection !== selection) {
+  const selectionChanged = previousSelection.selectedProjectId !== selectedProjectId || previousSelection.selectedSessionId !== selectedSessionId
+    || previousSelection.selection !== selection;
+  const nextFocusId = selectionChanged && selection ? (selectedOpenId ?? null) : focusId;
+  if (nextFocusId !== railProjectId) focusProject(nextFocusId);
+  if (selectionChanged) {
     setPreviousSelection({ selectedProjectId, selectedSessionId, selection });
-    if (selection && (selectedOpenId ?? null) !== focusId) focusProject(selectedOpenId ?? null);
+  }
+  if (revealedArchiveKey !== selectedArchiveKey) {
+    setRevealedArchiveKey(selectedArchiveKey);
+    if (selectedArchiveBucket) revealArchiveBucket(nextFocusId, selectedArchiveBucket);
   }
   if (expandSessionRequest && expandSessionRequest.seq !== handledRequest) {
     const { sessionId, projectId, expand, seq } = expandSessionRequest;
@@ -481,6 +553,14 @@ export function WorkspaceSidebar({
   const controlMachineId = useControlMachineId(client);
   const machineName = useMachineLabel(client, snapshot.machines);
   const progress = setupProgress(snapshot);
+  const settingsSearchActive = mode === "settings" && !collapsed && searchOpen && settingsSearch.trim().length > 0;
+  useEscapeHandler(mode === "settings" && !collapsed && (searchOpen || (searchFocused && settingsSearch.length > 0)), () => {
+    setSettingsSearch("");
+    setSearchOpen(false);
+    setSearchActiveIndex(0);
+    return true;
+  });
+  useOverlayPresence(settingsSearchActive);
 
   if (collapsed) return <aside className="sidebar" hidden>{dialog}</aside>;
   const windowBar = <div className="sidebar-window-bar">
@@ -490,51 +570,248 @@ export function WorkspaceSidebar({
       : <ConnectionStatus status="connected" detail="" onNotify={onNotify} />}
   </div>;
   if (mode === "settings") {
-    const globalTeamCount = snapshot.teams.filter(team => !team.projectId).length;
-    const q = settingsSearch.trim().toLowerCase();
-    const allNavs: { key: SettingsTab; label: string; count: string; kw: string }[] = [
-      { key: "machines", label: "Machines & Models", count: String(snapshot.cliProfiles.length), kw: "machine ssh host cli model scan test codex agy claude" },
-      { key: "templates", label: "Templates", count: `${globalTeamCount} · ${snapshot.roles.length}`, kw: "template team role rd reviewer expert qa" },
-      { key: "skills", label: "Skills & Import", count: String(snapshot.skillPacks.length), kw: "skill pack machine profile import markdown folder" },
-      { key: "plugins", label: "Plugins", count: String(snapshot.plugins.length), kw: "plugin mcp oauth pat token" },
-    ];
-    const navs = allNavs.filter(item => !q || `${item.label} ${item.kw}`.toLowerCase().includes(q));
+    const cpName = controlConnections?.state.target?.name ?? controlInfo?.controlHostName ?? "Control plane";
+    const cpVersionShort = (controlVersion ?? controlInfo?.controlVersion)?.split("+")[0];
+    const fleetCtx: FleetContext = {
+      snapshot,
+      controlMachineId,
+      controlInfo,
+      verifications: verifications ?? {},
+      routes,
+      updateState,
+      controlName: cpName,
+      controlVersion: controlVersion ?? controlInfo?.controlVersion,
+    };
+    const kpis = computeFleetKpis(fleetCtx);
+    const triage = computeNeedsAttention(fleetCtx);
+    const searchHits = settingsSearchActive ? searchSettingsEntities(fleetCtx, settingsSearch, browsers) : [];
+    const groupedHits = groupSearchHits(searchHits);
+    const clampedIndex = searchHits.length > 0 ? Math.min(searchActiveIndex, searchHits.length - 1) : 0;
+    const jump = (target: SettingsJumpTarget) => {
+      if (onNavigateSettings) onNavigateSettings(target);
+      else onSettingsTab(target.tab);
+      setSettingsSearch("");
+      setSearchOpen(false);
+      setSearchActiveIndex(0);
+    };
+    const updateDot = updateState?.status === "downloaded"
+      ? "dot-green"
+      : updateState?.status === "available" || updateState?.status === "downloading"
+        ? "dot-blue"
+        : null;
+    const updateDotLabel = updateState?.status === "downloaded" ? "Update ready" : "Update available";
+    const activeHitId = settingsSearchActive && searchHits[clampedIndex]
+      ? `${searchListboxId}-opt-${clampedIndex}`
+      : undefined;
+    let flatIndex = 0;
 
     return <aside className="sidebar" aria-label="Settings navigation">
       {dialog}
       {windowBar}
       <div className="sidebar-search-wrap">
-        <input
-          className="input"
-          value={settingsSearch}
-          placeholder="Search settings..."
-          aria-label="Search settings"
-          onChange={event => setSettingsSearch(event.currentTarget.value)}
-        />
+        <div
+          className="settings-search-box"
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              setSearchOpen(false);
+              setSearchFocused(false);
+            }
+          }}
+        >
+          <span className="settings-search-ico" aria-hidden="true"><Icon name="search" size={14} /></span>
+          <input
+            ref={settingsSearchInput}
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={settingsSearchActive}
+            aria-controls={settingsSearchActive ? searchListboxId : undefined}
+            aria-activedescendant={activeHitId}
+            className="input settings-search-input"
+            value={settingsSearch}
+            placeholder="Search settings..."
+            aria-label="Search settings"
+            autoComplete="off"
+            onFocus={() => {
+              setSearchFocused(true);
+              if (settingsSearch.trim()) setSearchOpen(true);
+            }}
+            onChange={event => {
+              const value = event.currentTarget.value;
+              setSettingsSearch(value);
+              setSearchOpen(Boolean(value.trim()));
+              setSearchActiveIndex(0);
+            }}
+            onKeyDown={event => {
+              if (!settingsSearchActive || searchHits.length === 0) return;
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                setSearchActiveIndex(prev => (prev + 1) % searchHits.length);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                setSearchActiveIndex(prev => (prev - 1 + searchHits.length) % searchHits.length);
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                const hit = searchHits[clampedIndex];
+                if (hit) jump(hit.target);
+              }
+            }}
+          />
+          {settingsSearch && <button
+            type="button"
+            className="settings-search-clear"
+            aria-label="Clear search"
+            onClick={() => {
+              setSettingsSearch("");
+              setSearchOpen(false);
+              setSearchActiveIndex(0);
+              settingsSearchInput.current?.focus();
+            }}
+          >
+            <Icon name="close" size={14} />
+          </button>}
+          {settingsSearchActive && <div
+            id={searchListboxId}
+            className="settings-search-results"
+            role="listbox"
+            aria-label="Search results"
+            onMouseDown={event => event.preventDefault()}
+          >
+            {searchHits.length === 0 ? <div className="settings-search-empty">
+              No matching Machine, CLI Profile, Plugin, Skill Pack, or Role for &quot;{settingsSearch.trim()}&quot;.
+            </div> : groupedHits.map(({ group, items }) => <div key={group}>
+              <div className="settings-search-group-title">{group}</div>
+              {items.map(hit => {
+                const index = flatIndex++;
+                return <button
+                  key={hit.id}
+                  id={`${searchListboxId}-opt-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === clampedIndex}
+                  className="settings-search-hit"
+                  onMouseEnter={() => setSearchActiveIndex(index)}
+                  onClick={() => jump(hit.target)}
+                >
+                  <span className="settings-search-hit-left">
+                    <Icon name={hit.icon} size={14} />
+                    <span className="settings-search-hit-title">{hit.title}</span>
+                  </span>
+                  <span className="settings-search-hit-sub">{hit.sub}</span>
+                </button>;
+              })}
+            </div>)}
+          </div>}
+        </div>
       </div>
       <div className="sidebar-body">
-        <nav className="settings-nav-list" aria-label="Settings sections">
-          <div className="sidebar-section-head"><span>Settings</span></div>
-          {navs.map(item => <button
-            key={item.key}
-            type="button"
-            className={settingsTab === item.key ? "settings-nav-item active" : "settings-nav-item"}
-            aria-current={settingsTab === item.key ? "page" : undefined}
-            onClick={() => onSettingsTab(item.key)}
-          >
-            <span>{item.label}</span>
-            <span className="dim-copy">{item.count}</span>
-          </button>)}
+        <nav className="settings-nav-list settings-nav-groups" aria-label="Settings sections">
+          <div className="settings-nav-group">
+            <button
+              type="button"
+              className={settingsTab === "overview" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "overview" ? "page" : undefined}
+              onClick={() => onSettingsTab("overview")}
+            >
+              <span className="settings-nav-left"><Icon name="grid" size={16} /><span className="settings-nav-label">Overview</span></span>
+              <span className="settings-nav-right">
+                {triage.length > 0
+                  ? <span className="settings-nav-pill-amber">{triage.length}</span>
+                  : <span className="settings-nav-pill-green"><Icon name="check" size={14} label="All clear" /></span>}
+              </span>
+            </button>
+          </div>
+          <div className="settings-nav-group">
+            <div className="settings-nav-heading">Infrastructure</div>
+            <button
+              type="button"
+              className={settingsTab === "system" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "system" ? "page" : undefined}
+              onClick={() => onSettingsTab("system")}
+            >
+              <span className="settings-nav-left"><Icon name="download" size={16} /><span className="settings-nav-label">Control Plane</span></span>
+              <span className="settings-nav-right">
+                {updateDot && <>
+                  <span className={`dot ${updateDot}`} title={updateDotLabel} aria-hidden="true" />
+                  <span className="sr-only">{updateDotLabel}</span>
+                </>}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={settingsTab === "machines" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "machines" ? "page" : undefined}
+              onClick={() => onSettingsTab("machines")}
+            >
+              <span className="settings-nav-left"><Icon name="server" size={16} /><span className="settings-nav-label">Machines &amp; Models</span></span>
+              <span className="settings-nav-right">
+                {kpis.machineNotices > 0 && <>
+                  <span className="dot dot-amber" title={`${kpis.machineNotices} notices`} aria-hidden="true" />
+                  <span className="sr-only">{kpis.machineNotices} {kpis.machineNotices === 1 ? "notice" : "notices"}, </span>
+                </>}
+                <span>{kpis.totalCliProfiles}</span>
+              </span>
+            </button>
+          </div>
+          <div className="settings-nav-group">
+            <div className="settings-nav-heading">Agent Capabilities</div>
+            <button
+              type="button"
+              className={settingsTab === "roles" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "roles" ? "page" : undefined}
+              onClick={() => onSettingsTab("roles")}
+            >
+              <span className="settings-nav-left"><Icon name="shield" size={16} /><span className="settings-nav-label">Roles</span></span>
+              <span className="settings-nav-right"><span>{snapshot.roles.length}</span></span>
+            </button>
+            <button
+              type="button"
+              className={settingsTab === "skills" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "skills" ? "page" : undefined}
+              onClick={() => onSettingsTab("skills")}
+            >
+              <span className="settings-nav-left"><Icon name="package" size={16} /><span className="settings-nav-label">Skills</span></span>
+              <span className="settings-nav-right">
+                {kpis.skillNotices > 0 && <>
+                  <span className="dot dot-amber" title={`${kpis.skillNotices} notices`} aria-hidden="true" />
+                  <span className="sr-only">{kpis.skillNotices} {kpis.skillNotices === 1 ? "notice" : "notices"}, </span>
+                </>}
+                <span>{snapshot.skillPacks.length}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className={settingsTab === "plugins" ? "settings-nav-item active" : "settings-nav-item"}
+              aria-current={settingsTab === "plugins" ? "page" : undefined}
+              onClick={() => onSettingsTab("plugins")}
+            >
+              <span className="settings-nav-left"><Icon name="plug" size={16} /><span className="settings-nav-label">Plugins</span></span>
+              <span className="settings-nav-right">
+                {kpis.pluginChecksWarn > 0 && <>
+                  <span className="dot dot-amber" title={`${kpis.pluginChecksWarn} checks need action`} aria-hidden="true" />
+                  <span className="sr-only">{kpis.pluginChecksWarn} {kpis.pluginChecksWarn === 1 ? "check needs" : "checks need"} action, </span>
+                </>}
+                <span>{snapshot.plugins.length}</span>
+              </span>
+            </button>
+          </div>
+          <div className="settings-nav-group">
+            <div className="settings-nav-heading">Interface</div>
+            <AppearanceNavItem current={settingsTab === "appearance"} onSelect={() => onSettingsTab("appearance")} />
+            <BrowserNavItem current={settingsTab === "browser"} onSelect={() => onSettingsTab("browser")} />
+          </div>
         </nav>
       </div>
       <div className="sidebar-foot">
-        {updater && <DesktopUpdates api={updater} client={client} settings />}
-        <button type="button" className="settings-trigger" onClick={onOpenOnboarding}>
-          <span className="settings-trigger-left">
-            <ProgressRing done={progress.done} total={progress.total} />
-            <span>Setup guide</span>
+        <button type="button" className="settings-foot-row" onClick={() => onSettingsTab("system")}>
+          <span className="settings-foot-left">
+            <span className={`dot ${controlConnections?.state.override ? "dot-amber" : "dot-green"}`} aria-hidden="true" />
+            <span className="settings-foot-name" title={cpName}>{cpName}</span>
+            <span className="sr-only"> ({controlConnections?.state.override ? "Override connection" : "Connected"})</span>
           </span>
-          <span className="settings-shortcut">{progress.done}/{progress.total}</span>
+          {controlConnections?.state.override
+            ? <span className="badge badge-amber settings-foot-override">Override</span>
+            : cpVersionShort && <span className="settings-foot-version">v{cpVersionShort}</span>}
         </button>
       </div>
     </aside>;
@@ -566,12 +843,11 @@ export function WorkspaceSidebar({
   const groups = visible.map(item => {
     const tasks = item.matching.filter(session => session.phase !== "archived")
       .map(session => taskRow(session, item.target.project))
-      .filter(task => statusFilter === "all" || task.kind === statusFilter);
+      .filter(task => statusFilter === "all" || taskSidebarLane(task.kind) === statusFilter);
     return { ...item, tasks };
   });
   const cards = groups.filter(item => item.tasks.length || (statusFilter === "all" && item.nameMatches));
   const blocked = groups.flatMap(item => item.tasks.filter(task => task.kind === "blocked"));
-  const now = new Date();
   const archivedAtBySession = new Map(snapshot.archives.map(record => [record.sessionId, recordArchiveTime(record)]));
   const archiveProjects = new Map<string, string>();
   const archived = statusFilter === "all" ? sortArchivedSessions(visible.flatMap(item => {
@@ -667,9 +943,11 @@ export function WorkspaceSidebar({
       (!starting && managerMachine && findMachine(snapshot.machines, managerMachine)?.connection === "offline") ||
       activePanes.some(p => p.transferProgress?.pauseReason || findMachine(snapshot.machines, p.machineId)?.connection === "offline");
     const pr = primaryDeliveryPr(worktree);
+    const blockedBadge = taskBlockedBadge(session, worktree, activePanes);
     const statusIcon = { blocked: "warning", working: "running", done: "check-circle", idle: "circle-dashed" } as const;
     const host = boundManagerMachine(project, session);
-    return <div key={session.id} className={expanded ? "sidebar-task expanded" : "sidebar-task"} data-status={kind}
+    const taskClass = ["sidebar-task", expanded && "expanded", kind === "blocked" && "row-blocked-tint"].filter(Boolean).join(" ");
+    return <div key={session.id} className={taskClass} data-status={kind}
       ref={session.id === scrollToTask ? scrollTarget : undefined}>
       <div className="tree-task-header tree-action-row">
         {hasChildren
@@ -698,14 +976,16 @@ export function WorkspaceSidebar({
             </span>}
             {recovery ? <span className="progress-blocked" title="Machine recovery available" aria-label="Machine recovery available">
               <Icon name="laptop" size={14} /></span> : null}
+            {blockedBadge && <span className={blockedBadge.tone === "red" ? "task-reason-chip is-error" : "task-reason-chip"}>
+              {blockedBadge.label}
+            </span>}
             {pr && <span className={`task-pr mono ${pr.state}`} title={pr.url}>{pr.label}</span>}
-            {!expanded && activePanes.length > 0 && <span className="mini-role-dots"
+            {!expanded && !blockedBadge && activePanes.length > 0 && <span className="mini-role-dots"
               title={activePanes.map(pane => `${pane.name}: ${paneSummary(pane)}`).join("\n")}>
               {activePanes.slice(0, 4).map(pane => <span key={pane.id}
                 className={`dot ${activityDot(pane.state.kind === "switching" ? "working" : paneActivityKind(pane))}`} />)}
               {activePanes.length > 4 && <span aria-hidden="true">+{activePanes.length - 4}</span>}
             </span>}
-            {!pr && !activePanes.length && isDraftTask(session, worktree) && <span>Draft</span>}
           </span>
         </TreeMenuButton>
       </div>
@@ -778,14 +1058,13 @@ export function WorkspaceSidebar({
   return <aside className="sidebar" aria-label="App sidebar">
     {dialog}
     {windowBar}
-    {(onReopenCatchUp || pending.length > 0) && <header className="sidebar-head">
-      {onReopenCatchUp && <button type="button" className="btn btn-ghost btn-xs" onClick={onReopenCatchUp}>Catch up</button>}
-      {pending.length > 0 && <button type="button" className="pending-pill" onClick={jumpPending}>{pending.length} waiting</button>}
+    {pending.length > 0 && <header className="sidebar-head">
+      <button type="button" className="pending-pill" onClick={jumpPending}>{pending.length} waiting</button>
     </header>}
 
     <TreeMenus.Provider value={{ open: contextMenu, setOpen: setContextMenu, actions, pendingSpawns, setPendingSpawns }}>
       <div className="sidebar-workspace-split">
-        <SidebarProjectRail projects={projects} blocked={workspace.blocked} current={focusId ?? null} onFocus={focusProject}
+        <SidebarProjectRail projects={projects} blocked={workspace.blocked} current={focusId ?? null} onFocus={switchProject}
           onOpenNewProject={onOpenNewProject} footer={railFooter} />
         <ProjectPanel focus={focus} machine={focus ? machineName(focus.target.project.config.primaryMachineId) : ""} footer={setupGuide}
           selectedProjectId={selectedProjectId} onSelectProject={onSelectProject} summary={focus?.summary ?? workspace}
@@ -793,7 +1072,7 @@ export function WorkspaceSidebar({
           filterInput={filterInput} keyword={keyword} onKeyword={changeKeyword} grouping={grouping}
           onGrouping={value => { setGrouping(value); saveSidebarGrouping(storage, value); }}>
           {filtering && empty && <div className="tree-filter-empty">
-            <p role="status">{!query && statusFilter === "blocked" ? "No tasks waiting for input." : "No matching projects or tasks."}</p>
+            <p role="status">{!query && statusFilter === "wait" ? "No waiting tasks." : "No matching projects or tasks."}</p>
             <button type="button" className="btn btn-xs" onClick={() => {
               changeKeyword("");
               setStatusFilter("all");
@@ -807,8 +1086,8 @@ export function WorkspaceSidebar({
           {focus && focusId ? <>
             {!filtering && !focus.summary.total && <div className="tree-empty">No active tasks</div>}
             <TaskLanes tasks={groups[0].tasks} grouping={grouping} collapsed={filtering ? {} : collapsedLanes[focusId] ?? {}}
-              onToggle={filtering ? undefined : kind => setCollapsedLanes(prev => ({
-                ...prev, [focusId]: { ...prev[focusId], [kind]: !prev[focusId]?.[kind] },
+              onToggle={filtering ? undefined : lane => setCollapsedLanes(prev => ({
+                ...prev, [focusId]: { ...prev[focusId], [lane]: !prev[focusId]?.[lane] },
               }))}
               renderTask={renderTask} />
             {otherMatches > 0 && <button type="button" className="other-matches"
@@ -832,18 +1111,18 @@ export function WorkspaceSidebar({
             </section>}
             {cards.length > 0 && <section>
               <h3 className="task-lane-header">Projects</h3>
-              {cards.map(item => <ProjectCard key={item.target.project.id} item={item} onFocus={focusProject} />)}
+              {cards.map(item => <ProjectCard key={item.target.project.id} item={item} onFocus={switchProject} />)}
             </section>}
           </>}
           {archived.length > 0 && <details className="archived-sessions" open={filtering || archived.some(s => s.id === selectedSessionId)}>
             <summary><Icon name="archive" size={14} />Archived ({archived.length})</summary>
             {buckets.map(({ key, label, sessions }) => {
               const stateKey = `${focusId ?? "all"}:${key}`;
-              const revealed = filtering || sessions.some(session => session.id === selectedSessionId);
-              const defaultCollapsed = key === "older" && archived.length > 15 && buckets.length > 1;
-              const collapsed = !revealed && (collapsedBuckets[stateKey] ?? defaultCollapsed);
+              const hasSelected = sessions.some(session => session.id === selectedSessionId);
+              const defaultCollapsed = key === "older" && archived.length > 15 && buckets.length > 1 && !hasSelected;
+              const collapsed = !filtering && (collapsedBuckets[stateKey] ?? defaultCollapsed);
               return <section key={key} className="archive-bucket" aria-label={label}>
-                <button type="button" className="archive-bucket-head" aria-expanded={!collapsed} disabled={revealed}
+                <button type="button" className="archive-bucket-head" aria-expanded={!collapsed} disabled={filtering}
                   onClick={() => setCollapsedBuckets(prev => ({ ...prev, [stateKey]: !collapsed }))}>
                   <Icon name={collapsed ? "chevron-right" : "chevron-down"} size={14} />
                   <span>{label}</span><span className="archive-bucket-count mono">{sessions.length}</span>

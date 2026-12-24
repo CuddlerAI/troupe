@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 import {
   RESIZE_KEY_STEP,
   RIGHT_SPLIT_DEFAULT_RATIO,
@@ -9,22 +9,11 @@ import {
   SIDEBAR_WIDTH_KEY,
 } from "../../src/pane-resize";
 import { creationScenario } from "../board-creation";
+import { FakeRpcError } from "../fake-control";
 import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
-import { checkSidebarFooter, checkUiBaseline, eachWindow, taskMenuItem } from "./browser";
+import { checkSidebarFooter, checkUiBaseline, dragSeparator, eachWindow, taskMenuItem } from "./browser";
 import { addProfile, checkWorkspaceShowcase, showcaseScenario } from "./workspace-showcase";
-
-async function dragSeparator(page: Page, label: string, deltaX: number) {
-  const sep = page.getByRole("separator", { name: label, exact: true });
-  const box = await sep.boundingBox();
-  assert.ok(box, `Separator ${label} must be visible`);
-  const startX = box.x + box.width / 2;
-  const startY = box.y + box.height / 2;
-  await page.mouse.move(startX, startY);
-  await page.mouse.down();
-  await page.mouse.move(startX + deltaX, startY, { steps: 6 });
-  await page.mouse.up();
-}
 
 async function check(page: Page, size: string, out: string) {
   await page.locator(".chat-exec-card").waitFor();
@@ -276,7 +265,9 @@ async function checkTopbarExtremes(page: Page) {
     await header.getByText(name, { exact: true }).waitFor();
   }
   await createTask("ENG-111");
-  const wide = await header.getByRole("button", { name: projectName }).evaluate(el => ({
+  const project = header.locator(".topbar-project");
+  assert.equal(await project.getAttribute("title"), projectName);
+  const wide = await project.evaluate(el => ({
     clientWidth: el.clientWidth, scrollWidth: el.scrollWidth,
   }));
   console.log(`1440x900 Project ${projectName} / ENG-111: clientWidth=${wide.clientWidth}px, scrollWidth=${wide.scrollWidth}px`);
@@ -289,6 +280,8 @@ async function checkTopbarExtremes(page: Page) {
   await (await taskMenuItem(page, "Open Manager terminal")).click();
   await header.getByText("Manager only", { exact: true }).waitFor();
   assert.equal(await header.getByRole("group", { name: "Session view" }).count(), 0);
+  assert.ok(await project.evaluate(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth
+    && getComputedStyle(el).textOverflow === "ellipsis"), "Ellipsize the long Project name in the compact topbar");
   const narrow = await header.evaluate(el => {
     const crumb = el.querySelector(".topbar-crumb")!.getBoundingClientRect();
     const task = el.querySelector(".topbar-task")!.getBoundingClientRect();
@@ -318,15 +311,23 @@ async function checkCreation(page: Page, size: string) {
   await chat.waitFor();
   const solo = page.locator(".tree-task-row.active", { hasText: "Main thread" });
   await solo.click();
+  const resize = page.getByRole("separator", { name: "Resize sidebar" });
+  if (size === "800x600") await resize.press("Home");
+  const width = size === "800x600" ? 16 : 20;
+  assert.equal((await page.locator(".tree-task-header .tree-caret-spacer").boundingBox())?.width, width);
   assert.equal(await page.getByRole("group", { name: "Session view" }).count(), 0, "Pure Manager conversations have no Board switch");
   assert.equal(await chat.count(), 1);
   assert.equal(await split.count(), 0);
 
   await page.getByRole("button", { name: "New project", exact: true }).click();
   await dialog.locator("#project-folder-input").fill("/fixtures/team");
-  await dialog.getByRole("switch", { name: "Configure a team for this project" }).click();
+  await dialog.getByRole("button", { name: "RD", exact: true }).click();
   await dialog.getByRole("button", { name: "Create & Start Chat" }).click();
   await dialog.waitFor({ state: "detached" });
+  const toggle = page.getByRole("button", { name: "Toggle Main thread team" });
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal((await toggle.boundingBox())?.width, width);
+  await toggle.click();
   await page.locator(".sidebar-task:has(.tree-task-row.active) .tree-node", { hasText: "Manager" }).waitFor();
   assert.equal(await chat.count(), 1);
   assert.equal(await split.count(), 0);
@@ -336,6 +337,8 @@ async function checkCreation(page: Page, size: string) {
   await page.getByRole("button", { name: "Create task", exact: true }).click();
   const task = page.locator(".tree-task-row.active", { hasText: "Review launch" });
   await task.waitFor();
+  assert.equal(await page.getByRole("button", { name: "Toggle Review launch team" }).getAttribute("aria-expanded"), "false");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true", "Creating a task preserves the previous Team drawer");
   assert.equal(await chat.count(), 1);
   assert.equal(await page.locator(".tree-node.active", { hasText: "Manager" }).count(), 0);
   assert.equal(await task.getAttribute("aria-current"), "true");
@@ -351,9 +354,9 @@ async function checkCreation(page: Page, size: string) {
   console.log(size + " passed Onboarding, pure Manager, New Project, New Task and tree context routes");
 }
 
-async function checkSplitRatio(page: Page) {
-  const resize = async (width: number) => {
-    await page.setViewportSize({ width, height: 800 });
+async function checkSplitRatio(page: Page, _size: string, out: string) {
+  const resize = async (width: number, height = 800) => {
+    await page.setViewportSize({ width, height });
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   };
   async function checkWidths(expected: number[]) {
@@ -369,7 +372,7 @@ async function checkSplitRatio(page: Page) {
   const separator = page.getByRole("separator", { name: "Resize right panel" });
   await checkWidths([292, 6, 567, 6, 411]);
   await dragSeparator(page, "Resize right panel", -400);
-  await checkWidths([292, 6, 441, 6, 537]);
+  await checkWidths([292, 6, 360, 6, 618]);
   await separator.dblclick();
   await checkWidths([292, 6, 567, 6, 411]);
 
@@ -393,27 +396,92 @@ async function checkSplitRatio(page: Page) {
   await resize(1280);
   await checkWidths([260, 6, 585, 6, 423]);
   console.log("1282x800 passed the default and maximum split, legacy pixel preference isolation and proportional resizing");
+
+  const left = page.getByRole("separator", { name: "Resize sidebar", exact: true });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await resize(800, 600);
+  await checkWidths([260, 6, 208, 6, 320]);
+  for (const [width, height, sidebar, center, right] of [
+    [800, 600, 200, 268, 320], [1280, 800, 308, 360, 600], [1440, 900, 308, 360, 760],
+    [1920, 1080, 308, 480, 1120], [2560, 1080, 308, 672, 1568],
+  ]) {
+    const size = width + "x" + height;
+    await resize(width, height);
+    await left.press(width === 800 ? "Home" : "Enter");
+    await separator.press("Enter");
+    await dragSeparator(page, "Resize right panel", -width / 3);
+    await checkWidths([sidebar, 6, center, 6, right]);
+    assert.ok(await page.locator(".session-topbar .topbar-project").evaluate(el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1),
+      size + " must keep the short Project name visible in full");
+    const failures = await page.evaluate(() => {
+      const errors: string[] = [];
+      const regions = [".session-topbar", ".closure-strip", ".composer-box", ".right-sidebar-bar", ".right-sidebar-panel"]
+        .map(selector => document.querySelector(selector)!);
+      function checkBoxes(elements: Element[], bounds: DOMRect) {
+        const boxes = elements.map(el => el.getBoundingClientRect());
+        elements.forEach((el, index) => {
+          const box = boxes[index];
+          if (!box.width || !box.height || box.left < bounds.left - 1 || box.right > bounds.right + 1
+            || box.top < bounds.top - 1 || box.bottom > bounds.bottom + 1 || el.scrollWidth > el.clientWidth + 1)
+            errors.push(el.className + " is clipped or overflows");
+          if (boxes.slice(0, index).some(other => box.left < other.right - 1 && box.right > other.left + 1
+            && box.top < other.bottom - 1 && box.bottom > other.top + 1)) errors.push(el.className + " overlaps another element");
+        });
+      }
+      checkBoxes(regions, new DOMRect(0, 0, innerWidth, innerHeight));
+      for (const region of regions) {
+        const controls = [...region.querySelectorAll("button, .topbar-crumb, .closure-label, [data-manager-input]")]
+          .filter(el => el.getClientRects().length);
+        checkBoxes(controls, region.getBoundingClientRect());
+      }
+      return errors;
+    });
+    assert.deepEqual(failures, [], size + " at maximum right sidebar width");
+    await checkUiBaseline(page, size + " maximum right sidebar");
+    await page.screenshot({ path: join(out, "board-nav-max-split-" + size + ".png"), animations: "disabled" });
+  }
 }
 
 async function checkClosure(page: Page, size: string, out: string, task: ReturnType<typeof sessionScenario>) {
   const strip = page.locator(".closure-strip");
   const topbar = page.locator(".session-topbar");
   const button = (name: string) => strip.getByRole("button", { name, exact: true });
+  const back = button("Back to Chat");
+  const items = button("3/5 items");
+  const composer = page.locator("[data-manager-input]:focus");
+  const resize = page.getByRole("separator", { name: "Resize sidebar", exact: true });
+  const typography = (pill: Locator) => pill.evaluate(el => {
+    const { fontFamily, fontSize, fontWeight, fontVariantNumeric } = getComputedStyle(el);
+    return { fontFamily, fontSize, fontWeight, fontVariantNumeric };
+  });
+  const checkNoHover = async (fact: Locator) => {
+    const colors = () => fact.evaluate(el => [getComputedStyle(el).backgroundColor, getComputedStyle(el).borderColor]);
+    await page.mouse.move(0, 0);
+    const idle = await colors();
+    await fact.hover();
+    assert.deepEqual(await colors(), idle, "Only enabled status buttons should react to hover");
+  };
   const shot = async (state: string, scene = state) => {
     await page.locator('.closure-strip[data-state="' + state + '"]').waitFor();
     assert.equal(await topbar.locator(".badge, .btn-primary").count(), 0);
+    assert.equal(await strip.locator(".closure-actions").getByRole("button", { name: /board/i }).count(), 0);
     const failures = await strip.evaluate(el => {
       const issues: string[] = [];
       const box = el.getBoundingClientRect();
-      const elements = [el, ...el.querySelectorAll("button, select, .closure-actions, .closure-facts, .btn-primary > span, .closure-pr span, .closure-role span"),
-        ...document.querySelectorAll(".session-topbar, .chat-exec-card, .chat-exec-card-main")];
+      const elements = [el, ...el.querySelectorAll("button, select, .closure-actions, .closure-facts, .closure-actions .btn > span, .closure-fact > span"),
+        ...document.querySelectorAll(".session-topbar, .session-main-column > .inline-alert, .chat-exec-card, .chat-exec-card-main")];
       for (const item of elements) {
         const rect = item.getBoundingClientRect();
         if (!rect.width) continue;
+        if (item.matches(".closure-actions .btn > span")) {
+          const text = document.createRange();
+          text.selectNodeContents(item);
+          if (text.getBoundingClientRect().width > rect.width) issues.push(item.textContent + " is clipped");
+        }
         if (item.scrollWidth > item.clientWidth + 1) {
           if (item.matches(".closure-pr span, .closure-role span")) {
             const kind = item.closest(".closure-pr") ? "PR" : "Role";
-            issues.push(kind + " pill truncated inside closure strip; fold secondary detail earlier in @container chat");
+            issues.push(kind + " pill truncated inside closure strip; fold secondary detail earlier in @container session-main");
           } else issues.push(item.className + " overflows");
         }
         if (el.contains(item) && (rect.left < box.left || rect.right > box.right || rect.top < box.top || rect.bottom > box.bottom))
@@ -426,14 +494,78 @@ async function checkClosure(page: Page, size: string, out: string, task: ReturnT
     await checkUiBaseline(page, size + " closure " + scene);
     await page.screenshot({ path: join(out, "closure-" + scene + "-" + size + ".png"), animations: "disabled" });
   };
+  const openBoard = async (state: string, scene: string) => {
+    const row = await strip.boundingBox();
+    assert.ok(row);
+    const draft = state === "draft";
+    const progress = draft ? null : await items.boundingBox();
+    const progressFont = draft ? null : await typography(items);
+    if (draft) await topbar.getByRole("button", { name: "Board", exact: true }).click();
+    else {
+      assert.ok(progress && await items.locator("svg").isVisible(), "Keep progress outside Task details");
+      await items.click();
+    }
+    await page.locator(".board-stage").waitFor();
+    assert.ok(await back.isVisible() && await back.locator("svg").isVisible(), "Keep the Chat shortcut visible on Board");
+    assert.equal(await back.innerText(), row.width <= 660 ? "Chat" : "Back to Chat");
+    if (progressFont) {
+      const hint = "Back to Chat (.closure-return) typography must match sibling .closure-fact pills. Remove the font-weight override on .closure-return in client/src/style.css.";
+      const returnFont = await typography(back);
+      assert.deepEqual(returnFont, progressFont, hint);
+      for (const pill of await strip.locator(".closure-facts .closure-fact").all()) {
+        assert.deepEqual(returnFont, await typography(pill), hint);
+      }
+    }
+    assert.deepEqual(await strip.boundingBox(), row, "Switch views without moving the status row");
+    if (progress) assert.equal((await back.boundingBox())!.x, progress.x, "Reuse the progress position");
+    assert.equal(await items.count(), 0);
+    await shot(state, scene + "-board");
+  };
+  const returnToChat = async () => {
+    await back.click();
+    await composer.waitFor();
+  };
   if (size === "800x600") {
-    await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
+    await resize.press("Home");
     assert.equal((await page.locator(".sidebar").boundingBox())!.width, 200);
   }
   await shot("draft");
   await topbar.getByRole("button", { name: "Show right sidebar" }).click();
   await page.locator(".right-sidebar").waitFor();
   await shot("draft", "draft-split");
+  await openBoard("draft", "draft-split");
+  assert.equal(await page.locator(".session-main-column select").count(), 1);
+  const picker = strip.getByLabel("Draft Team");
+  if (size === "800x600") {
+    await resize.press("End");
+    await shot("draft", "draft-compact-board");
+    assert.ok(await strip.getByText("Team", { exact: true }).isVisible(), "Show a compact Team picker instead of clipping its value");
+    await picker.click({ trial: true });
+  }
+  const failure = "Unable to update the Team. Check your connection and try again.";
+  task.control.handle("session.update", () => { throw new FakeRpcError(failure, -32000); });
+  const releaseUpdate = task.control.hold("session.update");
+  try {
+    await picker.selectOption("team:other");
+    assert.ok(await picker.isDisabled());
+    if (size === "800x600") {
+      assert.equal(await picker.evaluate(el => getComputedStyle(el).cursor), "not-allowed", "Show a disabled cursor on the compact Team selector");
+      await resize.press("Home");
+    }
+  } finally {
+    releaseUpdate();
+  }
+  const alert = page.locator(".session-main-column > .inline-alert").filter({ hasText: failure });
+  await alert.waitFor();
+  assert.equal(await alert.evaluate(el => getComputedStyle(el).paddingInline), "12px", "Inset Draft Team errors on both sides");
+  await shot("draft", "draft-error-board");
+  task.control.handle("session.update", ({ config }) => task.update({ teamId: config.teamId ?? undefined }));
+  if (size === "800x600") await resize.press("End");
+  await picker.press("End");
+  await page.getByText("Backup group standby topology").waitFor();
+  await alert.waitFor({ state: "detached" });
+  if (size === "800x600") await resize.press("Home");
+  await returnToChat();
   await page.getByRole("button", { name: "Hide right sidebar" }).click();
   task.transcribe({ user: "Check the implementation and delivery status." });
   task.start();
@@ -457,6 +589,7 @@ async function checkClosure(page: Page, size: string, out: string, task: ReturnT
     await button("Task details").click();
     const menu = page.getByRole("menu", { name: "Task details" });
     await menu.getByRole("menuitem", { name: "PR #341 closed" }).waitFor();
+    assert.equal(await menu.getByRole("menuitem", { name: /items|Back to Chat/ }).count(), 0);
     await checkUiBaseline(page, size + " compact details");
     await page.keyboard.press("Escape");
   }
@@ -464,40 +597,75 @@ async function checkClosure(page: Page, size: string, out: string, task: ReturnT
   await button("Jump to RD frontend").click();
   await page.getByRole("region", { name: "Pane rd", exact: true }).waitFor();
   await shot("blocked", "terminal");
+  await openBoard("blocked", "terminal");
+  await button("Jump to RD frontend").click({ trial: true });
+  if (size === "800x600") {
+    await resize.press("End");
+    assert.equal((await strip.boundingBox())!.width, 208);
+    await shot("blocked", "terminal-compact-board");
+    await back.click({ trial: true });
+    await resize.press("Home");
+  }
+  await returnToChat();
   await page.getByRole("button", { name: "Hide right sidebar" }).click();
   await shot("blocked");
   setRole("done");
   task.update({ managerState: { kind: "known", activity: { kind: "blocked", message: "Approve delivery?", reason: "question", actions: [] } } });
-  await button("Reply to Manager").click();
-  await page.locator("[data-manager-input]:focus").waitFor();
+  await button("Reply to Manager").waitFor();
   await shot("blocked", "manager");
+  await openBoard("blocked", "manager");
+  await button("Reply to Manager").click();
+  await composer.waitFor();
   task.update({ managerState: { kind: "known", activity: { kind: "idle" } } });
   task.updateWorktree({ activity: { kind: "idle" }, deliveryBranches: [closed] });
   await shot("idle");
+  await openBoard("idle", "idle");
+  const running = strip.getByText("0 running", { exact: true });
+  await checkNoHover(running);
+  await running.click();
+  assert.ok(await page.locator(".board-stage").isVisible(), "0 running on Board must not navigate back to Chat");
+  await returnToChat();
   task.updateWorktree({ activity: { kind: "done" }, deliveryBranches: [deliveries[1]] });
   task.update({ phase: "delivered" });
   await button("Archive").waitFor();
   await shot("done");
-  await button("Open task board").click();
-  await page.locator(".board-stage").waitFor();
-  assert.equal(await strip.count(), 0);
-  await topbar.getByRole("button", { name: "Archive", exact: true }).waitFor();
-  await checkUiBaseline(page, size + " closure Board");
-  await page.screenshot({ path: join(out, "closure-board-" + size + ".png"), animations: "disabled" });
+  await openBoard("done", "done");
+  await button("Archive").click({ trial: true });
+  await returnToChat();
+  await topbar.getByRole("button", { name: "Show right sidebar" }).click();
+  await page.locator(".right-sidebar").waitFor();
+  await shot("done", "done-split");
+  await openBoard("done", "done-split");
+  await button("Archive").click({ trial: true });
   await page.keyboard.press("Control+Backslash");
-  await button("Archive").waitFor();
+  await items.waitFor();
   await page.keyboard.press("Control+Backslash");
   await page.locator(".board-stage").waitFor();
   await page.locator(".tree-task-row.active").click();
-  await button("Archive").waitFor();
+  await items.waitFor();
+  task.update({ phase: "executing" });
+  task.fail();
+  const release = task.control.hold("worktree.retryPrepare");
+  try {
+    await page.getByRole("button", { name: "Retry preparation" }).click();
+    assert.ok(await items.isDisabled(), "Disable progress while retrying preparation");
+    await topbar.getByRole("button", { name: "Board", exact: true }).click();
+    assert.ok(await back.isDisabled(), "Keep the status row disabled on Board while the request is pending");
+    assert.equal(await strip.locator("button:enabled").count(), 0);
+    await checkNoHover(back);
+  } finally {
+    release();
+  }
+  await returnToChat();
   console.log(size + " passed task closure states, PR and Role splits, Chat and Board navigation");
 }
 
 async function main() {
   let task: ReturnType<typeof sessionScenario>;
+  const longProfile = { machine: "design-studio-very-long-remote-machine-name", model: "long-model-name-for-frontend-layout-verification" };
   await eachWindow(() => {
     task = sessionScenario();
-    addProfile(task, { machine: "design-studio-very-long-remote-machine-name", model: "long-model-name-for-frontend-layout-verification" });
+    addProfile(task, longProfile);
     task.update({ name: "Verify task navigation and delivery status for the desktop application across all Machines" });
     task.control.setBoard("session:demo", { rev: "1", summary: { doneCount: 3, totalCount: 5, latestTitle: "Verify navigation" },
       events: [{ sessionId: "session:demo", rev: "1", kind: "worktreeStarted", title: "Worktree started",
@@ -513,7 +681,7 @@ async function main() {
     });
   }, ["800x600", "1280x800", "1440x900"], 2);
   await eachWindow(creationScenario, checkCreation, undefined, sizes);
-  await eachWindow(() => runningScenario().control, checkSplitRatio, async page => {
+  await eachWindow(() => showcaseScenario(runningScenario(), longProfile), checkSplitRatio, async page => {
     await page.addInitScript(() => {
       localStorage.setItem("troupe.control.default.troupe.layout.sidebarWidth", "292");
       localStorage.setItem("troupe.control.default.troupe.layout.rightSplitWidth", "704");

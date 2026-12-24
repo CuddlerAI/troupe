@@ -20,27 +20,49 @@ function role(name: string, state: PaneState): Pane {
 }
 
 function strip(view: Element, status: string) {
-  const row = view.querySelector(".session-body > .closure-strip");
-  assert.ok(row, "Keep task status above the scrolling conversation");
+  const row = view.querySelector(".closure-strip");
+  assert.ok(row, "Keep task status in both Chat and Board");
   assert.equal(row.querySelector(".closure-label")?.textContent, status);
   assert.equal(view.querySelector(".topbar-right > .badge, .topbar-right > .btn-primary"), null);
   return row;
 }
 
-test("Delivered moves Archive between Chat and Board, requires confirmation and yields to archive progress", async t => {
+test("The progress button opens Board before the summary arrives and returns to the composer in place", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  const release = scenario.control.hold("board.read");
+  const { view } = await openWorkspace(t, scenario.control);
+  const row = view.querySelector(".closure-strip")!;
+  const progress = button(row, "0 items");
+  assert.ok(progress.previousElementSibling?.matches('[role="status"]'));
+  assert.equal(row.querySelectorAll(".closure-actions button").length, 0);
+  await act(async () => progress.click());
+  assert.ok(view.querySelector(".board-stage"));
+  const back = button(row, "Back to Chat");
+  assert.ok(back.previousElementSibling?.matches('[role="status"]'));
+  assert.doesNotMatch(row.textContent!, /items|Board/);
+  await act(async () => { release(); });
+  await press(row, "Back to Chat");
+  assert.ok(view.querySelector("[data-manager-input]") === document.activeElement);
+  assert.ok(button(row, "0 items"));
+});
+
+test("Delivered keeps one Archive in both Chat and Board, requires confirmation and yields to archive progress", async t => {
   const scenario = sessionScenario();
   scenario.start();
   scenario.update({ phase: "delivered" });
   const { view } = await openWorkspace(t, scenario.control);
-  await press(strip(view, "Delivered"), "Board");
-  assert.equal(view.querySelector(".closure-strip"), null);
+  const row = strip(view, "Delivered");
   const header = view.querySelector(".topbar")!;
-  assert.ok(button(header, "Archive"));
-  await press(header, "Chat");
+  await press(header, "Board");
+  assert.ok(view.querySelector(".board-stage"));
+  assert.ok(strip(view, "Delivered") === row, "Keep the same status row across view changes");
+  assert.ok(view.querySelector(".session-main-column > .closure-strip + .stage-split"));
   const requests = () => scenario.control.requests.filter(r => r.method === "worktree.archive").map(r => r.params.input);
   await press(strip(view, "Delivered"), "Archive");
   await answerConfirmation(false);
   assert.deepEqual(requests(), []);
+  await press(header, "Chat");
   await press(strip(view, "Delivered"), "Archive");
   await answerConfirmation(true);
   assert.deepEqual(requests(), [{ id: "wt:demo" }]);
@@ -106,6 +128,18 @@ test("blocked Role takes priority over Manager, opens the exact instance, then h
   assert.doesNotMatch(row.textContent!, /Reply to Manager|Archive/);
 });
 
+test("Reply to Manager leaves Board and focuses the Chat composer", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  scenario.update({ managerState: blocked });
+  const { view } = await openWorkspace(t, scenario.control);
+  await press(view.querySelector(".session-view-switch")!, "Board");
+  assert.ok(view.querySelector(".board-stage"));
+  await press(strip(view, "Waiting for input"), "Reply to Manager");
+  assert.ok(!view.querySelector(".board-stage"));
+  assert.ok(view.querySelector("[data-manager-input]") === document.activeElement);
+});
+
 test("Running opens the selected PR even from another related tab, supports overflow and switching Role instances", async t => {
   const scenario = sessionScenario();
   scenario.start();
@@ -135,6 +169,11 @@ test("Running opens the selected PR even from another related tab, supports over
   assert.equal(view.querySelector(".right-split")?.getAttribute("aria-label"), "Pane rd1");
   await press(row, "2/4 items");
   assert.ok(view.querySelector(".board-stage"));
+  assert.doesNotMatch(row.textContent!, /items/);
+  await press(row, "Back to Chat");
+  assert.ok(view.querySelector("[data-manager-input]") === document.activeElement);
+  assert.ok(button(row, "2/4 items"));
+  assert.equal(view.querySelector(".right-split")?.getAttribute("aria-label"), "Pane rd1");
 });
 
 test("Status and Role keep their accessible names when the text is folded", async t => {
@@ -220,7 +259,7 @@ test("Draft Team and Archive draft share a single strip and archive only after c
   const { view } = await openWorkspace(t, scenario.control);
   const row = strip(view, "Draft");
   assert.match(row.textContent!, /No Worktree/);
-  assert.equal(view.querySelectorAll(".session-body select").length, 1);
+  assert.equal(view.querySelectorAll(".session-main-column select").length, 1);
   const select = row.querySelector<HTMLSelectElement>('select[aria-label="Draft Team"]')!;
   await act(async () => {
     select.value = "team:other";
@@ -246,6 +285,87 @@ test("Idle distinguishes closed PRs from no PRs and never offers Archive", async
   await act(async () => { scenario.updateWorktree({ deliveryBranches: [] }); });
   await press(strip(view, "Idle"), "0 running");
   assert.ok(view.querySelector(".board-stage"));
+});
+
+test("0 running on Board must not navigate back to Chat", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  scenario.updateWorktree({ activity: { kind: "idle" }, deliveryBranches: [open] });
+  const { view } = await openWorkspace(t, scenario.control);
+  const row = strip(view, "Idle");
+  const details = async () => {
+    await press(row, "Task details");
+    const menu = document.querySelector('[role="menu"][aria-label="Task details"]');
+    assert.ok(menu);
+    assert.ok(button(menu, "PR #355 open"));
+    return menu;
+  };
+  await press(await details(), "0 running");
+  assert.ok(view.querySelector(".board-stage"));
+  const hint = "0 running on Board must not navigate back to Chat";
+  const fact = [...row.querySelectorAll<HTMLElement>(".closure-fact")].find(el => el.textContent === "0 running");
+  assert.ok(fact, hint);
+  await act(async () => fact.click());
+  assert.ok(view.querySelector(".board-stage"), hint);
+  assert.ok(fact.matches("span:not([role]):not([tabindex])"), hint);
+  assert.doesNotMatch((await details()).textContent!, /0 running/, hint);
+  await act(async () => { scenario.updateWorktree({ deliveryBranches: [] }); });
+  assert.ok(!row.querySelector(".closure-details"), "Hide the empty Task details menu on Board");
+  await press(row, "Back to Chat");
+  assert.ok(button(row, "0 running"));
+});
+
+function boardFromManagerTerminal(view: Element) {
+  const hint = "Board view must keep .closure-strip visible and hide topbar status even when Manager terminal is opened or in terminalFallback";
+  assert.ok(view.querySelector(".board-stage"));
+  const row = view.querySelector(".session-main-column > .closure-strip");
+  assert.ok(row, hint);
+  assert.equal(view.querySelectorAll(".session-topbar .badge, .session-topbar .btn-primary").length, 0, hint);
+  return row;
+}
+
+test("Switch to Board from the palette while the Manager terminal is open, then return to the composer", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  scenario.update({ phase: "delivered" });
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo", {
+    windowChrome: { platform: "darwin", isFullScreen: async () => false, onFullScreenChange: () => () => {} },
+  });
+  const header = view.querySelector(".session-topbar")!;
+  await press(header, "Task actions");
+  await press(document.querySelector('[role="menu"]')!, "Open Manager terminal");
+  assert.ok(view.querySelector(".manager-terminal"));
+  assert.ok(button(header, "Archive"));
+  await act(async () => { view.dispatchEvent(new window.KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true })); });
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el => el.textContent === "Switch to Board");
+  assert.ok(option);
+  await act(async () => option.click());
+  const row = boardFromManagerTerminal(view);
+  assert.ok(button(row, "Archive"));
+  await press(row, "Back to Chat");
+  assert.ok(!view.querySelector(".manager-terminal"));
+  assert.ok(view.querySelector("[data-manager-input]") === document.activeElement);
+  strip(view, "Delivered");
+});
+
+test("A Draft in terminalFallback keeps one Team selector on Board and restores the Manager terminal on Chat", async t => {
+  const scenario = sessionScenario();
+  const reason = "Unreadable transcript";
+  scenario.update({ conversationState: { kind: "terminalFallback", reason } });
+  const { view } = await openWorkspace(t, scenario.control);
+  const header = view.querySelector(".session-topbar")!;
+  const checkFallback = () => {
+    assert.equal(view.querySelector(".manager-terminal [role=status]")?.textContent, reason);
+    assert.ok(!view.querySelector(".closure-strip"));
+    assert.ok(header.querySelector(".badge"));
+  };
+  checkFallback();
+  await press(header, "Board");
+  const row = boardFromManagerTerminal(view);
+  assert.ok(row.querySelector('select[aria-label="Draft Team"]'));
+  assert.equal(view.querySelectorAll(".session-main-column select").length, 1);
+  await press(row, "Back to Chat");
+  checkFallback();
 });
 
 for (const platform of ["darwin", "linux"]) {
@@ -290,7 +410,9 @@ for (const platform of ["darwin", "linux"]) {
     assert.equal(view.querySelector(".closure-strip"), null);
     assert.ok(header.querySelector(".badge"));
     await key();
+    boardFromManagerTerminal(view);
     await key();
+    assert.ok(!view.querySelector(".manager-terminal"));
     strip(view, "Running");
     await act(async () => { scenario.update({ phase: "executing", teamId: "missing", worktreeId: null }); });
     await key();

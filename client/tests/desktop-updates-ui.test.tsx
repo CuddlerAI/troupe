@@ -85,7 +85,8 @@ test("the sidebar has no update placeholder until a release is available and kee
     { ...idle, status: "error", error: "Network unavailable" }] as const) {
     await emit(state);
     assert.equal(footer().children.length, 2);
-    assert.equal(footer().firstElementChild?.textContent, "Settings");
+    assert.equal(footer().querySelector(".appearance-trigger"), null);
+    assert.equal(footer().firstElementChild, button(footer(), "Settings"));
     assert.equal(footer().lastElementChild, button(footer(), "Keyboard shortcuts"));
   }
   for (const [state, label] of [[available, "Update available"], [downloading, "Downloading update"], [downloaded, "Update ready"]] as const) {
@@ -94,6 +95,8 @@ test("the sidebar has no update placeholder until a release is available and kee
     assert.equal(trigger.title.length > 0, true);
     assert.ok(trigger.querySelector("svg"));
     assert.equal(trigger.parentElement, footer());
+    assert.equal(footer().children.length, 3);
+    assert.equal(footer().firstElementChild, button(footer(), "Settings"));
     assert.equal(trigger.previousElementSibling, button(footer(), "Settings"));
     assert.equal(trigger.nextElementSibling, button(footer(), "Keyboard shortcuts"));
   }
@@ -149,18 +152,34 @@ test("Settings shows bound versions, manual check feedback, errors and direct ac
   assert.equal(client.store.getState().controlVersion, "test");
   await press(footer(), "Settings");
   const settings = view.querySelector('[aria-label="Settings navigation"]')!;
-  assert.match(settings.textContent!, /Desktop.*1\.2\.0/);
-  assert.match(settings.textContent!, /Control plane.*test/);
-  assert.equal(settings.querySelector(".settings-shortcut")?.textContent, "1/2");
-  await press(settings, "Check for updates");
+  const settingsFoot = settings.querySelector(".sidebar-foot")!;
+  assert.equal(settingsFoot.querySelectorAll("button").length, 1);
+  assert.match(settingsFoot.textContent ?? "", /vtest/);
+  assert.doesNotMatch(settingsFoot.textContent ?? "", /Setup guide/);
+  await press(settings, /Control Plane/);
+  const systemPage = view.querySelector('[aria-label="Settings: Control Plane & Updates"]')!;
+  assert.ok(systemPage);
+  assert.match(systemPage.textContent!, /Desktop.*1\.2\.0/);
+  assert.match(systemPage.textContent!, /Control plane.*test/);
+  await press(systemPage, "Check for updates");
   assert.deepEqual(updater.checkForUpdates.mock.calls[0].arguments, [{ manual: true }]);
-  assert.match(settings.textContent!, /Up to date/);
+  assert.match(systemPage.textContent!, /Up to date/);
+  assert.doesNotMatch(systemPage.textContent!, /versions are aligned/);
+  assert.match(systemPage.textContent!, /Desktop is up to date \(v1\.2\.0\); Control plane is vtest\./);
   await emit({ ...idle, status: "error", manualCheck: true, error: "Network unavailable" });
-  assert.match(settings.textContent!, /Network unavailable/);
+  assert.match(systemPage.textContent!, /Network unavailable/);
   await emit(available);
-  await press(settings, "View update");
+  updater.checkForUpdates.mock.mockImplementationOnce(async () => {
+    throw Error("Rate limit exceeded");
+  });
+  await press(systemPage, "Check for updates");
+  assert.match(systemPage.querySelector('[role="alert"]')?.textContent ?? "", /Rate limit exceeded/);
+  await press(systemPage, "View update");
   assert.match(dialog().textContent!, /1\.3\.0/);
   await press(dialog(), "Close update");
+  await act(async () => client.store.setState({ controlVersion: idle.currentVersion }));
+  await emit({ ...idle, status: "upToDate", manualCheck: true });
+  assert.match(systemPage.textContent!, /Desktop and Control Plane versions are aligned\./);
   await act(async () => client.stop());
   assert.equal(client.store.getState().controlVersion, undefined);
 });

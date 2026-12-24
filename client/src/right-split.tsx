@@ -4,6 +4,7 @@ import type { BoardSessionDetail } from "./board-sync";
 import { ArchiveSplitPane } from "./archive-record";
 import { BrowserSplitPane } from "./browser-split-pane";
 import { ExplorerPanel } from "./explorer-panel";
+import type { ParsedFileLink } from "./file-link";
 import { useConfirmDialog } from "./confirm-dialog";
 import type { ControlClient } from "./control-client";
 import type {
@@ -30,7 +31,7 @@ import { activityDot, activityLabel, levelNote, offersAction, paneLabel, quotaRe
 import { focusOfflineMove } from "./offline-machine-banner";
 import { recoveryTargets } from "./machine-recovery";
 import { PaneHandoff, ProfileSwitcher } from "./profile-switcher";
-import { canDispatchToManager, isManagerStarting } from "./project-sessions";
+import { canDispatchToManager, isManagerStarting, resolveSessionTeam } from "./project-sessions";
 import { frozenCliOrder, paneProfiles } from "./pane-cli";
 import { PaneSignIn } from "./pane-sign-in";
 import { RoleConfigDrawer } from "./role-config-drawer";
@@ -118,6 +119,7 @@ function InstanceSplitPane({
   editable,
   onClose,
   onNotify,
+  onOpenFileLink,
 }: {
   client: ControlClient;
   snapshot: Snapshot;
@@ -135,6 +137,7 @@ function InstanceSplitPane({
   editable: boolean;
   onClose(): void;
   onNotify: Notify;
+  onOpenFileLink?: (link: ParsedFileLink) => void;
 }) {
   const controlMachineId = useControlMachineId(client);
   const notices = useSyncExternalStore(
@@ -286,7 +289,7 @@ function InstanceSplitPane({
           {reports.length === 0
             ? <div className="muted-copy">No handoff report recorded yet for {pane.name}.</div>
             : reports.map(report => <div key={report.id} className="muted-copy">
-                <Markdown text={report.content.text} panes={activePanes} onOpenPane={onOpenTerminal} />
+                <Markdown text={report.content.text} panes={activePanes} onOpenPane={onOpenTerminal} onOpenFileLink={onOpenFileLink} />
                 {report.content.fileIds.length > 0 && <div className="dim-copy mono">{report.content.fileIds.join(", ")}</div>}
               </div>)}
         </div>
@@ -365,7 +368,7 @@ function InstanceSplitPane({
                 onNotify(`${pane.name} returned to automatic tier`);
               })}>Return to automatic</button>}
           </div>
-          <div className="dim-copy">Frozen tier order applies to this running Worktree. Edit future defaults in Settings → Templates.</div>
+          <div className="dim-copy">Frozen tier order applies to this running Worktree. Edit future defaults in Settings → Roles.</div>
         </div>
 
         {memberOrder.length > 0 && <div className="standby-card">
@@ -557,11 +560,11 @@ function IdleRoleSplitPane({
     || `Ready to take delegated tasks as ${roleName}`;
   const options = buildModelOptions(snapshot, controlMachineId, primaryMachineId);
   const profileIds = new Set(snapshot.cliProfiles.map(p => p.id));
-  const liveTeam = snapshot.teams.find(t => t.id === session.teamId);
+  const liveTeam = resolveSessionTeam(snapshot, session).team;
   const teamMember = liveTeam?.config.roles.find(m => m.roleId === roleId);
   const frozenMember = worktree?.frozenTeam.team.config.roles.find(m => m.roleId === roleId)
     ?? worktree?.addedRoles.find(a => a.role.id === roleId)?.member;
-  const canUpdateLiveTeam = !worktree && !!liveTeam && !!liveTeam.projectId && !!teamMember;
+  const canUpdateLiveTeam = !worktree && !!teamMember;
   const selectedModel = canUpdateLiveTeam
     ? resolveProfileId([...(teamMember?.cliOrder ?? []), defaultModelId, options[0]?.id], profileIds)
     : resolveProfileId([defaultModelId, ...(frozenMember?.cliOrder ?? []), ...(teamMember?.cliOrder ?? []), options[0]?.id], profileIds);
@@ -647,7 +650,7 @@ function IdleRoleSplitPane({
             options={options}
             onChange={id => void updateModel(id)}
           />
-          {worktree && frozenMember && <span className="dim-copy">Active session keeps its frozen team config; changes apply to new projects and templates.</span>}
+          {worktree && frozenMember && <span className="dim-copy">This Worktree keeps its frozen Team. Changes apply when you add this role to a project.</span>}
         </div>
 
         <form className="dispatch-form" onSubmit={event => {
@@ -720,6 +723,7 @@ export function RightSplitPane({
   onNotify,
   boardDetail,
   onMention,
+  onOpenFileLink,
   overlayCount = 0,
   isDraggingSplit = false,
 }: {
@@ -746,6 +750,7 @@ export function RightSplitPane({
   onNotify: Notify;
   boardDetail?: BoardSessionDetail;
   onMention?(path: string): void;
+  onOpenFileLink?: (link: ParsedFileLink) => void;
   overlayCount?: number;
   isDraggingSplit?: boolean;
 }) {
@@ -777,6 +782,7 @@ export function RightSplitPane({
   if (splitTarget.kind === "explorer") {
     return <ExplorerPanel key={session.id} rpc={client} sessionId={session.id}
       machines={snapshot.machines} controlMachineId={controlMachineId}
+      openRequest={splitTarget.request}
       onMention={onMention} onNotify={onNotify} />;
   }
   if (splitTarget.kind === "terminal") {
@@ -872,5 +878,6 @@ export function RightSplitPane({
     }}
     onClose={onClose}
     onNotify={onNotify}
+    onOpenFileLink={onOpenFileLink}
   />;
 }

@@ -8,6 +8,7 @@ import { ControlClient } from "../src/control-client";
 import type { ArchiveProgress } from "../src/generated/contract";
 import { answerConfirmation } from "./confirm-dialog";
 import { FakeRpcError } from "./fake-control";
+import { offlineScenario } from "./offline-scenario";
 import { sessionScenario } from "./session-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
 
@@ -298,4 +299,22 @@ test("frozen archive state explains disabled Manager and standby inputs, and upd
   const terminal = view.querySelector('[aria-label="Roles panel"]');
   assert.match(terminal?.textContent ?? "", /archived/i);
   assert.doesNotMatch(terminal!.textContent!, /Archiving is in progress/);
+});
+
+test("ArchiveProgressView retries archive after the offline writing Machine comes back online", async t => {
+  const task = offlineScenario();
+  task.update({ phase: "delivered" });
+  const worktree = task.updateWorktree({
+    archiveProgress: { status: "blocked", step: "preflight", waitingMachineId: task.source.id, reason: "Offline" },
+  });
+  task.control.handle("worktree.archive", () => ({ ...worktree, archiveProgress: { status: "running", step: "preflight" } }));
+  const { view } = await openWorkspace(t, task.control);
+  const progress = view.querySelector(".archive-progress")!;
+  assert.match(progress.textContent!, /Offline/);
+  await act(async () => task.publish({ resource: "machine", value: { ...task.source, connection: "online" } }));
+  await press(progress, "Retry archive");
+  assert.deepEqual(
+    task.control.requests.filter(r => r.method === "worktree.archive").map(r => r.params.input),
+    [{ id: worktree.id }],
+  );
 });

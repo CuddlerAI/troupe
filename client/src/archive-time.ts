@@ -47,12 +47,16 @@ function bucketOf(date: Date | undefined, now: Date): ArchiveBucketKey {
   return "older";
 }
 
+export function archiveBucketOf(iso: ArchiveTime, now: Date): ArchiveBucketKey {
+  return bucketOf(parseTime(iso), now);
+}
+
 export function groupArchivedByTimeBucket<T extends Pick<Session, "id">>(
   sessions: readonly T[], archivedAtBySession: ArchiveTimes, now: Date,
 ) {
   const buckets = new Map<ArchiveBucketKey, T[]>();
   for (const session of sessions) {
-    const key = bucketOf(parseTime(archivedAtBySession.get(session.id)), now);
+    const key = archiveBucketOf(archivedAtBySession.get(session.id), now);
     const rows = buckets.get(key);
     if (rows) rows.push(session);
     else buckets.set(key, [session]);

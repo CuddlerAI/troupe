@@ -62,35 +62,77 @@ pub fn launch(
     short: &ShortId,
     on: Option<&str>,
 ) -> Result<[(&'static str, String); 3]> {
-    let (generation, control_id): (u64, String) = tx
+    let launch = prepare_launch(tx, short)?;
+    launch.activate(tx, on)?;
+    Ok(launch.environment())
+}
+
+pub struct PreparedLaunch {
+    short: ShortId,
+    generation: u64,
+    token: String,
+    control_id: String,
+}
+
+pub fn prepare_launch(db: &Connection, short: &ShortId) -> Result<PreparedLaunch> {
+    let (generation, control_id): (u64, String) = db
         .query_row(
-            "UPDATE doc_owners SET generation=generation+1 WHERE short=?
-             RETURNING generation,(SELECT id FROM control_identity)",
+            "SELECT generation+1,(SELECT id FROM control_identity) FROM doc_owners WHERE short=?",
             [&short.0],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .context("advance doc owner's launch generation")?;
-    let token = format!("{generation:016x}.{}", random_id()?);
-    tx.execute(
-        "DELETE FROM doc_routes WHERE short=? AND control_id=''",
-        [&short.0],
-    )?;
-    tx.execute(
-        "UPDATE doc_routes SET token=NULL,retired_through=? WHERE short=? AND machine<>? AND token IS NOT NULL",
-        params![generation - 1, short.0, on.unwrap_or("")],
-    )?;
-    tx.execute(
-        "INSERT INTO doc_routes(short,machine,token,control_id) VALUES(?,?,?,?)
-        ON CONFLICT(short,machine) DO UPDATE SET token=excluded.token,control_id=excluded.control_id,retired_through=NULL,hook_seq=0,command_seq=0",
-        params![short.0, on.unwrap_or(""), token, control_id],
-    )?;
-    tx.execute("DELETE FROM doc_reports WHERE short=?", [&short.0])?;
-    Ok([
-        ("TROUPE_PANE", short.0.clone()),
-        ("TROUPE_TOKEN", token),
-        ("TROUPE_CONTROL_ID", control_id),
-    ])
+        .context("prepare doc owner's launch generation")?;
+    Ok(PreparedLaunch {
+        short: short.clone(),
+        generation,
+        token: format!("{generation:016x}.{}", random_id()?),
+        control_id,
+    })
 }
+
+impl PreparedLaunch {
+    pub fn environment(&self) -> [(&'static str, String); 3] {
+        [
+            ("TROUPE_PANE", self.short.0.clone()),
+            ("TROUPE_TOKEN", self.token.clone()),
+            ("TROUPE_CONTROL_ID", self.control_id.clone()),
+        ]
+    }
+
+    pub fn activate(&self, tx: &Transaction<'_>, on: Option<&str>) -> Result<()> {
+        let Self {
+            short,
+            generation,
+            token,
+            control_id,
+        } = self;
+        ensure!(
+            tx.execute(
+                "UPDATE doc_owners SET generation=? WHERE short=? AND generation=?",
+                params![generation, short.0, generation - 1],
+            )? == 1,
+            "Manager launch changed"
+        );
+        tx.execute(
+            "DELETE FROM doc_routes WHERE short=? AND control_id=''",
+            [&short.0],
+        )?;
+        tx.execute(
+            "UPDATE doc_routes SET token=NULL,retired_through=?
+             WHERE short=? AND machine<>? AND token IS NOT NULL",
+            params![generation - 1, short.0, on.unwrap_or("")],
+        )?;
+        tx.execute(
+            "INSERT INTO doc_routes(short,machine,token,control_id) VALUES(?,?,?,?)
+             ON CONFLICT(short,machine) DO UPDATE SET token=excluded.token,control_id=excluded.control_id,
+             retired_through=NULL,hook_seq=0,command_seq=0",
+            params![short.0, on.unwrap_or(""), token, control_id],
+        )?;
+        tx.execute("DELETE FROM doc_reports WHERE short=?", [&short.0])?;
+        Ok(())
+    }
+}
+
 pub fn retire(tx: &Transaction<'_>, short: &ShortId) -> Result<()> {
     tx.execute(
         "UPDATE doc_routes SET token=NULL,retired_through=(SELECT generation FROM doc_owners WHERE short=?1)

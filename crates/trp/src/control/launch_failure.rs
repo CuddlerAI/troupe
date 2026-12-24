@@ -169,6 +169,13 @@ pub(super) fn begin(
         progress.pause_reason = Some(message.clone());
     }
     super::super::handoff::finish_role(&tx, &pane, generation, Some(&message))?;
+    if crate::hc::send_finished(&error) {
+        super::super::handoff::retry_unfinished_move(&tx, id)?;
+        tx.execute(
+            "DELETE FROM handoffs WHERE owner=? AND generation=? AND state='ready'",
+            params![id.0, generation],
+        )?;
+    }
     let attempted: bool = tx.query_row(
         "SELECT started_ms>0 FROM pane_launches WHERE pane=?",
         [&id.0],

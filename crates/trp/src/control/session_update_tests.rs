@@ -36,10 +36,13 @@ impl Draft {
             Kind::CliProfile,
             json!({"name":"Codex","cli":"codex","model":"fixture","flags":[]}),
         );
-        let original_team = create(Kind::Team, json!({"config":{"name":"Initial","roles":[]}}));
+        let original_team = create(
+            Kind::Team,
+            json!({"projectId":project,"config":{"name":"Initial","roles":[]}}),
+        );
         let new_team = create(
             Kind::Team,
-            json!({"config":{"name":"Replacement","roles":[]}}),
+            json!({"projectId":project,"config":{"name":"Replacement","roles":[]}}),
         );
         let manager = create(
             Kind::Manager,
@@ -386,4 +389,99 @@ async fn manager_prompt_requires_a_bound_and_prepared_worktree_before_spawning()
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn rewind_locks_before_validation_and_rejects_without_flushing_or_publishing() -> Result<()> {
+    let draft = Draft::new();
+    let state = &draft.state;
+    let original = draft.get().await;
+    let entry = json!({"sessionId":SESSION,"turnId":"t","createdAt":"now","id":"target","content":{"kind":"user","text":"original"}});
+    {
+        let s = state.borrow();
+        let db = &s.store.db;
+        let mut manager = entry.clone();
+        manager["content"] = json!({"kind":"manager","text":"answer","options":[]});
+        manager["id"] = "answer".into();
+        db.execute(
+            "INSERT INTO conversation_entries(session,entry) VALUES(?,?),(?,?),('another',?)",
+            params![
+                SESSION,
+                entry.to_string(),
+                SESSION,
+                manager.to_string(),
+                json!({"id":"different"}).to_string()
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO pending_manager_inputs(session,entry) VALUES(?,?)",
+            params![SESSION, entry.to_string()],
+        )?;
+    }
+    let input = json!({"sessionId":SESSION,"entryId":"target","text":"replacement"});
+    let lock = state
+        .borrow()
+        .session_operations
+        .for_manager(&draft.manager_short);
+    let guard = lock.lock().await;
+    let mut pending = std::pin::pin!(request(state, "conversation.editAndResend", input.clone()));
+    enqueue(pending.as_mut());
+    drop(guard);
+    let before = state.borrow().store.db.total_changes();
+    let changes = state.borrow().changes.subscribe();
+    assert_eq!(pending.await.unwrap_err().code, -32602);
+    for (key, value) in [
+        ("entryId", json!("absent")),
+        ("entryId", json!("answer")),
+        ("entryId", json!("different")),
+        ("text", json!("  \n ")),
+        ("attachmentIds", json!(["foreign"])),
+        ("attachmentIds", json!(["1", "2", "3", "4", "5", "6"])),
+    ] {
+        let mut invalid = input.clone();
+        invalid[key] = value;
+        assert_eq!(
+            request(state, "conversation.editAndResend", invalid)
+                .await
+                .unwrap_err()
+                .code,
+            -32602
+        );
+    }
+    assert_eq!(state.borrow().store.db.total_changes(), before);
+    for (key, value, reason) in [
+        ("phase", json!("archived"), "read-only"),
+        (
+            "managerState",
+            json!({"kind":"unknown","reason":"startup","lastKnown":null,"lastLines":[]}),
+            "startup",
+        ),
+        (
+            "managerState",
+            json!({"kind":"switching","from":"old","to":"new","cause":"manual"}),
+            "switching",
+        ),
+        ("conversationState", json!({"kind":"replying"}), "reply"),
+        (
+            "conversationState",
+            json!({"kind":"terminalFallback","reason":"parse"}),
+            "fallback",
+        ),
+    ] {
+        let mut session = original.clone();
+        session[key] = value;
+        state.borrow().store.db.execute(
+            "UPDATE runtime_entities SET value=? WHERE id=?",
+            params![session.to_string(), SESSION],
+        )?;
+        let before = state.borrow().store.db.total_changes();
+        let fault = request(state, "conversation.editAndResend", input.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(fault.code, -32602);
+        assert!(fault.message.contains(reason), "{fault:?}");
+        assert_eq!(state.borrow().store.db.total_changes(), before);
+    }
+    assert!(!changes.has_changed()?);
+    Ok(())
 }

@@ -123,11 +123,17 @@ pub(super) fn first_machine(
         .clone())
 }
 
-pub(super) fn start(
+pub(super) async fn start(
     state: &Shared,
     input: NewWorktree,
     request_id: Option<&str>,
 ) -> Result<Worktree, Fault> {
+    let project_id = {
+        let state = state.borrow();
+        let session: Session = store::get(&state.store.db, "session", &input.session_id.0)?;
+        state.accepted.manager(&session.manager_id.0)?.project_id
+    };
+    crate::control::repo_config::refresh(state, &project_id.0).await?;
     let mut s = state.borrow_mut();
     let mut session: Session = store::get(&s.store.db, "session", &input.session_id.0)?;
     if manager_starting(&session) {
@@ -173,6 +179,7 @@ pub(super) fn start(
     let primary = input
         .primary_machine_id
         .unwrap_or_else(|| project.config.primary_machine_id.clone());
+    let (prepare, cleanup) = crate::control::repo_config::commands(&project, &primary)?;
     let location = project
         .config
         .repositories
@@ -298,7 +305,6 @@ pub(super) fn start(
             store::put(&tx, "pane", &pane_id.0, &pane)?;
         }
     }
-    let (prepare, cleanup) = project.config.commands_for_machine(&primary);
     let (command, cleanup) = (command_text(prepare), command_text(cleanup));
     let plan = Plan {
         control_id,

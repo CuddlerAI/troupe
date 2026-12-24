@@ -4,7 +4,7 @@ import test from "node:test";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { gitBranchError, requiredPath, requiredText, useFormValidation } from "../src/form-validation";
-import { fill } from "./org-dom";
+import { fill } from "./dom";
 
 test("required fields reject whitespace and accept nonempty names and paths", () => {
   for (const rule of [requiredText, requiredPath]) {

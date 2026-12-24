@@ -557,6 +557,7 @@ mod tests {
             name: "wt".into(),
             primary_machine_id: MachineId("machine:local".into()),
             frozen_team: FrozenTeam {
+                project_rules: None,
                 team: Team {
                     id: TeamId("team:1".into()),
                     project_id: None,

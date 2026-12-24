@@ -72,6 +72,18 @@ test("workspace commands prioritize pending items and route archived tasks, role
   assert.deepEqual(calls, ["project", "task", "settings", "left", "right", "shortcuts"]);
 });
 
+test("command palette opens Settings Roles and excludes retired libraries", async t => {
+  const snapshot = await workspace(t);
+  const { handlers, calls } = navigation();
+  handlers.actions.roles = () => calls.push("roles");
+  const groups = workspaceCommands(snapshot, handlers);
+  const entries = searchCommands(groups, "settings roles").flatMap(group => group.options);
+  assert.deepEqual(entries.map(item => item.name), ["Settings: Roles"]);
+  entries[0].select();
+  assert.deepEqual(calls, ["roles"]);
+  for (const query of ["templates", "organization"]) assert.deepEqual(searchCommands(groups, query), []);
+});
+
 test("workspace search ranks exact names above metadata, supports multiword fuzzy matches, and ignores unavailable actions", async t => {
   const snapshot = await workspace(t);
   const { handlers } = navigation();

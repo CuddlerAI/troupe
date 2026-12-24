@@ -22,6 +22,171 @@ fn enqueue(c: &mut Client, session: &Value, text: &str, files: &[&Value], quote:
 }
 
 #[test]
+fn conversation_retries_unsettled_input_on_the_same_manager() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = claude_manager(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},{"capture_input":"wire","through":"hello"},
+            {"state":"working"},{"await_file":"hold"}
+        ]),
+    )?;
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"hello"}),
+    );
+    let addr = fallback::capture(&core, "proxy.sock.trace");
+    assert_eq!(session["managerTerminal"]["hcTerminalId"], addr);
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let reply = c.receive_with_timeout(MANAGER_LAUNCH_TIMEOUT);
+    assert!(reply.get("result").is_some(), "{reply}");
+    for step in ["checked", "retried"] {
+        assert_eq!(
+            fs::read_to_string(core.root().join(format!("proxy.sock.{step}")))?,
+            addr
+        );
+    }
+    assert!(fallback::capture(&core, "wire").trim().ends_with("hello"));
+    assert_eq!(
+        contents(&history(&mut c, &session, 1)),
+        [said("user", "hello")]
+    );
+    Ok(())
+}
+
+#[test]
+fn conversation_retries_stop_if_the_manager_changes_during_terminal_get() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = claude_manager(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},{"capture_input":"wire"},{"await_file":"hold"}
+        ]),
+    )?;
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    fs::write(core.root().join("proxy.sock.hold"), "")?;
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"stale"}),
+    );
+    wait_input_retry_check(&core);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert_eq!(db.execute(
+        "UPDATE runtime_entities SET value=json_set(value,'$.managerTerminal.hcTerminalId','replacement') WHERE id=?",
+        [session["id"].as_str()])?, 1);
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    assert_eq!(
+        c.receive()["error"]["message"],
+        "hc terminal.send: unavailable"
+    );
+    assert!(!core.root().join("proxy.sock.retried").exists());
+    assert!(history(&mut c, &session, 0).is_empty());
+    Ok(())
+}
+
+#[test]
+fn conversation_retries_unsettled_input_until_timeout_then_releases_the_attachment() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = claude_manager(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},{"capture_input":"wire","through":"retry.log]"},
+            {"state":"working"},{"await_file":"hold"}
+        ]),
+    )?;
+    let file = attachment(&mut c, &session, "retry.log");
+    let send = json!({"sessionId":session["id"],"text":"inspect","attachmentIds":[file["id"]]});
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    c.send("conversation.send", send.clone());
+    let reply = c.receive_with_timeout(MANAGER_LAUNCH_TIMEOUT);
+    assert_eq!(reply["error"]["message"], "hc terminal.send: unavailable");
+    assert!(core.root().join("proxy.sock.retried").exists());
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    for table in [
+        "pending_manager_inputs",
+        "manager_input_markers",
+        "conversation_entries",
+    ] {
+        assert_eq!(
+            db.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE session=?"),
+                [session["id"].as_str()],
+                |r| r.get::<_, usize>(0)
+            )?,
+            0,
+            "{table}"
+        );
+    }
+    assert!(db.query_row(
+        "SELECT sent_entry_id IS NULL FROM conversation_attachments WHERE id=?",
+        [file["id"].as_str()],
+        |r| r.get::<_, bool>(0)
+    )?);
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    c.call("conversation.send", send, MANAGER_LAUNCH_TIMEOUT);
+    assert!(fallback::capture(&core, "wire").contains("retry.log]"));
+    let entries = history(&mut c, &session, 1);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"]["attachments"][0]["id"], file["id"]);
+    Ok(())
+}
+
+#[test]
+fn conversation_retries_unsettled_automatic_queue_without_losing_the_claimed_message() -> Result<()>
+{
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = claude_manager(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},{"user":"first"},{"state":"working"},{"hook":"UserPromptSubmit"},
+            {"await_file":"finish"},{"assistant":"done"},{"hook":"Stop"},{"state":"idle"},
+            {"capture_input":"wire","through":"queue.log]"},{"await_file":"hold"}
+        ]),
+    )?;
+    session_state(&mut c, &session, "replying");
+    let file = attachment(&mut c, &session, "queue.log");
+    enqueue(&mut c, &session, "queued", &[&file], Value::Null);
+    let queued = get(&mut c, &session)["queuedMessages"].clone();
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    fs::write(core.root().join("finish"), "")?;
+    fallback::capture(&core, "proxy.sock.closed");
+    let current = get(&mut c, &session);
+    assert_eq!(current["queuedMessages"], queued);
+    assert_ne!(current["queuePaused"], true);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert!(db.query_row(
+        "SELECT q.submission_id IS NULL AND s.armed AND NOT s.paused AND f.sent_entry_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM pending_manager_inputs WHERE session=q.session)
+            AND NOT EXISTS(SELECT 1 FROM manager_input_markers WHERE session=q.session)
+         FROM conversation_queue q JOIN conversation_queue_state s USING(session)
+         JOIN conversation_attachments f ON f.queue_id=q.id WHERE q.id=? AND f.id=?",
+        rusqlite::params![queued[0]["id"].as_str(), file["id"].as_str()],
+        |r| r.get::<_, bool>(0)
+    )?);
+    assert_eq!(history(&mut c, &session, 2).len(), 2);
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let entries = history(&mut c, &session, 3);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2]["content"]["text"], "queued");
+    assert!(fallback::capture(&core, "wire").contains("queue.log]"));
+    assert!(get(&mut c, &session)["queuedMessages"].is_null());
+    Ok(())
+}
+
+#[test]
 fn queue_edits_reorder_files_and_delivers_one_quoted_message_per_turn() -> Result<()> {
     let core = HcSession::start()?;
     install(&core)?;

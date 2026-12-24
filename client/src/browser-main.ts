@@ -3,9 +3,12 @@ import { randomUUID } from "node:crypto";
 import { browserOpenOptions, type BrowserBounds, type BrowserOpenOptions, type BrowserSnapshot, type BrowserTabState } from "./browser-api";
 import { isViewShortcut, workspaceDialogShortcut } from "./shortcut-keys";
 import { rightSidebarShortcut } from "./right-sidebar-tabs";
+import type { OpenResult } from "./browser-preference-api";
 import { safeBrowserUrl } from "./browser-url";
 
-type Desktop = Pick<typeof import("electron"), "app" | "WebContentsView" | "session" | "shell">;
+type Desktop = Pick<typeof import("electron"), "app" | "WebContentsView" | "session"> & {
+  shell: { openExternal(url: string): Promise<OpenResult> };
+};
 
 interface Tab {
   state: BrowserTabState;

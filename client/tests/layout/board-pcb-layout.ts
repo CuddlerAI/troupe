@@ -73,21 +73,22 @@ async function checkActiveDispatch(pcb: Locator) {
 
 async function checkDraft(page: Page, size: string, out: string) {
   await page.locator("button.tree-task-row").filter({ hasText: "Evaluation board" }).click();
-  await page.locator(".closure-strip .closure-board").click();
+  const views = page.getByRole("group", { name: "Session view" });
+  const board = views.getByRole("button", { name: "Board", exact: true });
+  await board.click();
   const stage = page.locator(".board-stage");
   await stage.getByText("Draft preview", { exact: true }).waitFor();
   await checkLayout(page, "Draft");
   assert.equal(await stage.locator(".pcb-viewport").getAttribute("data-paused"), "true");
   await checkNoRunningAnimations(stage.locator(".pcb-viewport"));
-  const select = stage.getByLabel("Board draft team");
+  assert.equal(await stage.locator("select").count(), 0, "Keep Draft Team in the shared status row only");
+  const select = page.locator(".closure-strip").getByLabel("Draft Team");
   await select.selectOption("team:other");
   await stage.getByLabel("Quick message to Manager").fill("Plan the work");
   await stage.getByRole("button", { name: "Send", exact: true }).click({ trial: true });
 
   await stage.locator(".board-col-head").first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: join(out, "board-pcb-draft-" + size + ".png") });
-  const views = page.getByRole("group", { name: "Session view" });
-  const board = views.getByRole("button", { name: "Board", exact: true });
   const chat = views.getByRole("button", { name: "Chat", exact: true });
   const input = page.locator("[data-manager-input]:focus");
   await stage.getByRole("button", { name: "Open Manager conversation", exact: true }).click();

@@ -1,4 +1,4 @@
-import type { Session, Snapshot } from "./generated/contract";
+import type { Session, Snapshot, Team } from "./generated/contract";
 
 export function isManagerStarting(session: Session) {
   return session.phase !== "archived" && !session.managerTerminal
@@ -7,6 +7,13 @@ export function isManagerStarting(session: Session) {
 
 export function canDispatchToManager(session: Session) {
   return isManagerStarting(session) || (!!session.managerTerminal && session.conversationState.kind !== "stopped");
+}
+
+export function resolveSessionTeam(snapshot: Snapshot, session: Session): { effectiveTeamId: string; team?: Team; isMissing: boolean } {
+  const manager = snapshot.managers.find(item => item.id === session.managerId);
+  const effectiveTeamId = session.teamId || manager?.config.defaultTeamId || "";
+  const team = manager && effectiveTeamId ? snapshot.teams.find(item => item.id === effectiveTeamId && item.projectId === manager.projectId) : undefined;
+  return { effectiveTeamId, team, isMissing: Boolean(effectiveTeamId && !team) };
 }
 
 export function projectSessions(snapshot: Snapshot, projectId: string) {

@@ -4,8 +4,8 @@ import { parseBoardRev, type BoardSessionDetail, type BoardSummaryRecord } from 
 export function emptySnapshot(): Snapshot {
   return {
     projects: [], managers: [], sessions: [], worktrees: [], panes: [], machines: [], teams: [],
-    roles: [], cliProfiles: [], skillPacks: [], machineProfiles: [], orgRegistries: [], plugins: [], archives: [],
-    projectTerminals: [], unrecognizedTerminals: [],
+    roles: [], cliProfiles: [], skillPacks: [], skillPackImports: [], machineProfiles: [], plugins: [], archives: [],
+    projectTerminals: [], unrecognizedTerminals: [], builtInGuides: [],
   };
 }
 
@@ -14,6 +14,7 @@ export interface DomainState {
   snapshotVersion: number;
   snapshot: Snapshot;
   historyCursors: Record<string, string | null>;
+  historyGenerations: Record<string, string>;
   conversations: Record<string, ConversationEntry[]>;
   boardSummaries: Record<string, BoardSummaryRecord>;
   projectWidgetSequences: Record<string, string>;
@@ -30,6 +31,7 @@ export function initialDomain(snapshotVersion = 0): DomainState {
     snapshotVersion,
     snapshot: emptySnapshot(),
     historyCursors: {},
+    historyGenerations: {},
     conversations: {},
     boardSummaries: {},
     projectBoardRevisions: {},
@@ -47,14 +49,14 @@ function entityId(row: { id: string } | { sessionId: string }): string {
 }
 
 function changeEntity(snapshot: Snapshot, change: Change): Snapshot {
-  const resource = change.operation === "upsert" ? change.entity.resource : change.key.resource;
-  const collection = resource === "orgRegistry" ? "orgRegistries" : `${resource}s` as const;
+  const entity = change.operation === "upsert" ? change.entity : change.key;
+  const collection = `${entity.resource}s` as const;
   const current = snapshot[collection] ?? [];
-  if (change.operation === "delete") {
-    const id = entityId(change.key);
+  if (!("value" in entity)) {
+    const id = entityId(entity);
     return { ...snapshot, [collection]: current.filter(row => entityId(row) !== id) };
   }
-  const value = change.entity.value;
+  const value = entity.value;
   const id = entityId(value);
   const rows = [...current];
   const index = rows.findIndex(row => entityId(row) === id);
@@ -101,6 +103,8 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
         delete next.conversations[event.change.key.id];
         next.historyCursors = { ...state.historyCursors };
         delete next.historyCursors[event.change.key.id];
+        next.historyGenerations = { ...state.historyGenerations };
+        delete next.historyGenerations[event.change.key.id];
         if (event.change.key.id in state.boardSummaries) {
           next.boardSummaries = { ...state.boardSummaries };
           delete next.boardSummaries[event.change.key.id];
@@ -120,12 +124,27 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
     case "unrecognizedTerminalsChanged":
       next.snapshot = { ...snapshot, unrecognizedTerminals: event.terminals };
       break;
+    case "skillPackImportsChanged":
+      next.snapshot = { ...snapshot, skillPackImports: event.imports };
+      break;
     case "importLinksProblemChanged":
       next.importLinksProblem = event.problem;
       break;
     case "controlMachineChanged":
       next.controlMachineId = event.controlMachineId ?? null;
       break;
+    case "conversationRewound": {
+      const { sessionId, beforeEntryId } = event;
+      const entries = state.conversations[sessionId] ?? [];
+      const index = entries.findIndex(entry => entry.id === beforeEntryId);
+      const reload = index < 0 || state.historyCursors[sessionId] !== undefined;
+      next.conversations = { ...state.conversations, [sessionId]: reload ? [] : entries.slice(0, index) };
+      if (reload) {
+        next.historyCursors = { ...state.historyCursors, [sessionId]: null };
+        next.historyGenerations = { ...state.historyGenerations, [sessionId]: sequence };
+      }
+      break;
+    }
     case "conversationAppended": {
       const entry = event.entry;
       const entries = state.conversations[entry.sessionId] ?? [];

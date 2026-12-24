@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ArchiveSplitPane } from "../src/archive-record";
 import { ControlClient } from "../src/control-client";
 import { watchTerminal } from "../src/conversation-flow";
 import { editMessage, unsentMessages, sendMessage, sendsOnKey } from "../src/conversation-input";
+import type { ExplorerRoot } from "../src/generated/contract";
 import { SessionWorkspace } from "../src/session-workspace";
 import { sessionScenario } from "./session-scenario";
 import { pane } from "./terminal-scenario";
+import { openWorkspace, press } from "./workspace-dom";
 
 async function connect(t: TestContext, scenario: ReturnType<typeof sessionScenario>, open = scenario.control.open) {
   unsentMessages.setState({}, true);
@@ -20,7 +23,10 @@ async function connect(t: TestContext, scenario: ReturnType<typeof sessionScenar
 }
 
 function flowOf(html: string) {
-  return html.slice(html.indexOf('aria-label="Manager conversation"'), html.indexOf("</fieldset>"));
+  const start = html.indexOf('aria-label="Manager conversation"');
+  const end = html.indexOf("</fieldset>", start);
+  assert.ok(start >= 0 && end > start, "Find the fieldset containing the Manager conversation");
+  return html.slice(start, end);
 }
 
 test("Keep Delivered and Archive during Manager replies, work or switching", async t => {
@@ -590,4 +596,155 @@ test("Abandoned archives list removable directories and pending counts per Machi
   assert.match(html, />Delete archived session<\/button>/);
   client.store.setState({ controlMachineId: null });
   assert.ok(!render().includes(scenario.control.controlMachineId), "Hide the control plane core ID while its display name is unavailable");
+});
+
+test("clicking a chat file link from collapsed sidebar expands Explorer and survives delayed roots load", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  const sessionRoot: ExplorerRoot = {
+    id: "session",
+    label: "Session",
+    kind: "session",
+    path: "/runs/demo",
+    machineId: "machine:primary",
+    branch: null,
+    available: true,
+  };
+  const projectRoot: ExplorerRoot = {
+    id: "project",
+    label: "Troupe",
+    kind: "project",
+    path: "/work/troupe",
+    machineId: "machine:primary",
+    branch: "release/next",
+    available: true,
+  };
+  scenario.control.handle("explorer.roots", () => ({ roots: [sessionRoot, projectRoot], defaultRootId: projectRoot.id }));
+  scenario.control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? "session",
+    path: path ?? "",
+    entries: [{ path: "delivery-phase1.md", name: "delivery-phase1.md", kind: "file", hidden: false }],
+    truncated: false,
+  }));
+  scenario.control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "session",
+    path,
+    content: "# Phase 1\nDelivered cleanly.",
+    sizeBytes: 28,
+    truncated: false,
+    binary: false,
+  }));
+  scenario.control.handle("explorer.resolvePath", ({ target }) => ({
+    status: "file",
+    rootId: "session",
+    path: target,
+    displayPath: `/runs/demo/${target}`,
+  }));
+  scenario.control.transcribe("session:demo", {
+    kind: "manager",
+    text: "Delivery ready in [delivery-phase1.md](delivery-phase1.md).",
+    options: [],
+  });
+  t.after(() => window.localStorage.clear());
+
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  assert.equal(view.querySelector('[aria-label="Explorer panel"]'), null);
+
+  const releaseRoots = scenario.control.hold("explorer.roots");
+  const chip = view.querySelector<HTMLElement>('.markdown-file-link[role="button"]')!;
+  assert.ok(chip);
+  await act(async () => chip.click());
+
+  assert.ok(view.querySelector('[aria-label="Explorer panel"]'));
+  await act(async () => releaseRoots());
+  await scenario.control.until(() => view.querySelector(".explorer-markdown h1")?.textContent === "Phase 1");
+  assert.equal(view.querySelector<HTMLSelectElement>('select[aria-label="Root directory"]')?.value, "session");
+});
+
+test("Role Report card file link opens Explorer with line range highlight and switching Session cancels in-flight resolvePath", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  scenario.control.emit({
+    kind: "domainChanged",
+    change: {
+      operation: "upsert",
+      entity: {
+        resource: "session",
+        value: {
+          id: "session:second",
+          managerId: "manager:rd",
+          managerShortId: "second",
+          name: "Second task",
+          phase: "draft",
+          cliSessions: [],
+          teamId: "team:launch",
+          managerTerminal: null,
+          conversationState: { kind: "ready" },
+          managerState: { kind: "closed" },
+        },
+      },
+    },
+  });
+  const rd = { ...pane("pane:rd", "rd", "primary/rd"), role: { roleId: "role:rd", agent: "rd" } };
+  scenario.arrange([rd], { kind: "leaf", paneId: rd.id });
+  scenario.control.transcribe("session:demo", {
+    kind: "roleReport",
+    paneId: rd.id,
+    text: "Updated [markdown.tsx](client/src/markdown.tsx#L2-L3) and [delayed.md](delayed.md).",
+    fileIds: [],
+  });
+
+  const projectRoot: ExplorerRoot = {
+    id: "project",
+    label: "Troupe",
+    kind: "project",
+    path: "/work/troupe",
+    machineId: "machine:primary",
+    branch: "release/next",
+    available: true,
+  };
+  scenario.control.handle("explorer.roots", () => ({ roots: [projectRoot], defaultRootId: projectRoot.id }));
+  scenario.control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path: path ?? "",
+    entries: [],
+    truncated: false,
+  }));
+  scenario.control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: "line one\nline two\nline three\nline four",
+    sizeBytes: 38,
+    truncated: false,
+    binary: false,
+  }));
+  scenario.control.handle("explorer.resolvePath", ({ target }) => {
+    if (target === "delayed.md") {
+      return { status: "outsideRoots", path: "/etc/secret" };
+    }
+    return { status: "file", rootId: "project", path: target, displayPath: `/work/troupe/${target}` };
+  });
+  t.after(() => window.localStorage.clear());
+
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  await press(view, "Show right sidebar");
+  await press(view.querySelector('[role="tablist"][aria-label="Inspector tabs"]')!, "Handoff");
+  const handoffChip = view.querySelector<HTMLElement>('.right-sidebar-panel .markdown-file-link[role="button"]')!;
+  assert.ok(handoffChip);
+  await act(async () => handoffChip.click());
+  await scenario.control.until(() => view.querySelectorAll('[aria-current="location"]').length === 2);
+  assert.deepEqual(
+    [...view.querySelectorAll('[aria-current="location"]')].map(el => el.getAttribute("data-line")),
+    ["2", "3"],
+  );
+
+  const releaseResolve = scenario.control.hold("explorer.resolvePath");
+  const delayedChip = [...view.querySelectorAll<HTMLElement>('.conversation-scroll .markdown-file-link[role="button"]')]
+    .find(item => item.textContent?.includes("delayed.md"))!;
+  await act(async () => delayedChip.click());
+  await press(view.querySelector("aside.sidebar")!, /Second task/);
+  assert.ok(view.querySelector('[aria-label="Session Second task"]'));
+  await act(async () => releaseResolve());
+  assert.equal(view.querySelector('[role="alert"]'), null,
+    "Switching Session must discard in-flight resolvePath responses from the previous Session.");
 });

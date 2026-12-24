@@ -3,7 +3,13 @@ set -euo pipefail
 
 make_command=${2:-}
 log_dir=${CHECK_LOG_DIR:-}
-unset CHECK_LOG_DIR
+skip_backend=${CI_SKIP_BACKEND:-0}
+skip_hc=${CI_SKIP_HC:-0}
+backend_slots_set=${CI_BACKEND_SLOTS+1}
+backend_slots=${CI_BACKEND_SLOTS:-}
+lock_dir=${CI_LOCK_DIR:-}
+unset CHECK_LOG_DIR CI_SKIP_BACKEND CI_SKIP_HC CI_BACKEND_SLOTS CI_LOCK_DIR
+script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 
 run() {
   local name=$1
@@ -21,6 +27,18 @@ run() {
 
 target() {
   run "$1" "$make_command" "$@"
+}
+
+backend_target() {
+  if [[ -n $backend_slots_set ]]; then
+    local slot_args=(--slots "$backend_slots")
+    if [[ -n $lock_dir ]]; then
+      slot_args+=(--lock-dir "$lock_dir")
+    fi
+    run "$1" python3.11 "$script_dir/ci_backend_slot.py" "${slot_args[@]}" -- "$make_command" "$@"
+  else
+    target "$@"
+  fi
 }
 
 frontend() {
@@ -105,7 +123,6 @@ if [[ $1 == check-ci ]]; then
       stat -c '%d:%i' "$owned_root" > "$log_dir/owned-fixture-state"
       printf '%s\n' "$manifest" >> "$log_dir/owned-fixture-state"
     fi
-    script_dir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
     if python3.11 "$script_dir/ci_fixture.py" "$owned_root"; then
       if [[ -n $log_dir ]]; then
         echo active >> "$log_dir/owned-fixture-state"
@@ -115,22 +132,32 @@ if [[ $1 == check-ci ]]; then
   fi
   echo "hc fixture root: ${TP_HC_FIXTURE_ROOT:-/tmp}"
   set -m
-  lane target check-backend &
-  backend_pid=$!
+  if [[ $skip_backend != 1 ]]; then
+    lane backend_target check-backend &
+    backend_pid=$!
+  else
+    echo "[ci] skipping check-backend (CI_SKIP_BACKEND=1)"
+  fi
   lane frontend &
   frontend_pid=$!
   set +m
-  wait "$backend_pid" || status=1
-  backend_pid=
+  if [[ -n $backend_pid ]]; then
+    wait "$backend_pid" || status=1
+    backend_pid=
+  fi
   wait "$frontend_pid" || status=1
   frontend_pid=
   if (( status == 0 )); then
-    set -m
-    lane target check-hc &
-    backend_pid=$!
-    set +m
-    wait "$backend_pid" || status=1
-    backend_pid=
+    if [[ $skip_hc != 1 ]]; then
+      set -m
+      lane backend_target check-hc &
+      backend_pid=$!
+      set +m
+      wait "$backend_pid" || status=1
+      backend_pid=
+    else
+      echo "[ci] skipping check-hc (CI_SKIP_HC=1)"
+    fi
   fi
 else
   "$make_command" check-suite || status=$?

@@ -79,7 +79,7 @@ fn offline_writer(wake_action: Wake) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[remote["id"],local["id"]],"overrides":"","skills":[]}
         ]}}),
     );
@@ -347,7 +347,7 @@ fn writer_recaptures_source_edits_after_target_preparation_fails() -> Result<()>
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[{
             "roleId":"role:rd","count":1,"cliOrder":[local["id"],remote["id"]],"overrides":"","skills":[]
         }]}}),
     );
@@ -448,7 +448,7 @@ fn writer_moves_with_cli_and_returns_with_profile_after_guard_retry() -> Result<
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[local["id"],remote["id"]],"overrides":"","skills":[]}
         ]}}),
     );

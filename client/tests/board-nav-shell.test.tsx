@@ -3,12 +3,9 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { act, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
-import type { CatchUpSummary } from "../src/catch-up";
-import { CatchUpBar } from "../src/catch-up-bar";
 import { ControlClient } from "../src/control-client";
 import { externalClickAction, safeHttpsUrl } from "../src/external-link";
 import type { BoardEvent, BoardItem, BoardSummary, Entity, Pane, Session, Team } from "../src/generated/contract";
-import { OverlayGuardContext } from "../src/overlay-guard";
 import {
   clampRightSplitWidth,
   clampSidebarWidth,
@@ -235,7 +232,7 @@ test("task and Manager open Chat, only the task stays highlighted and the caret 
   assert.match(view.querySelector('[aria-label="Roles panel"]')!.textContent!, /no active or standby roles/i);
 });
 
-test("the Session header switches both ways with the sidebar hidden and opens the selected Project home", async t => {
+test("the Session header switches views with the sidebar hidden and keeps the Project name non-interactive", async t => {
   const scenario = sessionScenario();
   scenario.start();
   const { view } = await mountWorkspace(t, scenario.control, { selected: "session:demo" });
@@ -257,8 +254,14 @@ test("the Session header switches both ways with the sidebar hidden and opens th
   assert.ok(document.activeElement === chat, "ArrowRight should leave focus on Chat for keyboard navigation");
   assert.equal(chat.getAttribute("aria-pressed"), "true");
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
-  await act(async () => findButton(header, "Troupe").click());
-  assert.match(view.querySelector('[aria-label="Project home"]')?.textContent ?? "", /Troupe/);
+  const project = header.querySelector<HTMLElement>(".topbar-project")!;
+  assert.equal(project.textContent, "Troupe");
+  assert.equal(project.title, "Troupe");
+  assert.equal(project.matches("button, a, [role=button]"), false);
+  assert.equal(project.tabIndex, -1);
+  await act(async () => project.click());
+  assert.equal(view.querySelectorAll('[aria-label="Project home"]').length, 0);
+  assert.equal(view.querySelector('[aria-label="Session Workspace"] .stage-split')?.getAttribute("data-active-view"), "chat");
 });
 
 test("clicking Chat or activating it with Enter focuses the Manager input", async t => {
@@ -514,7 +517,7 @@ test("ChatExecCard fetches summary once, updates in place with zero board.read(e
   const cardBefore = view.querySelector(".chat-exec-card");
   assert.ok(cardBefore);
   assert.match(cardBefore.textContent ?? "", /Worktree started/);
-  assert.doesNotMatch(view.querySelector(".closure-strip")!.textContent!, /items/);
+  assert.ok(findButton(view.querySelector(".closure-strip")!, "0 items"));
   assert.equal(control.requests.filter(r => r.method === "board.read" && (r.params as { input?: { mode?: string } }).input?.mode === "summary").length, 1);
   assert.equal(control.requests.filter(r => r.method === "board.read" && (r.params as { input?: { mode?: string } }).input?.mode === "events").length, 0);
 
@@ -587,7 +590,7 @@ test("ChatExecCard fetches summary once, updates in place with zero board.read(e
   assert.equal(control.requests.filter(r => r.method === "board.read" && (r.params as { input?: { mode?: string } }).input?.mode === "events").length, eventsAfterReturn);
 });
 
-test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTargets, CatchUpBar, and tree context menu", async t => {
+test("five entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTargets, and tree context menu", async t => {
   const scenario = sessionScenario();
   const { control } = scenario;
   scenario.start();
@@ -607,6 +610,7 @@ test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTarget
   ]);
   await act(async () => findButton(view, "1 waiting").click());
   assert.equal(view.querySelector("section.right-split")?.getAttribute("aria-label"), "Pane rd1");
+  assert.equal(findButton(view, "Toggle Workspace team").getAttribute("aria-expanded"), "true");
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
 
   await act(async () => {
@@ -627,10 +631,13 @@ test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTarget
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
   assert.equal(view.querySelectorAll("section.right-split").length, 0);
 
+  await act(async () => findButton(view, "Toggle Workspace team").click());
+  assert.equal(view.querySelectorAll(".tree-team-block").length, 0);
   await act(async () => findButton(view.querySelector(".topbar")!, "Board").click());
   await act(async () => findButton(view, /rd1/).click());
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
   assert.ok(view.querySelector("section.right-split"));
+  assert.equal(findButton(view, "Toggle Workspace team").getAttribute("aria-expanded"), "true", "Reveal the Pane selected from Board");
 
   control.handle("session.create", input => {
     const created: Session = {
@@ -650,6 +657,10 @@ test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTarget
   });
   await act(async () => findButton(view, "Toggle Waiting tasks").click());
   assert.equal(view.querySelectorAll(".tree-task-row").length, 0);
+  const filter = view.querySelector<HTMLInputElement>(".tree-filter input")!;
+  await act(async () => findButton(view, "Done 0").click());
+  await act(async () => setFieldValue(filter, "missing"));
+  const scroll = t.mock.method(window.HTMLElement.prototype, "scrollIntoView", () => {});
   await act(async () => findButton(view, "New task in Troupe").click());
   const nameInput = view.querySelector<HTMLInputElement>("#new-task-name")!;
   const teamSelect = view.querySelector<HTMLSelectElement>("#new-task-team")!;
@@ -662,9 +673,14 @@ test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTarget
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
   assert.equal(view.querySelectorAll("section.right-split").length, 0);
   assert.equal(view.querySelectorAll(".tree-node.active").length, 0);
-  assert.ok(view.querySelector(".tree-task-row.active"));
-
-  const freshTaskRow = [...view.querySelectorAll(".tree-task-row")].find(el => el.textContent?.includes("Fresh feature")) as HTMLButtonElement;
+  assert.equal(filter.value, "");
+  assert.equal(findButton(view, "All 2").getAttribute("aria-pressed"), "true");
+  assert.equal(findButton(view, "Toggle Waiting tasks").getAttribute("aria-expanded"), "true");
+  const freshTaskRow = view.querySelector<HTMLButtonElement>(".tree-task-row.active[aria-current]")!;
+  assert.equal(freshTaskRow.querySelector(".tree-task-name")?.textContent, "Fresh feature");
+  assert.equal(findButton(view, "Toggle Fresh feature team").getAttribute("aria-expanded"), "false");
+  assert.equal(findButton(view, "Toggle Workspace team").getAttribute("aria-expanded"), "true", "Keep the other task open");
+  assert.ok(scroll.mock.calls.some(call => call.this === freshTaskRow.closest(".sidebar-task")));
   await act(async () => {
     freshTaskRow.dispatchEvent(new window.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
   });
@@ -674,59 +690,36 @@ test("six entry points: NewTaskModal, NewProjectModal, Onboarding, pendingTarget
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
 });
 
-test("NewProjectModal and Onboarding land in chat with cleared right split", async t => {
+test("NewProjectModal and Onboarding select Main thread in Chat with its Team folded and right split cleared", async t => {
   const control = creationScenario();
 
   const { view } = await mountWorkspace(t, control);
+  function checkMainThread(project: string) {
+    assert.equal(view.querySelector(".tree-project-name")?.textContent, project);
+    assert.equal(view.querySelector(".tree-task-row[aria-current] .tree-task-name")?.textContent, "Main thread");
+    assert.equal(findButton(view, "Toggle Main thread team").getAttribute("aria-expanded"), "false");
+    assert.equal(view.querySelectorAll(".tree-team-block").length, 0);
+    assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
+    assert.equal(view.querySelectorAll("section.right-split").length, 0);
+  }
   const dialog = view.querySelector("dialog.ob-dialog[open]");
   assert.ok(dialog);
   const pathInput = dialog.querySelector<HTMLInputElement>("#project-folder-input")!;
   await act(async () => setFieldValue(pathInput, "/tmp/demo-ob"));
+  await act(async () => findButton(dialog, "RD").click());
   await act(async () => findButton(dialog, "Create & Start Chat").click());
   await control.until(() => view.querySelector("dialog.ob-dialog[open]") === null);
-  assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
-  assert.equal(view.querySelectorAll("section.right-split").length, 0);
+  checkMainThread("demo-ob");
 
   await act(async () => findButton(view, "New project").click());
   const modal = view.querySelector('dialog[open][aria-label="Create Project & Team"]')!;
   assert.ok(modal);
   const modalPath = modal.querySelector<HTMLInputElement>("#project-folder-input")!;
   await act(async () => setFieldValue(modalPath, "/tmp/demo-proj"));
+  await act(async () => findButton(modal, "RD").click());
   await act(async () => findButton(modal, "Create & Start Chat").click());
   await control.until(() => view.querySelector('dialog[open][aria-label="Create Project & Team"]') === null);
-  assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
-  assert.equal(view.querySelectorAll("section.right-split").length, 0);
-});
-
-test("CatchUpBar routes Manager question to chat and live Role pane to right-split terminal", async t => {
-  const scenario = sessionScenario();
-  const { control } = scenario;
-  scenario.start();
-  const rd1 = createRolePane("pane:rd1", "rd1", "role:rd", {
-    state: { kind: "known", activity: { kind: "blocked", reason: "permission", message: "Allow bash?", actions: ["openTerminal"] } },
-  });
-  scenario.arrange([rd1], { kind: "leaf", paneId: "pane:rd1" });
-  scenario.update({
-    managerState: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Ship now?", actions: ["openTerminal"] } },
-  });
-
-  const { view } = await mountWorkspace(t, control, { selected: "session:demo" });
-
-  await act(async () => findButton(view.querySelector(".topbar")!, "Board").click());
-  assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
-
-  const summaryBtn = findButton(view, /Since you were away/);
-  await act(async () => summaryBtn.click());
-  const list = document.querySelector('[aria-label="Catch-up items"]')!;
-  assert.ok(list);
-
-  await act(async () => findButton(list, /Allow bash\?/).click());
-  assert.equal(view.querySelector("section.right-split")?.getAttribute("aria-label"), "Pane rd1");
-  assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
-
-  await act(async () => findButton(list, /Ship now\?/).click());
-  assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
-  assert.equal(view.querySelectorAll("section.right-split").length, 0);
+  checkMainThread("demo-proj");
 });
 
 test("Draft Team partial update, Rename partial update, Draft start conflict refresh, and Draft Board kickoff", async t => {
@@ -742,7 +735,9 @@ test("Draft Team partial update, Rename partial update, Draft start conflict ref
 
   await act(async () => findButton(view.querySelector(".topbar")!, "Board").click());
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
-  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Board draft team"]')!;
+  assert.equal(view.querySelectorAll(".session-main-column select").length, 1, "Keep a single Draft Team selector across views");
+  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Draft Team"]')!;
+  assert.ok(boardSelect === chatSelect);
   assert.equal(boardSelect.value, "team:other");
   await act(async () => setFieldValue(boardSelect, "team:launch"));
   const secondUpdate = control.requests.filter(r => r.method === "session.update").at(-1)!;
@@ -774,8 +769,9 @@ test("Draft Team partial update, Rename partial update, Draft start conflict ref
     scenario.start();
     throw new FakeRpcError("Session worktree already started", -32000);
   });
-  await act(async () => setFieldValue(view.querySelector<HTMLSelectElement>('select[aria-label="Board draft team"]')!, "team:other"));
-  await control.until(() => (view.textContent ?? "").includes("Work already started. Team is locked to"));
+  await act(async () => setFieldValue(boardSelect, "team:other"));
+  await control.until(() => !!view.querySelector(".session-main-column [role=alert]")?.textContent?.includes("Work already started. Team is locked to Engineering team."));
+  assert.equal(view.querySelectorAll(".draft-controls select").length, 0);
   assert.ok(control.requests.some(r => r.method === "session.get"));
   assert.ok(control.requests.some(r => r.method === "worktree.get"));
 
@@ -869,12 +865,21 @@ test("right sidebar widths use the shared stage and protect the center at the up
   }
   assert.equal(rightSplitStageWidth(1282, 0), 1276);
   assert.equal(rightSplitStageWidth(200, 292), 0);
-  assert.deepEqual(rightSplitBounds(1282, 292), { min: 320, max: 537 });
-  assert.equal(clampRightSplitWidth(704, 1282, 292), 537);
+  assert.deepEqual(rightSplitBounds(1282, 292), { min: 320, max: 618 });
+  assert.equal(clampRightSplitWidth(704, 1282, 292), 618);
   assert.equal(clampRightSplitWidth(100, 1282, 292), 320);
   assert.deepEqual(rightSplitBounds(800, 0), { min: 320, max: 434 });
   assert.deepEqual(rightSplitBounds(800, 260), { min: 320, max: 320 });
   assert.equal(resolveRightSplitWidth(RIGHT_SPLIT_DEFAULT_RATIO, 800, 260), 320);
+});
+
+test("maximizing the right sidebar leaves 30% of the shared stage on wide screens", () => {
+  for (const [windowWidth, max, center] of [[1920, 1120, 480], [2560, 1568, 672]]) {
+    const stage = rightSplitStageWidth(windowWidth, 308);
+    assert.deepEqual(rightSplitBounds(windowWidth, 308), { min: 320, max });
+    assert.equal(stage - max, center);
+    assert.equal(center / stage, 0.3);
+  }
 });
 
 test("only a finite fractional right sidebar preference overrides the default", () => {
@@ -915,8 +920,8 @@ test("the workspace stores the right sidebar ratio and reapplies it as the windo
   checkWidth(411);
   assert.equal(right.dataset.defaultWidth, "411");
   await pressKey(right, "End");
-  checkWidth(537);
-  assert.equal(978 - Number(right.getAttribute("aria-valuenow")), 441);
+  checkWidth(618);
+  assert.equal(978 - Number(right.getAttribute("aria-valuenow")), 360);
   await act(async () => { right.dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true })); });
   checkWidth(411);
   assert.equal(Number(storage.getItem(RIGHT_SPLIT_RATIO_KEY)), 0.42);
@@ -1163,7 +1168,7 @@ test("P4: omitted teamId resolves defaultTeamId consistently while deleted teamI
   assert.ok(view.querySelector('[aria-label="Toggle Workspace team"]'));
 
   await act(async () => findButton(view.querySelector(".topbar")!, "Board").click());
-  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Board draft team"]')!;
+  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Draft Team"]')!;
   assert.equal(boardSelect.value, "team:launch");
   assert.equal(boardSelect.textContent?.includes("Deleted Team"), false);
 
@@ -1181,7 +1186,7 @@ test("P4: omitted teamId resolves defaultTeamId consistently while deleted teamI
   assert.deepEqual((update.params as { input: unknown }).input, { id: "session:demo", config: { teamId: "team:launch" } });
 });
 
-test("P5: topbar reflects rightSplitVisible, empty-role switch resets viewBySession, CatchUpBar releases overlayCount when emptied, and Browser does not cache empty placeholder", async t => {
+test("P5: topbar reflects rightSplitVisible, empty-role switch resets viewBySession, and Browser does not cache empty placeholder", async t => {
   const scenario = sessionScenario();
   const { control } = scenario;
   const soloTeam: Team = { id: "team:empty", projectId: scenario.projectId, config: { name: "Solo", roles: [] } };
@@ -1199,7 +1204,7 @@ test("P5: topbar reflects rightSplitVisible, empty-role switch resets viewBySess
   await act(async () => findButton(view.querySelector(".topbar")!, "Board").click());
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
 
-  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Board draft team"]')!;
+  const boardSelect = view.querySelector<HTMLSelectElement>('select[aria-label="Draft Team"]')!;
   await act(async () => setFieldValue(boardSelect, "team:empty"));
   assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
   const chatSelect = view.querySelector<HTMLSelectElement>(".draft-controls select")!;
@@ -1238,60 +1243,4 @@ test("P5: topbar reflects rightSplitVisible, empty-role switch resets viewBySess
   assert.equal(view.querySelectorAll("section.right-split").length, 0);
   assert.equal(view.querySelectorAll(".right-sidebar").length, 0);
   assert.equal(findButton(view, "Show right sidebar").getAttribute("aria-expanded"), "false");
-});
-
-test("P5.3: CatchUpBar releases overlayCount and Escape handler when expanded list empties", async t => {
-  const control = new FakeControl();
-  const client = new ControlClient(control.open, "desk", 120_000);
-  const view = document.body.appendChild(document.createElement("div"));
-  const root = createRoot(view);
-  t.after(() => act(() => {
-    root.unmount();
-    client.stop();
-    view.remove();
-  }));
-  let overlayCount = 0;
-  let escapeCalls = 0;
-  const guard = {
-    acquire() {
-      overlayCount += 1;
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        overlayCount -= 1;
-      };
-    },
-  };
-  const emptySummary: CatchUpSummary = { waiting: [], readyToArchive: [], offline: [] };
-  const oneItemSummary: CatchUpSummary = {
-    ...emptySummary,
-    waiting: [{ id: "w1", label: "Task · rd1", detail: "Needs input", sessionId: "session:demo" }],
-  };
-  const snapshot = client.store.getState().snapshot;
-  const renderBar = (summary: CatchUpSummary) => root.render(
-    <OverlayGuardContext.Provider value={guard}>
-      <CatchUpBar
-        client={client}
-        snapshot={snapshot}
-        summary={summary}
-        mode="expanded"
-        reviewed={new Set()}
-        onModeChange={() => { escapeCalls += 1; }}
-        onSelect={() => {}}
-      />
-    </OverlayGuardContext.Provider>,
-  );
-
-  await act(async () => renderBar(oneItemSummary));
-  assert.equal(overlayCount, 1);
-
-  await act(async () => renderBar(emptySummary));
-  assert.equal(overlayCount, 0);
-  assert.equal(view.querySelectorAll(".catch-up").length, 0);
-
-  await act(async () => {
-    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-  });
-  assert.equal(escapeCalls, 0);
 });

@@ -10,7 +10,11 @@ const allowedNameReaders = new Set([
   path.join(srcDir, "cli-flags.ts"),
   path.join(srcDir, "model-spec.tsx"),
 ]);
-const allowedHomeTeamSelectValues = new Set(["draft.managerId", "member.count"]);
+const allowedHomeTeamSelectValues = new Set(["draft.managerId", "selectedManagerId", "member.count"]);
+const guardedTeamDialogFiles = new Set([
+  path.join("src", "project-home-team.tsx"),
+  path.join("src", "team-config-dialog.tsx"),
+]);
 
 function isCliProfileConfigType(type) {
   if (!type) return false;
@@ -163,7 +167,7 @@ function findProfileFlagViolations(program, filterFiles = null) {
           }
         }
       }
-      if (rel === path.join("src", "project-home-team.tsx")
+      if (guardedTeamDialogFiles.has(rel)
         && (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))
         && node.tagName.getText(sourceFile) === "select"
         && !isAllowedHomeTeamSelect(node, sourceFile)) {

@@ -44,6 +44,7 @@ function Workspace({ client, read, view }: { client: ControlClient; read: ReadMa
 async function open(t: TestContext, read: ReadManagerTerminal = async () => "") {
   const scenario = sessionScenario();
   const { control } = scenario;
+  page.localStorage.clear();
   unsentMessages.setState({}, true);
   const client = new ControlClient(control.open, "desktop", 5);
   t.after(() => act(async () => client.stop()));
@@ -123,12 +124,13 @@ test("Mark delivery seen and archive only on click", async t => {
   await click(container.querySelector(".tree-task-row")!);
   assert.equal(container.querySelector(".stage-split")?.getAttribute("data-active-view"), "chat");
   await press(topbar, "Board");
-  assert.equal(topbar.querySelector(".badge")?.textContent, "1/1 running");
+  assert.equal(topbar.querySelectorAll(".badge").length, 0);
+  assert.equal(strip.querySelector(".closure-label")?.textContent, "Running");
   assert.equal(container.querySelector(".stage-split")?.getAttribute("data-active-view"), "board");
   assert.doesNotMatch(topbar.textContent!, /Archive/);
   await act(async () => scenario.arrange([{ ...rd, state: { kind: "known", activity: { kind: "done" } } }], { kind: "leaf", paneId: rd.id }));
-  assert.equal(topbar.querySelector(".badge")?.textContent, "Delivered");
-  await press(topbar, "Archive");
+  assert.equal(strip.querySelector(".closure-label")?.textContent, "Delivered");
+  await press(strip, "Archive");
   assert.equal(confirmationDialog().textContent, description);
   await answerConfirmation(true);
   await press(topbar, "Chat");
@@ -203,8 +205,30 @@ test("Archived offline Panes retain answer and mention history without live term
   });
   const answered = () => container.querySelector('[aria-label="Manager answered"]')!;
   const report = () => container.querySelector(".conversation-card .markdown-content")!;
+  const reportCard = () => report().closest(".conversation-card")!;
   assert.equal(button(answered(), "Open terminal").disabled, false);
-  assert.equal(button(report(), "rd").disabled, false);
+  const headerMention = reportCard().querySelector<HTMLElement>(':scope > .inline-mention[role="button"]')!;
+  assert.equal(headerMention.tagName, "SPAN");
+  assert.equal(headerMention.tabIndex, 0);
+  assert.equal(headerMention.textContent, "rd");
+  assert.equal(headerMention.dataset.hasAt, undefined);
+  const bodyMention = report().querySelector<HTMLElement>('.inline-mention[role="button"]')!;
+  assert.equal(bodyMention.tagName, "SPAN");
+  assert.equal(bodyMention.tabIndex, 0);
+  assert.equal(bodyMention.textContent, "@rd");
+  assert.equal(bodyMention.querySelector(".inline-mention-prefix")?.textContent, "@");
+  assert.equal(bodyMention.previousSibling?.textContent, "Ask ");
+  assert.equal(bodyMention.dataset.hasAt, "true");
+  await act(async () => {
+    bodyMention.querySelector<HTMLElement>(".inline-mention-prefix")!.click();
+  });
+  assert.ok(container.querySelector('section.right-split[aria-label="Pane rd"]'));
+  await press(container, "Hide right sidebar");
+  await act(async () => {
+    headerMention.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  assert.ok(container.querySelector('section.right-split[aria-label="Pane rd"]'));
+  await press(container, "Hide right sidebar");
   await act(async () => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "pane",
     value: { ...rd, state: { kind: "unknown", reason: "offline", lastLines: [] } } } } }));
   await act(async () => scenario.archive({ outcome: "merged", pending: [{ machineId: rd.machineId, description: "Stop terminal" }],
@@ -219,8 +243,39 @@ test("Archived offline Panes retain answer and mention history without live term
   assert.ok(![...answered().querySelectorAll("button")].some(item => item.textContent === "Open terminal"),
     "Remove the Open terminal action from Manager answered cards in archived Sessions.");
   assert.equal(report().textContent, "Ask @rd for results.");
-  assert.equal(report().querySelectorAll("button").length, 0,
+  assert.equal(report().querySelectorAll('button, [role="button"], .inline-mention').length, 0,
     "Render archived report mentions as text by disabling live Pane navigation in the conversation.");
+  assert.equal(reportCard().querySelector(':scope > .inline-mention'), null);
+});
+
+test("Conversation prompts render inline file links, external links, bold links and absorbed @ mentions", async t => {
+  const { scenario, container } = await open(t);
+  const rd = { ...pane("pane:rd", "rd-1", "primary/t4"), role: { roleId: "role:rd", agent: "rd-1" } };
+  await act(async () => {
+    scenario.start();
+    scenario.arrange([rd], { kind: "leaf", paneId: rd.id });
+    scenario.transcribe({
+      kind: "prompt",
+      promptKind: "question",
+      text: "Check [**spec.md**](docs/spec.md), [**PR #384**](https://example.com/pull/384), and **@rd-1**.",
+      action: { kind: "sendText" },
+      options: ["Approve"],
+    });
+  });
+  const prompt = container.querySelector(".conversation-prompt")!;
+  const fileLink = prompt.querySelector<HTMLElement>('.markdown-file-link[role="button"]')!;
+  const webLink = prompt.querySelector<HTMLAnchorElement>(".markdown-content a")!;
+  const mention = prompt.querySelector<HTMLElement>('.inline-mention[role="button"]')!;
+  assert.equal(fileLink.tagName, "SPAN");
+  assert.equal(fileLink.querySelector("strong")?.textContent, "spec.m");
+  assert.equal(fileLink.textContent, "spec.md");
+  assert.equal(webLink.href, "https://example.com/pull/384");
+  assert.equal(webLink.querySelector("strong")?.textContent, "PR #384");
+  assert.equal(mention.textContent, "@rd-1");
+  assert.equal(mention.querySelector(".inline-mention-prefix")?.textContent, "@");
+  assert.equal(mention.dataset.hasAt, "true");
+  await act(async () => mention.querySelector<HTMLElement>(".inline-mention-prefix")!.click());
+  assert.ok(container.querySelector('section.right-split[aria-label="Pane rd-1"]'));
 });
 
 test("Archive details retain delivery and support reading and closing files, cleaning leftovers and deleting archives", async t => {

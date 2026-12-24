@@ -202,6 +202,8 @@ pub(in crate::control) async fn prepare_target(
         !primary.plain_directory,
         "Cross-Machine execution requires a Git repository"
     );
+    let (prepare, cleanup) = crate::control::repo_config::commands(project, machine)
+        .map_err(|e| anyhow::anyhow!(e.message))?;
     let lock = state.borrow().machine_operations.clone();
     let registration = lock.lock().await;
     let repository_lock = state
@@ -276,7 +278,6 @@ pub(in crate::control) async fn prepare_target(
         "managed"
     };
     drop(registration);
-    let (prepare, cleanup) = project.config.commands_for_machine(machine);
     plan.command = prepare.map(str::to_owned);
     plan.cleanup = cleanup.map(str::to_owned);
     let expected = source

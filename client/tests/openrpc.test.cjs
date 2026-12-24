@@ -39,7 +39,6 @@ test("the client protocol guide documents the standard resources, error codes an
   for (const [name, { code }] of Object.entries(contract.components.errors)) {
     assert.ok(guide.includes(`| ${code} | ${name} |`), `Document ${code} ${name} in the application error table in protocol/client.md`);
   }
-  assert.ok(guide.includes("`org-registries/*.json`"), "Document org-registries/*.json in protocol/client.md");
 });
 
 test("the README documents new control-plane timing settings", () => {
@@ -51,7 +50,6 @@ test("the README documents new control-plane timing settings", () => {
     const source = readFileSync(path.join(control, name), "utf8");
     for (const setting of source.match(/\bTROUPE_[A-Z_]+_SECS\b/g) ?? []) settings.add(setting);
   }
-  assert.ok(settings.has("TROUPE_ORG_REGISTRY_CHECK_SECS"), "Organization registry checks must support TROUPE_ORG_REGISTRY_CHECK_SECS");
   for (const setting of settings) {
     if (!legacyUndocumented.has(setting)) {
       assert.ok(readme.includes("`" + setting + "`"), "Document control plane timing settings in README.md " + setting);
@@ -181,7 +179,7 @@ test("a snapshot larger than the RPC ceiling can be delivered at one watermark",
   }
   const data = { mode: "snapshot", latest: "258", snapshot: { projects, archives, managers: [],
     sessions: [], worktrees: [], panes: [], machines: [], teams: [], roles: [], cliProfiles: [],
-    skillPacks: [], machineProfiles: [], orgRegistries: [], plugins: [], projectTerminals: [], unrecognizedTerminals: [] } };
+    skillPacks: [], machineProfiles: [], plugins: [], projectTerminals: [], unrecognizedTerminals: [] } };
   const bytes = Buffer.from(JSON.stringify(data));
   assert.ok(bytes.length > 16 * 1024 * 1024);
   assert.ok(validate("ResumeResult")({ mode: "paged", latest: "258", cursor: "page:0" }));
@@ -213,7 +211,7 @@ test("an expired event cursor can recover a single oversized conversation entry"
   assert.ok(schema(byMethod("conversation.send").params[0].schema)(send.params.input));
 
   const snapshot = { projects: [], managers: [], sessions: [], worktrees: [], panes: [], machines: [],
-    teams: [], roles: [], cliProfiles: [], skillPacks: [], machineProfiles: [], orgRegistries: [], plugins: [],
+    teams: [], roles: [], cliProfiles: [], skillPacks: [], machineProfiles: [], plugins: [],
     archives: [], projectTerminals: [], unrecognizedTerminals: [] };
   assert.ok(schema(byMethod("events.resume").result.schema)({ mode: "snapshot", latest: "42", snapshot }));
   const read = byMethod("conversation.read");
@@ -266,32 +264,17 @@ test("a final page must send nextCursor as null rather than omit it", () => {
   }
 });
 
-test("organization registry contracts expose version locking, portable imports and structured publish errors", () => {
-  const methods = contract.methods.filter(method => method.name.startsWith("orgRegistry."));
-  assert.deepEqual(methods.map(method => method.name.split(".")[1]).sort(),
-    ["create", "delete", "get", "importTeam", "list", "pin", "previewPublish", "publishTeam", "sync", "update"]);
-  const ajv = new Ajv({ strict: false, validateFormats: false });
-  const validator = schema => ajv.compile({ ...schema, components: contract.components });
-  const method = name => methods.find(entry => entry.name === "orgRegistry." + name);
-  const input = name => validator(method(name).params[0].schema);
-  const create = input("create");
-  const sources = contract.components.schemas.OrgSource.oneOf;
-  assert.deepEqual(sources.flatMap(source => source.properties.kind.enum), ["git"]);
-  assert.ok(create({ name: "Shared", source: { kind: "git", url: "ssh://git@example.org/team" } }));
-  assert.equal(create({ name: "Shared", source: { kind: "unknown" } }), false);
-  assert.equal(create({ name: "Shared", source: { kind: "unknown", url: "ssh://git@example.org/team" } }), false);
-  const pin = input("pin");
-  assert.ok(pin({ id: "org-registry:shared", commit: "a".repeat(40) }));
-  assert.equal(pin({ id: "team:shared", commit: "a".repeat(40) }), false);
-  const errors = name => method(name).errors.map(error => error.$ref.split("/").pop()).sort();
-  assert.deepEqual(errors("importTeam"), ["nameConflict", "ruleLoosened"]);
-  assert.deepEqual(errors("previewPublish"), ["ruleLoosened"]);
-  assert.deepEqual(errors("publishTeam"), ["publishBlocked", "ruleLoosened"]);
-  const blocked = contract.components.errors.publishBlocked;
-  assert.equal(blocked.code, 1007);
-  const acceptsBlocked = validator(blocked.data);
-  assert.ok(acceptsBlocked({ credentials: [], absolutePaths: [], reasons: ["Review paths"] }));
-  assert.equal(acceptsBlocked({ reasons: ["Review paths"] }), false);
+test("teams require a project and the registry and copy APIs are retired", () => {
+  const method = contract.methods.find(entry => entry.name === "team.create");
+  const validate = new Ajv({ strict: false, validateFormats: false })
+    .compile({ ...method.params[0].schema, components: contract.components });
+  const config = { name: "Example Roles", roles: [] };
+  assert.ok(validate({ projectId: "project:example", config }));
+  assert.equal(validate({ config }), false);
+  assert.equal(validate({ projectId: null, config }), false);
+  assert.ok(contract.methods.every(entry => !entry.name.startsWith("orgRegistry.") && entry.name !== "team.copy"));
+  assert.ok(!Object.hasOwn(contract.components.errors, "publishBlocked"));
+  assert.ok(!Object.hasOwn(contract.components.schemas.Snapshot.properties, "orgRegistries"));
 });
 
 test("generated TypeScript object interfaces do not invent phantom JSON Schema keywords like minItems", () => {
@@ -329,4 +312,192 @@ test("project terminals only accept registered root selectors and typed IDs", ()
   assert.ok(accepts("restart", { id: "pterm:one" }));
   assert.ok(!accepts("close", { id: "pane:one" }));
   assert.ok(!accepts("close", { id: "pterm:" }));
+});
+
+test("snapshot exposes read-only built-in guides with strict reference schema", () => {
+  const ajv = new Ajv({ strict: false, validateFormats: false });
+  const acceptsSnapshot = ajv.compile({
+    $ref: "#/components/schemas/Snapshot",
+    components: contract.components,
+  });
+  const base = {
+    projects: [], managers: [], sessions: [], worktrees: [], panes: [], machines: [],
+    teams: [], roles: [], cliProfiles: [], skillPacks: [], machineProfiles: [],
+    plugins: [], archives: [], projectTerminals: [], unrecognizedTerminals: [],
+  };
+  const guide = {
+    topic: "manager-workflow",
+    title: "Manager Workflow",
+    summary: "Coordinate Sessions and Roles.",
+    stubLines: 50,
+    stubTokens: 420,
+    fullTokens: 980,
+    stubContent: "# Manager Workflow",
+    references: [{
+      name: "confirmation-prompts",
+      title: "Answering Role Confirmation Prompts",
+      tokens: 280,
+      content: "# Answering Role Confirmation Prompts",
+    }],
+  };
+  assert.ok(acceptsSnapshot({ ...base, builtInGuides: [guide] }), JSON.stringify(acceptsSnapshot.errors));
+  assert.equal(acceptsSnapshot({ ...base, builtInGuides: [{ ...guide, extraField: true }] }), false);
+  assert.equal(acceptsSnapshot({ ...base, builtInGuides: [{ ...guide, references: [{ name: "x" }] }] }), false);
+});
+
+test("skillPack.previewUpdate and PackSkill enforce audit metadata and strict diff schemas", () => {
+  const ajv = new Ajv({ strict: false, validateFormats: false });
+  const method = contract.methods.find(entry => entry.name === "skillPack.previewUpdate");
+  assert.ok(method, "skillPack.previewUpdate method must exist");
+  const acceptsParams = ajv.compile({ ...method.params[0].schema, components: contract.components });
+  const acceptsResult = ajv.compile({ ...method.result.schema, components: contract.components });
+  assert.ok(acceptsParams({ packId: "skill-pack:one" }));
+  assert.ok(acceptsParams({ packId: "skill-pack:one", commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
+  assert.equal(acceptsParams({ packId: "invalid", commit: "abc" }), false);
+  assert.equal(acceptsParams({ packId: "skill-pack:one", extra: true }), false);
+
+  const packSkill = {
+    name: "deploy",
+    description: "Run release scripts",
+    path: "skills/deploy",
+    enabled: true,
+    conflict: null,
+    manualOnly: false,
+    fileCount: 3,
+    totalBytes: 512,
+    scriptPaths: ["scripts/run.sh"],
+    executablePaths: ["scripts/run.sh"],
+    externalRefs: ["../shared/guide.md"],
+  };
+  const validPreview = {
+    packId: "skill-pack:one",
+    currentCommit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    targetCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    added: [packSkill],
+    modified: [{
+      skill: packSkill,
+      previousDescription: "Old description",
+      addedScripts: ["scripts/run.sh"],
+      removedScripts: [],
+      modifiedScripts: ["scripts/existing.sh"],
+      addedExecutables: ["scripts/run.sh"],
+      addedExternalRefs: ["../shared/guide.md"],
+    }],
+    removed: [],
+    unchangedCount: 2,
+    newScripts: [{ skill: "deploy", paths: ["scripts/run.sh"] }],
+    newExecutables: [{ skill: "deploy", paths: ["scripts/run.sh"] }],
+    impactedProfiles: [{ id: "machine-profile:dev", name: "Dev", removedSkills: ["legacy"] }],
+    impactedTeams: [{
+      projectId: "project:one",
+      projectName: "Troupe",
+      teamId: "team:eng",
+      teamName: "Engineering",
+      roleId: "role:rd",
+      roleName: "RD",
+      removedSkills: ["legacy"],
+    }],
+    conflicts: [{ skill: "ship", path: "skills/ship", conflict: "reserved" }],
+  };
+  assert.ok(acceptsResult(validPreview), JSON.stringify(acceptsResult.errors));
+  assert.equal(acceptsResult({ ...validPreview, extra: true }), false);
+  const { scriptPaths: _omitted, ...incompleteSkill } = packSkill;
+  assert.equal(acceptsResult({ ...validPreview, added: [incompleteSkill] }), false);
+  const { modifiedScripts: _omittedModifiedScripts, ...incompleteModified } = validPreview.modified[0];
+  assert.equal(acceptsResult({ ...validPreview, modified: [incompleteModified] }), false);
+});
+
+test("skillPack async import, checkUpdates, and 1007 duplicate source error schemas are registered", () => {
+  const ajv = new Ajv({ strict: false, validateFormats: false });
+  const dup = contract.components.errors.duplicateSkillPackSource;
+  assert.ok(dup, "duplicateSkillPackSource error must exist");
+  assert.equal(dup.code, 1007);
+  const acceptsDup = ajv.compile({ ...dup.data, components: contract.components });
+  assert.ok(acceptsDup({ canonicalSource: "git:github.com/org/skills", existingPackId: "skill-pack:one" }));
+  assert.ok(acceptsDup({ canonicalSource: "dir:/packs/tools", existingImportId: "skill-import:1" }));
+  assert.equal(acceptsDup({ existingPackId: "skill-pack:one" }), false);
+
+  for (const name of ["skillPack.startImport", "skillPack.create", "skillPack.update"]) {
+    const method = contract.methods.find(entry => entry.name === name);
+    assert.ok(method, `${name} must exist`);
+    assert.ok(
+      method.errors.some(err => err.$ref === "#/components/errors/duplicateSkillPackSource"),
+      `${name} must declare duplicateSkillPackSource error`,
+    );
+  }
+  assert.ok(contract.methods.some(entry => entry.name === "skillPack.cancelImport"));
+  assert.ok(contract.methods.some(entry => entry.name === "skillPack.checkUpdates"));
+});
+
+test("skillConflict inspect/resolve/restoreBackup and extended SkillSync schemas are registered", () => {
+  const ajv = new Ajv({ strict: false, validateFormats: false });
+  const syncSchema = contract.components.schemas.SkillSync;
+  assert.ok(syncSchema.enum.includes("syncedGlobal"), "SkillSync must include syncedGlobal");
+  assert.ok(syncSchema.enum.includes("usingLocal"), "SkillSync must include usingLocal");
+
+  for (const name of ["skillConflict.inspect", "skillConflict.resolve", "skillConflict.restoreBackup"]) {
+    assert.ok(contract.methods.some(entry => entry.name === name), `${name} must exist`);
+  }
+
+  const inspectMethod = contract.methods.find(entry => entry.name === "skillConflict.inspect");
+  const acceptsInspectResult = ajv.compile({ ...inspectMethod.result.schema, components: contract.components });
+  const validInspect = {
+    machineId: "machine:worker",
+    profileId: "machine-profile:aaaa",
+    profileName: "aaaa",
+    profileSharedMachines: 2,
+    items: [{
+      skill: "implement",
+      packId: "skill-pack:skills",
+      packName: "skills",
+      packCommit: "6634aff000000000000000000000000000000000",
+      clis: ["claude", "codex", "agy"],
+      paths: [{
+        cli: "codex",
+        path: "~/.agents/skills/implement",
+        kind: "dir",
+        managedByTroupe: false,
+        modifiedAt: "2026-12-23 19:00 UTC",
+      }],
+      diffKind: "changed",
+      diffSummary: "+2 / -1 lines vs Pack @6634aff",
+      diffLines: [
+        { kind: "meta", text: "@@ -1,1 +1,2 @@" },
+        { kind: "del", text: "- old" },
+        { kind: "add", text: "+ new" },
+      ],
+      diffTruncated: false,
+      recommended: "syncGlobal",
+      currentStatus: "conflict",
+    }],
+    manualCommand: "mkdir -p \"$HOME/.local/share/troupe/conflict-backups/demo\"",
+  };
+  assert.ok(acceptsInspectResult(validInspect), JSON.stringify(acceptsInspectResult.errors));
+  assert.equal(acceptsInspectResult({ ...validInspect, extra: true }), false);
+
+  const resolveMethod = contract.methods.find(entry => entry.name === "skillConflict.resolve");
+  const acceptsResolveParams = ajv.compile({ ...resolveMethod.params[0].schema, components: contract.components });
+  assert.ok(acceptsResolveParams({
+    machineId: "machine:worker",
+    decisions: [
+      { skill: "implement", resolution: "syncGlobal" },
+      { skill: "code-review", resolution: "troupeOnly" },
+      { skill: "tdd", resolution: "keepLocal" },
+      { skill: "drop", resolution: "removeFromProfile" },
+    ],
+  }));
+  assert.equal(acceptsResolveParams({
+    machineId: "machine:worker",
+    decisions: [{ skill: "implement", resolution: "unknownMode" }],
+  }), false);
+
+  const restoreMethod = contract.methods.find(entry => entry.name === "skillConflict.restoreBackup");
+  const acceptsRestoreResult = ajv.compile({ ...restoreMethod.result.schema, components: contract.components });
+  assert.ok(acceptsRestoreResult({
+    machineId: "machine:worker",
+    backupId: "20261223-193200-a1b2c3d4",
+    restoredPaths: ["/home/u/.agents/skills/implement"],
+    restoredSkills: ["implement"],
+  }));
+  assert.equal(acceptsRestoreResult({ machineId: "machine:worker", backupId: "demo" }), false);
 });

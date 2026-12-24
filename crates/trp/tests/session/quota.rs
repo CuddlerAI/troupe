@@ -31,7 +31,7 @@ pub(super) fn levels_for_role(
     let team = call(
         c,
         "team.create",
-        json!({"config":{"name":"levels","roles":[{"roleId":role,"count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"levels","roles":[{"roleId":role,"count":1,
         "cliOrder":ids,"overrides":"","skills":[]}]}}),
     );
     let session = call(
@@ -2223,7 +2223,7 @@ fn cross_machine_quota_return_waits_for_the_active_turn() -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Quota return","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Quota return","roles":[{
             "roleId":"role:reviewer","count":1,"cliOrder":[profiles[0]["id"],profiles[1]["id"]],"overrides":"","skills":[]
         }]}}),
     );

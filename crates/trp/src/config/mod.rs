@@ -1,12 +1,17 @@
 pub(crate) mod cli_flags;
-pub(crate) mod org_registries;
+pub(crate) mod portable_scan;
+mod private_teams;
+pub(crate) mod repo;
+pub(crate) use private_teams::MIGRATION_MARKER;
 pub(crate) mod rules;
 mod skills;
 use crate::control::Fault;
 use anyhow::{Context, Result, ensure};
+pub(crate) use portable_scan::absolute_path_spans;
+use portable_scan::absolute_paths;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-pub use skills::{Desired, cached_scan, installs, store_scan};
+pub use skills::{Desired, cached_scan_raw, conflict_overrides, installs, store_scan};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -22,8 +27,8 @@ use troupe_contract::{
     },
     ids::{MachineId, ProjectId, RoleId},
     params::{
-        ApplyImport, ById, CloneTeam, Empty, ImportCandidate, ImportMode, ImportSource,
-        ImportTarget, NewManager, NewTeam, ProjectPrefill, ResolveTeamRole, Update,
+        ApplyImport, ById, Empty, ImportCandidate, ImportMode, ImportSource, ImportTarget,
+        NewManager, NewTeam, ProjectPrefill, ResolveTeamRole, Update,
     },
 };
 
@@ -36,7 +41,6 @@ pub enum Kind {
     Manager,
     Plugin,
     SkillPack,
-    OrgRegistry,
     MachineProfile,
 }
 
@@ -49,7 +53,6 @@ impl Kind {
         Self::Manager,
         Self::Plugin,
         Self::SkillPack,
-        Self::OrgRegistry,
         Self::MachineProfile,
     ];
     pub fn named(name: &str) -> Option<Self> {
@@ -64,7 +67,6 @@ impl Kind {
             Self::Manager => "manager",
             Self::Plugin => "plugin",
             Self::SkillPack => "skillPack",
-            Self::OrgRegistry => "orgRegistry",
             Self::MachineProfile => "machineProfile",
         }
     }
@@ -77,7 +79,6 @@ impl Kind {
             Self::Manager => "managers",
             Self::Plugin => "plugins",
             Self::SkillPack => "skill-packs",
-            Self::OrgRegistry => "org-registries",
             Self::MachineProfile => "machine-profiles",
         }
     }
@@ -85,7 +86,6 @@ impl Kind {
         match self {
             Self::CliProfile => "cli-profile",
             Self::SkillPack => "skill-pack",
-            Self::OrgRegistry => "org-registry",
             Self::MachineProfile => "machine-profile",
             _ => self.name(),
         }
@@ -103,12 +103,14 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_config: Option<repo::Binding>,
     config: Value,
 }
 
@@ -139,14 +141,19 @@ struct Entry {
     hosting: Option<(String, String)>,
     closed: bool,
     pack: Option<skills::PackState>,
-    org: Option<org_registries::RegistryView>,
     source_link: Option<ImportLink>,
     directory_kind: Option<DirectoryKind>,
+    command_approvals: Vec<troupe_contract::repo_config::ProjectCommandApproval>,
+    repo_roles: Vec<troupe_contract::repo_config::RepoRoleStatus>,
 }
 
 impl Entry {
     fn read(kind: Kind, path: &Path) -> Result<Self> {
         let mut doc = decode(kind, &fs::read_to_string(path)?)?;
+        if let Some(repo) = &doc.repo_config {
+            ensure!(kind == Kind::Project, "Only Projects can bind .troupe");
+            repo.restore(&mut doc.config)?;
+        }
         if kind == Kind::Project
             && (doc.config["repositories"].is_null() || doc.config["repositories"] == json!([]))
             && let Some(path) = doc.config["repository"].as_str()
@@ -171,9 +178,10 @@ impl Entry {
             hosting: None,
             closed: false,
             pack: None,
-            org: None,
             source_link: None,
             directory_kind: None,
+            command_approvals: Vec::new(),
+            repo_roles: Vec::new(),
         };
         entry.entity()?;
         Ok(entry)
@@ -181,8 +189,14 @@ impl Entry {
 
     fn entity(&self) -> Result<Entity> {
         let mut value = json!(self.doc);
+        if let Some(repo) = &self.doc.repo_config {
+            value.as_object_mut().unwrap().remove("repoConfig");
+            repo.fill(&mut value)?;
+        }
         if self.kind == Kind::Project {
             value["closed"] = json!(self.closed);
+            value["commandApprovals"] = json!(self.command_approvals);
+            value["repoRoles"] = json!(self.repo_roles);
             let url = self.doc.config["hostingUrl"].as_str().unwrap_or("");
             value["hostingAccess"] = json!(match &self.hosting {
                 _ if crate::delivery_probe::remote(url).is_none() => "unsupported",
@@ -198,9 +212,6 @@ impl Entry {
         }
         if self.kind == Kind::SkillPack {
             skills::fill(&mut value, self.pack.as_ref());
-        }
-        if self.kind == Kind::OrgRegistry {
-            org_registries::fill(&mut value, self.org.as_ref());
         }
         if let Some(source_link) = &self.source_link {
             match self.kind {
@@ -260,6 +271,10 @@ impl Entry {
         let mut output = Vec::new();
         if let Some(field) = self.kind.body() {
             let mut metadata = self.doc.clone();
+            if metadata.repo_config.is_some() {
+                metadata.config["prepareCommand"] = Value::Null;
+                metadata.config["cleanupCommand"] = Value::Null;
+            }
             let body = metadata
                 .config
                 .as_object_mut()
@@ -449,90 +464,6 @@ pub(crate) fn path_is_local(machine_id: Option<&MachineId>) -> bool {
         || machine_id.0 == "machine:control"
 }
 
-pub(crate) fn absolute_path_spans(text: &str) -> Vec<(usize, usize, String)> {
-    let bytes = text.as_bytes();
-    let mut paths = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let boundary = index == 0
-            || (!bytes[index - 1].is_ascii_alphanumeric()
-                && !matches!(
-                    bytes[index - 1],
-                    b'/' | b'\\' | b'.' | b':' | b'<' | b'>' | b'~' | b'_' | b'-'
-                ));
-        let absolute = bytes[index] == b'/' && boundary && bytes.get(index + 1) != Some(&b'/');
-        let home = bytes[index] == b'~' && bytes.get(index + 1) == Some(&b'/') && boundary;
-        let windows = index + 2 < bytes.len()
-            && bytes[index].is_ascii_alphabetic()
-            && bytes[index + 1] == b':'
-            && matches!(bytes[index + 2], b'\\' | b'/')
-            && boundary;
-        if !absolute && !home && !windows {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && bytes[index].is_ascii()
-            && !b"`\"'<>".contains(&bytes[index])
-        {
-            index += 1;
-        }
-        let mut end = index;
-        while end > start && b".,;:!?)]}".contains(&bytes[end - 1]) {
-            end -= 1;
-        }
-        let path = &text[start..end];
-        let first_component = path
-            .strip_prefix('/')
-            .unwrap_or(path)
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if path.len() > 1
-            && path != "~/"
-            && !(path[1..].find('/').is_none() && is_slash_command(first_component))
-        {
-            paths.push((start, end, path.to_owned()));
-        }
-    }
-    paths
-}
-
-fn is_slash_command(component: &str) -> bool {
-    matches!(
-        component,
-        "compact"
-            | "execute"
-            | "help"
-            | "implement"
-            | "implement-spec"
-            | "plan"
-            | "review"
-            | "setup"
-            | "to-tickets"
-            | "wayfinder"
-            | "grill-with-docs"
-            | "to-spec"
-            | "loop"
-            | "code-review"
-            | "fast"
-            | "karpathy-guidelines"
-    )
-}
-
-pub(crate) fn absolute_paths(text: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (_, _, path) in absolute_path_spans(text) {
-        if seen.insert(path.clone()) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
 pub(crate) fn primary_repository(
     config: &troupe_contract::config::ProjectConfig,
 ) -> Option<&troupe_contract::config::RepoLocation> {
@@ -672,11 +603,15 @@ fn replace_paths(text: String, replacements: &BTreeMap<String, String>) -> Strin
 
 fn resolve(role: &Entry, member: &Value, project: Option<&Entry>) -> Result<String, Fault> {
     rules::compose(&[
-        role.doc.config["instructions"].as_str().unwrap_or(""),
-        member["overrides"].as_str().unwrap_or(""),
+        if role.doc.id.starts_with("role:repo:") {
+            ""
+        } else {
+            role.doc.config["instructions"].as_str().unwrap_or("")
+        },
         project
             .and_then(|p| p.doc.config["rules"].as_str())
             .unwrap_or(""),
+        member["overrides"].as_str().unwrap_or(""),
     ])
 }
 
@@ -709,9 +644,10 @@ pub fn install_defaults(root: &Path) -> Result<Vec<String>> {
             hosting: None,
             closed: false,
             pack: None,
-            org: None,
             source_link: None,
             directory_kind: None,
+            command_approvals: Vec::new(),
+            repo_roles: Vec::new(),
         };
         if entry.path.try_exists()? {
             let mut tmp = tempfile::Builder::new()
@@ -733,6 +669,7 @@ pub struct Catalog {
     root: PathBuf,
     pub(crate) complete_scan: bool,
     entries: BTreeMap<String, Entry>,
+    synthetic_repo_roles: BTreeMap<String, String>,
     links: BTreeMap<String, LinkRecord>,
     pub(crate) links_problem: Option<String>,
 }
@@ -821,6 +758,7 @@ impl Catalog {
             root: root.to_owned(),
             complete_scan: true,
             entries: BTreeMap::new(),
+            synthetic_repo_roles: BTreeMap::new(),
             links: BTreeMap::new(),
             links_problem: None,
         }
@@ -884,6 +822,34 @@ impl Catalog {
                     });
                     duplicate_ids.insert(id);
                 }
+            }
+        }
+        let repo_projects = catalog
+            .entries
+            .values()
+            .filter(|entry| entry.kind == Kind::Project)
+            .filter_map(|entry| {
+                entry.doc.repo_config.as_ref().and_then(|binding| {
+                    repo::manifest(&binding.files)
+                        .ok()
+                        .map(|manifest| (entry.doc.id.clone(), manifest, binding.clone()))
+                })
+            })
+            .collect::<Vec<_>>();
+        for (id, manifest, binding) in repo_projects {
+            catalog.ensure_repo_roles(&id, &manifest, &binding);
+        }
+        let project_ids = catalog
+            .entries
+            .values()
+            .filter(|entry| entry.kind == Kind::Project && entry.doc.repo_config.is_some())
+            .map(|entry| entry.doc.id.clone())
+            .collect::<Vec<_>>();
+        for id in project_ids {
+            if let Ok(statuses) = catalog.repo_role_statuses(&id)
+                && let Some(entry) = catalog.entries.get_mut(&id)
+            {
+                entry.repo_roles = statuses;
             }
         }
         catalog.complete_scan = problem.is_none();
@@ -996,6 +962,10 @@ impl Catalog {
             }
             ImportTarget::ProjectRules { project_id } => {
                 let mut entry = self.get(Kind::Project, &project_id.0)?.clone();
+                check(
+                    entry.doc.repo_config.is_none(),
+                    "Edit Project rules in .troupe instead of importing a local link",
+                )?;
                 let previous_content = entry.body_bytes()?;
                 entry.doc.config["rules"] = Value::String(content);
                 if link {
@@ -1018,7 +988,7 @@ impl Catalog {
         let previous = self.entries.insert(id.clone(), entry.clone());
         let result = self
             .validate_entry(&self.entries[&id], true, &Selections::new())
-            .and_then(|_| self.validate());
+            .and_then(|_| self.validate_changes(|candidate| candidate.doc.id == id));
         match previous {
             Some(previous) => {
                 self.entries.insert(id, previous);
@@ -1035,6 +1005,39 @@ impl Catalog {
             restore_link(&record, &entry.path, body)?;
             self.persist_links()
                 .map_err(|e| Fault::invalid(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn detach_project_rules_link_with_body(
+        &mut self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<(), Fault> {
+        let entry = self.get(Kind::Project, id)?.clone();
+        let Some(record) = self.links.get(id).cloned() else {
+            return Ok(());
+        };
+        self.links.remove(id);
+        if let Err(error) = self.persist_links() {
+            self.links.insert(id.to_owned(), record);
+            return Err(Fault::invalid(error.to_string()));
+        }
+        let source = Path::new(&record.original_path);
+        let intact = linked_target(source)
+            .is_some_and(|target| target == entry.path || target == Path::new(&record.target_path));
+        if intact
+            && let Err(error) = (|| -> Result<()> {
+                write_bytes(source, body)?;
+                Ok(())
+            })()
+        {
+            self.links.insert(id.to_owned(), record);
+            let _ = self.persist_links();
+            return Err(Fault::from(error));
+        }
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.source_link = None;
         }
         Ok(())
     }
@@ -1059,15 +1062,17 @@ impl Catalog {
             doc: Document {
                 id: format!("{}:{suffix:032x}", kind.prefix()),
                 project_id,
+                repo_config: None,
                 config,
             },
             checks: Vec::new(),
             hosting: None,
             closed: false,
             pack: None,
-            org: None,
             source_link: None,
             directory_kind: None,
+            command_approvals: Vec::new(),
+            repo_roles: Vec::new(),
         })
     }
 
@@ -1152,6 +1157,7 @@ impl Catalog {
     pub fn entities(&self) -> impl Iterator<Item = Result<(&str, Entity)>> {
         self.entries
             .iter()
+            .filter(|(id, _)| !self.synthetic_repo_roles.contains_key(*id))
             .map(|(id, e)| Ok((id.as_str(), e.entity()?)))
     }
     pub fn fill_snapshot(&self, snapshot: &mut Snapshot) -> Result<()> {
@@ -1164,7 +1170,6 @@ impl Catalog {
                 Entity::CliProfile { value } => snapshot.cli_profiles.push(value),
                 Entity::Plugin { value } => snapshot.plugins.push(value),
                 Entity::SkillPack { value } => snapshot.skill_packs.push(value),
-                Entity::OrgRegistry { value } => snapshot.org_registries.push(value),
                 Entity::MachineProfile { value } => snapshot.machine_profiles.push(value),
                 _ => unreachable!("unexpected configuration kind"),
             }
@@ -1181,6 +1186,11 @@ impl Catalog {
             entry.closed = false;
             let config: troupe_contract::config::ProjectConfig =
                 serde_json::from_value(entry.doc.config.clone())?;
+            entry.command_approvals = repo::commands::reconcile(
+                db,
+                &entry.doc.id,
+                entry.doc.repo_config.as_ref().map(|_| &config),
+            )?;
             entry.directory_kind = match (
                 primary_repository(&config),
                 crate::db::machine_core(db, &config.primary_machine_id)?,
@@ -1194,6 +1204,20 @@ impl Catalog {
         }
         for entry in self.entries.values_mut().filter(|e| e.kind == Kind::Plugin) {
             entry.checks.clear();
+        }
+        let project_ids = self
+            .entries
+            .values()
+            .filter(|entry| entry.kind == Kind::Project && entry.doc.repo_config.is_some())
+            .map(|entry| entry.doc.id.clone())
+            .collect::<Vec<_>>();
+        for id in project_ids {
+            let statuses = self
+                .repo_role_statuses(&id)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.repo_roles = statuses;
+            }
         }
         let mut closed = db.prepare("SELECT project_id FROM project_closed")?;
         for id in closed.query_map([], |row| row.get::<_, String>(0))? {
@@ -1222,7 +1246,6 @@ impl Catalog {
                     .push(serde_json::from_str(&row.get::<_, String>(2)?)?);
             }
         }
-        self.restore_org_registries(db)?;
         self.restore_skill_packs(db, local)
     }
     pub fn plugin(&self, id: &str) -> Result<troupe_contract::domain::Plugin, Fault> {
@@ -1266,6 +1289,20 @@ impl Catalog {
         }
     }
 
+    pub(crate) fn get_project_rules_bytes(&self, id: &str) -> Result<Vec<u8>, Fault> {
+        self.get(Kind::Project, id)?
+            .body_bytes()
+            .map_err(Fault::from)
+    }
+
+    pub(crate) fn project_related_ids(&self, id: &str) -> Vec<String> {
+        self.entries
+            .values()
+            .filter(|entry| entry.doc.id == id || entry.doc.project_id.as_deref() == Some(id))
+            .map(|entry| entry.doc.id.clone())
+            .collect()
+    }
+
     pub(crate) fn is_project_open(&self, id: &str) -> bool {
         self.get(Kind::Project, id).is_ok_and(|entry| !entry.closed)
     }
@@ -1300,21 +1337,29 @@ impl Catalog {
     }
 
     pub fn freeze_team(&self, team_id: &str, project_id: &str) -> Result<FrozenTeam, Fault> {
-        let team = self.team(team_id)?;
-        if team
-            .project_id
-            .as_ref()
-            .is_some_and(|id| id.0 != project_id)
-        {
-            return Err(Fault::invalid("Team belongs to another Project".into()));
-        }
+        let entry = self.get(Kind::Team, team_id)?;
+        self.check_owner(entry, project_id)?;
+        let project = self.get(Kind::Project, project_id)?;
+        let mut team = self.team(team_id)?;
         let mut roles = Vec::new();
+        let mut members = Vec::new();
         let mut profiles = std::collections::BTreeMap::new();
-        for member in &team.config.roles {
-            let role = match self.get(Kind::Role, &member.role_id.0)?.entity()? {
-                Entity::Role { value } => value,
-                _ => unreachable!(),
+        for (member, raw) in team.config.roles.iter().zip(entry.members()) {
+            if let Some(role) = self.unresolved_repo_role(project_id, &member.role_id.0)? {
+                if member.count > 0 {
+                    return Err(Fault::invalid(format!(
+                        "Resolve repository Role '{role}' with Create global, Bind existing, or Project only before launching"
+                    )));
+                }
+                continue;
+            }
+            let role = self.get(Kind::Role, &member.role_id.0)?;
+            resolve(role, raw, Some(project))?;
+            let Entity::Role { value: mut role } = role.entity()? else {
+                unreachable!()
             };
+            role.config.writes_code &= self.writes_code(project, team_id, &member.role_id.0)?;
+            members.push(member.clone());
             roles.push(role);
             for profile_id in &member.cli_order {
                 let profile = match self.get(Kind::CliProfile, &profile_id.0)?.entity()? {
@@ -1324,7 +1369,14 @@ impl Catalog {
                 profiles.insert(profile.id.0.clone(), profile);
             }
         }
+        team.config.roles = members;
         Ok(FrozenTeam {
+            project_rules: project.doc.repo_config.as_ref().map(|_| {
+                project.doc.config["rules"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned()
+            }),
             team,
             roles,
             cli_profiles: profiles.into_values().collect(),
@@ -1355,7 +1407,7 @@ impl Catalog {
         }
         self.get(kind, id)?;
         self.entries.remove(id);
-        self.validate()
+        self.validate_entries()
     }
 
     pub(crate) fn prepare_project_delete(&mut self, id: &str) -> Result<Vec<String>, Fault> {
@@ -1437,6 +1489,38 @@ impl Catalog {
         self.run_with_persistence(kind, operation, args, false)
     }
 
+    pub(crate) fn stage_repo_role(
+        &mut self,
+        id: &str,
+        name: &str,
+        writes_code: bool,
+    ) -> Result<(), Fault> {
+        check(
+            id.starts_with("role:") && !id[5..].is_empty(),
+            "Invalid repository Role ID",
+        )?;
+        check(
+            !self.entries.contains_key(id),
+            format!("Role {id} already exists"),
+        )?;
+        let mut entry = self.new_entry(
+            Kind::Role,
+            None,
+            json!({"name": name, "instructions": "", "writesCode": writes_code}),
+        )?;
+        entry.doc.id = id.to_owned();
+        self.entries.insert(id.to_owned(), entry);
+        if let Err(error) = self.validate_entry(
+            self.entries.get(id).expect("staged repository Role"),
+            true,
+            &Selections::new(),
+        ) {
+            self.entries.remove(id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn run_with_persistence(
         &mut self,
         kind: Kind,
@@ -1450,7 +1534,9 @@ impl Catalog {
                 let rows = self
                     .entries
                     .values()
-                    .filter(|e| e.kind == kind)
+                    .filter(|e| {
+                        e.kind == kind && !self.synthetic_repo_roles.contains_key(&e.doc.id)
+                    })
                     .map(Entry::value)
                     .collect::<Result<Vec<_>>>()?;
                 Ok(json!(rows))
@@ -1474,19 +1560,6 @@ impl Catalog {
                 fs::remove_file(&entry.path).map_err(anyhow::Error::from)?;
                 Ok(Value::Null)
             }
-            "copy" if kind == Kind::Team => {
-                let args: CloneTeam = input(args)?;
-                let team = self.get(kind, &args.team_id.0)?;
-                if team.doc.project_id.is_some() {
-                    return Err(Fault::invalid("Only global Teams can be copied".into()));
-                }
-                self.create_with_persistence(
-                    kind,
-                    Some(args.project_id.0),
-                    team.doc.config.clone(),
-                    persist,
-                )
-            }
             "resolveRole" if kind == Kind::Team => {
                 let args: ResolveTeamRole = input(args)?;
                 let team = self.get(kind, &args.team_id.0)?;
@@ -1501,7 +1574,31 @@ impl Catalog {
                 Ok(json!(resolve(role, member, Some(project))?))
             }
             "update" => {
-                let mut args: Update<String, Value> = input(args)?;
+                let mut args: Update<String, Value> =
+                    if matches!(kind, Kind::Project | Kind::Team | Kind::Manager) {
+                        let update: troupe_contract::repo_config::RepoConfigUpdate<String, Value> =
+                            input(args)?;
+                        if let Some(expected) = update.expected_repo_config_fingerprint
+                            && (kind != Kind::Project
+                                || repo::shared_project_changed(
+                                    &self.get(kind, &update.id)?.doc.config,
+                                    &update.config,
+                                ))
+                            && self
+                                .repo_project_id(&update.id)
+                                .as_deref()
+                                .and_then(|id| self.repo_files(id))
+                                .is_none_or(|files| repo::fingerprint(files) != expected)
+                        {
+                            return Err(repo::conflict(0));
+                        }
+                        Update {
+                            id: update.id,
+                            config: update.config,
+                        }
+                    } else {
+                        input(args)?
+                    };
                 let mut entry = self.get(kind, &args.id)?.clone();
                 if kind == Kind::Project
                     && let Some(config) = args.config.as_object_mut()
@@ -1510,7 +1607,9 @@ impl Catalog {
                     && let Some(primary) = config.get("primaryMachineId").and_then(Value::as_str)
                 {
                     let mut secondary = commands.clone();
-                    secondary.remove(primary);
+                    if entry.doc.repo_config.is_none() {
+                        secondary.remove(primary);
+                    }
                     config.insert("machineCommands".into(), Value::Object(secondary));
                 }
                 if kind == Kind::Plugin
@@ -1537,7 +1636,7 @@ impl Catalog {
                     }
                     Kind::Team => {
                         let a: NewTeam = input(args)?;
-                        (a.project_id.map(|id| id.0), json!(a.config))
+                        (Some(a.project_id.0), json!(a.config))
                     }
                     _ => (None, args.clone()),
                 };
@@ -1547,12 +1646,7 @@ impl Catalog {
         }
     }
     fn check_owner(&self, team: &Entry, project: &str) -> Result<(), Fault> {
-        if team
-            .doc
-            .project_id
-            .as_deref()
-            .is_some_and(|owner| owner != project)
-        {
+        if team.doc.project_id.as_deref() != Some(project) {
             return Err(Fault::invalid("Team belongs to another Project".into()));
         }
         Ok(())
@@ -1607,7 +1701,6 @@ impl Catalog {
                     }
                 }
             }
-            Kind::OrgRegistry => org_registries::validate(&input(cfg)?)?,
             Kind::SkillPack => {
                 let config: troupe_contract::config::SkillPackConfig = input(cfg)?;
                 crate::skill_pack::validate_source(&config.source).map_err(Fault::invalid)?;
@@ -1618,6 +1711,10 @@ impl Catalog {
                 }
             }
             Kind::Team => {
+                check(
+                    entry.doc.project_id.is_some(),
+                    "A Team must belong to a Project",
+                )?;
                 let mut seen = std::collections::BTreeSet::new();
                 for member in entry.members() {
                     let id = member["roleId"].as_str().unwrap_or("");
@@ -1686,7 +1783,10 @@ impl Catalog {
                                 "Invalid command Machine ID {machine}"
                             )));
                         }
-                        if machine == primary {
+                        if machine == primary
+                            && (entry.doc.repo_config.is_none()
+                                || commands[machine]["kind"] != "override")
+                        {
                             return Err(Fault::invalid(
                                 "Set primary Machine commands in the Project prepareCommand and cleanupCommand fields".into(),
                             ));
@@ -1698,12 +1798,35 @@ impl Catalog {
         }
         Ok(())
     }
-    pub fn validate(&self) -> Result<(), Fault> {
+    pub(crate) fn validate_entries(&self) -> Result<(), Fault> {
         for entry in self.entries.values() {
             self.validate_entry(entry, false, &Selections::new())
                 .map_err(|e| e.at(&entry.doc.id))?;
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), Fault> {
+        self.validate_changes(|_| true)
+    }
+
+    pub(crate) fn validate_reload(&self, accepted: &Self) -> Result<(), Fault> {
+        self.validate_changes(|entry| {
+            accepted
+                .entries
+                .get(&entry.doc.id)
+                .is_none_or(|old| old.doc != entry.doc)
+        })
+    }
+
+    fn validate_changes(&self, changed: impl Fn(&Entry) -> bool) -> Result<(), Fault> {
+        self.validate_entries()?;
         for team in self.entries.values().filter(|e| e.kind == Kind::Team) {
+            let project = team
+                .doc
+                .project_id
+                .as_ref()
+                .and_then(|id| self.entries.get(id));
             for member in team.members() {
                 let Some(role) = member["roleId"]
                     .as_str()
@@ -1711,17 +1834,8 @@ impl Catalog {
                 else {
                     continue;
                 };
-                resolve(role, member, None).map_err(|e| e.at(&team.doc.id))?;
-                for project in self.entries.values().filter(|e| e.kind == Kind::Project) {
-                    let selected = team.doc.project_id.as_ref() == Some(&project.doc.id)
-                        || self.entries.values().any(|m| {
-                            m.kind == Kind::Manager
-                                && m.doc.project_id.as_ref() == Some(&project.doc.id)
-                                && m.doc.config["defaultTeamId"] == team.doc.id
-                        });
-                    if selected {
-                        resolve(role, member, Some(project)).map_err(|e| e.at(&project.doc.id))?;
-                    }
+                if changed(team) || project.is_some_and(&changed) || changed(role) {
+                    resolve(role, member, project).map_err(|e| e.at(&team.doc.id))?;
                 }
             }
         }
@@ -1754,7 +1868,7 @@ impl Catalog {
         let result = (|| {
             let entry = self.entries.get(&id).expect("saved entry is present");
             self.validate_entry(entry, true, kept)?;
-            self.validate()?;
+            self.validate_changes(|candidate| candidate.doc.id == id)?;
             if entry.kind == Kind::Plugin {
                 let plugins = self.plugins()?;
                 for conflict in crate::plugin::conflicts(&plugins, None) {
@@ -1811,6 +1925,44 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn resolve_orders_global_project_and_member_rules_and_skips_blank_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::empty(dir.path());
+        let role = catalog
+            .new_entry(Kind::Role, None, json!({"instructions":"Global"}))
+            .unwrap();
+        for (rules, overrides, expected) in [
+            ("Project", "Member", "Global\n\nProject\n\nMember"),
+            ("   ", "Member", "Global\n\nMember"),
+            ("Project", "\n", "Global\n\nProject"),
+            ("", "", "Global"),
+        ] {
+            let project = catalog
+                .new_entry(Kind::Project, None, json!({"rules":rules}))
+                .unwrap();
+            assert_eq!(
+                resolve(&role, &json!({"overrides":overrides}), Some(&project)).unwrap(),
+                expected
+            );
+        }
+        let project = catalog
+            .new_entry(
+                Kind::Project,
+                None,
+                json!({"rules":"## Prohibited actions\n- Publish"}),
+            )
+            .unwrap();
+        let fault = resolve(
+            &role,
+            &json!({"overrides":"## Allowed actions\n- Publish"}),
+            Some(&project),
+        )
+        .unwrap_err();
+        assert_eq!(fault.code, 1001);
+        assert_eq!(fault.data, Some(json!({"rule":"Publish"})));
     }
 
     #[test]

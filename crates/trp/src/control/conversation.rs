@@ -3,6 +3,7 @@ use super::*;
 mod suggestions;
 use rusqlite::{OptionalExtension, Transaction};
 pub(super) use suggestions::{search_files, suggestions};
+use tokio::time::{Instant, sleep};
 use troupe_contract::conversation::{
     AttachmentKind, ConversationAttachment, ConversationContent, ConversationEntry,
     ConversationPage, ConversationQuote, ConversationSendMode,
@@ -30,6 +31,15 @@ pub(super) fn append(tx: &Transaction, entry: &ConversationEntry) -> Result<()> 
         "INSERT INTO conversation_entries(session,entry) VALUES(?,?)",
         params![entry.session_id.0, serde_json::to_string(entry)?],
     )?;
+    if matches!(entry.content, ConversationContent::User { .. }) {
+        tx.execute(
+            "INSERT INTO conversation_rewind_points(session,entry_id,cli,cli_session_id,transcript_path)
+             SELECT m.session,?2,m.cli,c.cli_session_id,m.transcript_path FROM manager_clis m
+             LEFT JOIN transcript_cursors c ON c.session=m.session AND c.path=m.transcript_path
+             WHERE m.session=?1",
+            params![entry.session_id.0, entry.id],
+        )?;
+    }
     store::event(
         tx,
         &Event::ConversationAppended {
@@ -315,6 +325,66 @@ pub(super) async fn send(state: &Shared, input: ConversationSend) -> Result<Valu
     deliver(state, session, text, attachments, input.quote, None).await
 }
 
+pub(super) const INPUT_WAIT: Duration = Duration::from_secs(15);
+pub(super) const INPUT_POLL: Duration = Duration::from_millis(250);
+
+pub(super) async fn wait_ready(
+    peer: &mut Peer,
+    addr: &str,
+    automatic: bool,
+) -> Result<bool, Fault> {
+    let deadline = Instant::now() + INPUT_WAIT;
+    loop {
+        let t = peer.call("terminal.get", json!({"terminal":addr})).await?;
+        if t["state"] != "live" {
+            return Err(Fault::invalid("Manager stopped".into()));
+        }
+        if t["reported"] == true {
+            break;
+        }
+        if automatic {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(Fault::invalid("Manager not ready".into()));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Ok(true)
+}
+
+pub(super) async fn send_input(
+    peer: &mut Peer,
+    addr: &str,
+    text: &str,
+    retry_for: Duration,
+    current: impl Fn() -> Result<bool>,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let Err(error) = peer
+            .call("terminal.send", json!({"terminal":addr,"text":text}))
+            .await
+        else {
+            return Ok(());
+        };
+        if !crate::hc::input_unsettled(&error) || start.elapsed() + INPUT_POLL >= retry_for {
+            return Err(error);
+        }
+        sleep(INPUT_POLL).await;
+        let get = peer.call("terminal.get", json!({"terminal":addr}));
+        let status = tokio::time::timeout(retry_for.saturating_sub(start.elapsed()), get).await;
+        if !matches!(status, Ok(Ok(t)) if t["state"] == "live") || start.elapsed() >= retry_for {
+            return Err(error);
+        }
+        match current() {
+            Ok(true) => {}
+            Ok(false) => return Err(error),
+            Err(check) => return Err(error.context(check)),
+        }
+    }
+}
+
 pub(super) async fn deliver(
     state: &Shared,
     session: Session,
@@ -328,25 +398,18 @@ pub(super) async fn deliver(
         .ok_or_else(|| Fault::invalid("Manager has not started".into()))?;
     let addr = &terminal.hc_terminal_id;
     let mut peer = Peer::bounded(Duration::from_secs(5)).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let t = peer.call("terminal.get", json!({"terminal":addr})).await?;
-        if t["state"] != "live" {
-            return Err(Fault::invalid("Manager stopped".into()));
-        }
-        if t["reported"] == true {
-            break;
-        }
-        if matches!(queued, Some((_, true))) {
-            return Ok(Value::Null);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Fault::invalid("Manager not ready".into()));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let automatic = matches!(queued, Some((_, true)));
+    if !wait_ready(&mut peer, addr, automatic).await? {
+        return Ok(Value::Null);
     }
     if !attachments.is_empty() {
-        super::attachments::ensure_on_manager(state, &session.id, &mut attachments).await?;
+        super::attachments::ensure_on_manager(
+            state,
+            &session.id,
+            &mut attachments,
+            super::attachments::Delivery::Send,
+        )
+        .await?;
     }
     let _ = super::artifacts::sync_task_from_manager_fresh(state, &session.id).await;
     peer.set_io_timeout(Duration::from_secs(90));
@@ -409,16 +472,24 @@ pub(super) async fn deliver(
         tx.commit().map_err(anyhow::Error::from)?;
         (entry, consumed_turn)
     };
-    let sent = peer
-        .call("terminal.send", json!({"terminal":addr,"text":wire_text}))
-        .await;
-    let rejected = sent
-        .as_ref()
-        .err()
-        .and_then(crate::hc::kind)
-        .is_some_and(|kind| {
-            matches!(
-                kind,
+    let retry_for = if automatic {
+        Duration::ZERO
+    } else {
+        INPUT_WAIT
+    };
+    let sent = send_input(&mut peer, addr, &wire_text, retry_for, || {
+        let db = &state.borrow().store.db;
+        let latest: Session = store::get(db, "session", &session.id.0)?;
+        Ok(latest
+            .manager_terminal
+            .is_some_and(|t| t.hc_terminal_id == *addr && t.machine_id == terminal.machine_id))
+    })
+    .await;
+    let unsettled = sent.as_ref().is_err_and(crate::hc::input_unsettled);
+    let rejected = unsettled
+        || matches!(
+            sent.as_ref().err().and_then(crate::hc::kind),
+            Some(
                 "blocked"
                     | "finished"
                     | "not_found"
@@ -426,7 +497,7 @@ pub(super) async fn deliver(
                     | "status_mismatch"
                     | "machine_unknown"
             )
-        });
+        );
     let mut s = state.borrow_mut();
     let tx = s.store.db.transaction().map_err(anyhow::Error::from)?;
     if rejected {
@@ -439,6 +510,9 @@ pub(super) async fn deliver(
         flush_pending(&tx, &session.id.0, &submission.id)?;
     }
     tx.commit().map_err(anyhow::Error::from)?;
+    if automatic && unsettled {
+        return Ok(Value::Null);
+    }
     publish(&s)?;
     if let Err(error) = sent {
         return Err(if rejected {

@@ -1381,15 +1381,21 @@ pub(super) async fn end_terminal(
     remove_terminal(peer, addr, live).await
 }
 
+pub(super) async fn stop_and_wait(peer: &mut Peer, addr: &str) -> Result<()> {
+    match peer.call("terminal.kill", json!({"terminal":addr})).await {
+        Ok(_) => {}
+        Err(e) if matches!(crate::hc::kind(&e), Some("not_found" | "finished")) => {}
+        Err(e) => return Err(e),
+    }
+    finished(peer, addr).await
+}
+
 pub(super) async fn remove_terminal(peer: &mut Peer, addr: &str, live: bool) -> Result<()> {
     if live {
-        match peer.call("terminal.kill", json!({"terminal":addr})).await {
-            Ok(_) => {}
-            Err(e) if matches!(crate::hc::kind(&e), Some("not_found" | "finished")) => {}
-            Err(e) => return Err(e),
-        }
+        stop_and_wait(peer, addr).await?;
+    } else {
+        finished(peer, addr).await?;
     }
-    finished(peer, addr).await?;
     match peer.call("terminal.rm", json!({"terminal":addr})).await {
         Ok(_) => Ok(()),
         Err(e) if crate::hc::kind(&e) == Some("not_found") => Ok(()),

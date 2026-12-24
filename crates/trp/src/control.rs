@@ -3,17 +3,19 @@ mod custom_metrics;
 mod import;
 mod machine_monitor;
 mod machines;
-mod org_import;
-mod org_publish;
-mod org_registries;
 mod project_board;
-mod project_board_recovery;
+pub(crate) mod project_board_recovery;
+mod repo_config;
+pub(crate) use project_board::migrated_board;
+pub(crate) use project_board_recovery::commit_config;
 mod project_collect;
 mod project_metrics;
 mod relay;
 mod sessions;
 pub(crate) use sessions::unmatched_terminals_raw;
+mod skill_conflicts;
 mod skills;
+mod skills_effective;
 mod sync_transfer;
 use crate::{
     config::{Catalog, Kind},
@@ -89,6 +91,15 @@ type SuggestionCache = HashMap<
     ),
 >;
 
+type EffectiveSkillCache = HashMap<
+    (String, String, String),
+    (
+        time::Instant,
+        String,
+        Vec<crate::skill_discovery::DiscoveredEffectiveSkill>,
+    ),
+>;
+
 type FileSuggestionCache = HashMap<
     (String, String, String, u32),
     (
@@ -117,10 +128,12 @@ struct State {
     custom_flights: custom_metrics::Flights,
     file_suggestion_cache: FileSuggestionCache,
     suggestion_cache: SuggestionCache,
+    effective_skill_cache: EffectiveSkillCache,
     agy_sync: Rc<tokio::sync::Mutex<()>>,
     trust_operations: Rc<tokio::sync::Mutex<()>>,
     plugin_cleanup: Rc<tokio::sync::Notify>,
     session_operations: KeyedLocks,
+    rewinds: crate::doc_control::Rewinds,
     attachment_operations: KeyedLocks,
     model_operations: KeyedLocks,
     last_machine_success: HashMap<String, time::Instant>,
@@ -146,7 +159,7 @@ struct State {
     changes: watch::Sender<i64>,
     data: std::path::PathBuf,
     skill_sync: skills::Tracker,
-    org_operations: KeyedLocks,
+    skill_imports: skills::ImportTracker,
     control_machine: Option<MachineId>,
     control_core_name: Option<String>,
     #[cfg(feature = "test-support")]
@@ -242,7 +255,7 @@ impl State {
 
     fn read_config(&mut self) -> Result<(), Fault> {
         let catalog = Catalog::read(&self.config)?;
-        catalog.validate()?;
+        catalog.validate_reload(&self.accepted)?;
         self.publish_config(catalog)
     }
     fn publish_config(&mut self, catalog: Catalog) -> Result<(), Fault> {
@@ -439,8 +452,10 @@ pub async fn serve(data: &Path, config: &Path) -> Result<bool> {
         config: config.to_owned(),
         installed_defaults: installed,
         suggestion_cache: Default::default(),
+        effective_skill_cache: Default::default(),
         file_suggestion_cache: Default::default(),
         session_operations: Default::default(),
+        rewinds: Default::default(),
         attachment_operations: Default::default(),
         model_operations: Default::default(),
         agy_sync: Default::default(),
@@ -457,7 +472,7 @@ pub async fn serve(data: &Path, config: &Path) -> Result<bool> {
         registering_desktop: None,
         data: data.to_owned(),
         skill_sync: Default::default(),
-        org_operations: Default::default(),
+        skill_imports: Default::default(),
         control_machine: None,
         control_core_name: None,
         #[cfg(feature = "test-support")]
@@ -469,9 +484,20 @@ pub async fn serve(data: &Path, config: &Path) -> Result<bool> {
         if let Some(error) = problem {
             eprintln!("Cannot read configuration {}", error.message);
         }
-        while let Err(error) = catalog.validate() {
+        catalog
+            .migrate_private_teams(data, &mut state.store.db)
+            .map_err(|e| anyhow::anyhow!("Migrate Project Teams: {}", e.message))?;
+        while let Err(error) = catalog.validate_entries() {
             let id = error.subject.context(error.message)?;
             ensure!(catalog.omit(&id), "invalid catalog entry {id}");
+        }
+        if let Err(error) = catalog.validate() {
+            eprintln!(
+                "Role rules conflict ({}), {}: {}",
+                error.code,
+                error.subject.as_deref().unwrap_or("Team"),
+                error.message
+            );
         }
         state.store.restore_manager_locations(&catalog)?;
         state.links_problem_pushed = catalog.links_problem.clone();
@@ -479,10 +505,12 @@ pub async fn serve(data: &Path, config: &Path) -> Result<bool> {
             .publish_config(catalog)
             .map_err(|e| anyhow::anyhow!(e.message))?;
     }
+    repo_config::restore(&state).await;
     let commands = Rc::clone(&state);
     let _docs = crate::doc_control::start(
         data,
         Rc::new(crate::doc_control::CommandHandler {
+            rewinds: state.borrow().rewinds.clone(),
             config: config.to_owned(),
             changes: state.borrow().changes.clone(),
             dispatch: Rc::new(move |short, on, entry| {
@@ -504,7 +532,6 @@ pub async fn serve(data: &Path, config: &Path) -> Result<bool> {
     watch_control_machine(state.clone());
     import::watch_links(state.clone());
     skills::start(state.clone()).await?;
-    org_registries::start(state.clone());
     let mut maintenance = time::interval(maintenance_interval());
     let mut cleanup: Option<task::JoinHandle<()>> = None;
     let mut next_id = 0u64;
@@ -795,7 +822,7 @@ async fn unbind_desktop_locked(
 struct Params<T> {
     input: T,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Fault {
     #[serde(skip)]
     pub subject: Option<String>,
@@ -1113,8 +1140,6 @@ impl Client {
                 Ok(input) => sessions::request(&self.state, method, input).await,
                 Err(e) => Err(e),
             }
-        } else if self.hello.is_some() && org_registries::handles(method) {
-            org_registries::request(&self.state, method, req).await
         } else if self.hello.is_some() && skills::handles(method) {
             skills::request(&self.state, method, req).await
         } else if self.hello.is_some() && method.starts_with("machine.") {
@@ -1126,11 +1151,12 @@ impl Client {
             import::request(&self.state, &client, method, req).await
         } else if self.hello.is_some() && matches!(method, "project.create" | "project.update") {
             match sessions::probe_project_change(&self.state, method, req).await {
-                Ok(()) => self.dispatch(method, req),
+                Ok(()) if method == "project.create" => repo_config::create(&self.state, req).await,
+                Ok(()) => self.dispatch(method, req).await,
                 Err(fault) => Err(fault),
             }
         } else {
-            self.dispatch(method, req)
+            self.dispatch(method, req).await
         };
         if let Ok(data) = &result {
             let project = match method {
@@ -1145,20 +1171,6 @@ impl Client {
             }
         }
         let response = match result {
-            Ok(data) if method == "orgRegistry.list" => {
-                let bytes =
-                    serde_json::to_vec(&reply(id, data)).expect("JSON reply is serializable");
-                if bytes.len() <= MAX_MESSAGE {
-                    return Some(Response::Raw(bytes));
-                }
-                error(
-                    id,
-                    (
-                        -32000,
-                        "Registry list exceeds the message limit. Read orgRegistries from the paged events.resume snapshot.",
-                    ),
-                )
-            }
             Ok(data) => reply(id, data),
             Err(fault) => error(id, fault),
         };
@@ -1282,7 +1294,7 @@ impl Client {
         };
         let mut attempts = 0u8;
         let (high, prepared) = loop {
-            let (epoch, problem, control, catalog, db_path) = {
+            let (epoch, imports_epoch, imports, problem, control, catalog, db_path) = {
                 let mut state = self.state.borrow_mut();
                 let problem = match state.read_config() {
                     Ok(()) => state.accepted.links_problem.clone(),
@@ -1293,6 +1305,8 @@ impl Client {
                 };
                 (
                     state.config_epoch,
+                    state.skill_imports.epoch(),
+                    state.skill_imports.snapshot(),
                     problem,
                     state.control_machine.clone(),
                     state.accepted.clone(),
@@ -1303,7 +1317,7 @@ impl Client {
             let sent = control.clone();
             let (high, prepared) = blocking(move || {
                 let (high, raw) = crate::db::resume_raw_at(&db_path, last, problem, sent)?;
-                let bytes = raw.serialize(Some(catalog))?;
+                let bytes = raw.serialize(Some(catalog), imports)?;
                 let prepared = match frame_reply(&req_id, &bytes)? {
                     Some(framed) => PreparedResume::Inline(framed),
                     None => PreparedResume::Paged(bytes),
@@ -1312,7 +1326,10 @@ impl Client {
             })
             .await?;
             let state = self.state.borrow();
-            if state.config_epoch == epoch && state.control_machine == control {
+            if state.config_epoch == epoch
+                && state.skill_imports.epoch() == imports_epoch
+                && state.control_machine == control
+            {
                 break (high, prepared);
             }
             drop(state);
@@ -1409,7 +1426,7 @@ impl Client {
         })
     }
 
-    fn dispatch(&mut self, method: &str, req: &Value) -> std::result::Result<Value, Fault> {
+    async fn dispatch(&mut self, method: &str, req: &Value) -> std::result::Result<Value, Fault> {
         let hello = self
             .hello
             .as_ref()
@@ -1442,6 +1459,14 @@ impl Client {
                 }
                 Ok(Value::Null)
             }
+            "project.decideCommandApproval" => repo_config::decide(&self.state, params(req)?).await,
+            "project.reloadRepoConfig" => repo_config::reload(&self.state, params(req)?).await,
+            "project.attachRepoConfig" => {
+                repo_config::attach_existing(&self.state, params(req)?).await
+            }
+            "project.detachRepoConfig" => repo_config::detach(&self.state, params(req)?).await,
+            "project.initRepoConfig" => repo_config::init(&self.state, params(req)?).await,
+            "project.resolveRepoRole" => repo_config::resolve_role(&self.state, params(req)?).await,
             "projectBoard.get" => {
                 let input: troupe_contract::project_board::ProjectBoardGet = params(req)?;
                 if !input.observe_only {
@@ -1449,7 +1474,7 @@ impl Client {
                     state.read_config()?;
                     state.accepted.require_open_project(&input.project_id.0)?;
                 }
-                let result = project_board::request(&mut self.state.borrow_mut(), method, req)?;
+                let result = project_board::request(&self.state, method, req).await?;
                 if !input.observe_only {
                     project_metrics::open(&self.state, self.id, input.project_id)?;
                 }
@@ -1484,9 +1509,7 @@ impl Client {
             | "projectBoard.deleteWidget"
             | "projectBoard.setLayout"
             | "projectBoard.setPinned"
-            | "projectBoard.undo" => {
-                project_board::request(&mut self.state.borrow_mut(), method, req)
-            }
+            | "projectBoard.undo" => project_board::request(&self.state, method, req).await,
             "projectBoard.decideApproval" => {
                 let input: troupe_contract::project_board::DecideApproval = params(req)?;
                 if input.approve {
@@ -1495,7 +1518,7 @@ impl Client {
                         .accepted
                         .require_open_project(&input.project_id.0)?;
                 }
-                let board = project_board::request(&mut self.state.borrow_mut(), method, req)?;
+                let board = project_board::request(&self.state, method, req).await?;
                 if input.approve {
                     custom_metrics::manual(&self.state, input.project_id, &input.widget_id)?;
                 }
@@ -1539,10 +1562,16 @@ impl Client {
                 && let Some(kind) = Kind::named(group) =>
             {
                 let args: Value = params(req)?;
+                if matches!(kind, Kind::Project | Kind::Manager | Kind::Team)
+                    && matches!(op, "create" | "update")
+                    && let Some(value) = repo_config::change(&self.state, kind, op, &args).await?
+                {
+                    return Ok(value);
+                }
                 let mut state = self.state.borrow_mut();
                 let issue = state.read_config().err();
-                if let Some(issue) = issue.as_ref()
-                    && matches!(op, "get" | "list" | "resolveRole")
+                if matches!(op, "get" | "list" | "resolveRole")
+                    && let Some(issue) = issue.as_ref()
                     && (issue.subject.is_none()
                         || issue
                             .subject
@@ -1551,14 +1580,17 @@ impl Client {
                             .is_some_and(|(prefix, _)| prefix == kind.prefix())
                         || op == "resolveRole")
                 {
+                    if issue.code == 1001 {
+                        return Err(issue.clone());
+                    }
                     return Err(Fault::invalid(issue.message.clone()));
                 }
-                let mut catalog =
-                    if issue.is_some() && matches!(op, "create" | "update" | "delete" | "copy") {
-                        Catalog::read(&state.config)?
-                    } else {
-                        state.accepted.clone()
-                    };
+                let mut catalog = if issue.is_some() && matches!(op, "create" | "update" | "delete")
+                {
+                    Catalog::read(&state.config)?
+                } else {
+                    state.accepted.clone()
+                };
                 let mut result = catalog.run(kind, op, &args)?;
                 if kind == Kind::Plugin
                     && matches!(op, "create" | "update")
@@ -1567,7 +1599,7 @@ impl Client {
                 {
                     result["missingMachines"] = json!(missing);
                 }
-                if matches!(op, "create" | "update" | "delete" | "copy") {
+                if matches!(op, "create" | "update" | "delete") {
                     state.publish_config(catalog)?;
                     if kind == Kind::Project
                         && let Some(id) = result["id"].as_str()
@@ -1715,8 +1747,10 @@ fn test_state_with_store(dir: &Path, store: Store) -> Result<Rc<RefCell<State>>>
         config,
         installed_defaults: Vec::new(),
         suggestion_cache: Default::default(),
+        effective_skill_cache: Default::default(),
         file_suggestion_cache: Default::default(),
         session_operations: Default::default(),
+        rewinds: Default::default(),
         attachment_operations: Default::default(),
         model_operations: Default::default(),
         agy_sync: Default::default(),
@@ -1732,7 +1766,7 @@ fn test_state_with_store(dir: &Path, store: Store) -> Result<Rc<RefCell<State>>>
         registering_desktop: None,
         data: dir.to_owned(),
         skill_sync: Default::default(),
-        org_operations: Default::default(),
+        skill_imports: Default::default(),
         control_machine: None,
         control_core_name: None,
         #[cfg(feature = "test-support")]

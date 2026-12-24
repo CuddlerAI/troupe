@@ -5,14 +5,14 @@ import type { ProjectBoardState } from "./generated/contract";
 import type { ProjectBoardStore } from "./project-board-store";
 import { WidgetTemplates } from "./widget-templates";
 
-export function WidgetLibrary({ store, board, saving, taskAction, taskError, boardError, pin, close }: {
+export function WidgetLibrary({ store, board, saving, taskAction, taskError, boardError, onSaved, close }: {
   store: ProjectBoardStore;
   board: ProjectBoardState;
   saving: boolean;
   taskAction: ReactNode;
   taskError: string;
   boardError: string | null;
-  pin(id: string, pinned: boolean): void;
+  onSaved?(): void;
   close(): void;
 }) {
   const pinned = new Set(board.layout.map(tile => tile.widgetId));
@@ -24,12 +24,15 @@ export function WidgetLibrary({ store, board, saving, taskAction, taskError, boa
       const onBoard = pinned.has(widget.id);
       return <li key={widget.id}><div><strong>{widget.title}</strong><small>{widget.modes.join(" · ")}</small></div>
         <button type="button" className="btn btn-xs" disabled={saving} aria-label={`${onBoard ? "Remove" : "Add"} ${widget.title}`}
-          onClick={() => pin(widget.id, !onBoard)}>{onBoard ? "Remove" : "Add"}</button>
+          onClick={async ({ currentTarget }) => {
+            const saved = await store.setPinned(widget.id, !onBoard, board.revision);
+            if (saved && currentTarget.isConnected) onSaved?.();
+          }}>{onBoard ? "Remove" : "Add"}</button>
       </li>;
     })}</ul>
     {taskAction}
     {taskError && <p role="alert">{taskError}</p>}
-    <WidgetTemplates board={board} store={store} saving={saving} />
+    <WidgetTemplates board={board} store={store} saving={saving} onSaved={onSaved} />
     {boardError && <p role="alert">{boardError}</p>}
   </ModalDialog>;
 }

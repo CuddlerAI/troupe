@@ -1359,15 +1359,26 @@ fn session_start_after_input(cli: &Cli) -> bool {
     matches!(cli, Cli::Codex | Cli::Agy)
 }
 
+fn blocked_timeout(t: &Value) -> String {
+    let message = t["status"]["msg"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Open the terminal to resolve this");
+    format!("Timed out waiting for the new CLI. Terminal still blocked: {message}")
+}
+
 pub(super) async fn deliver_first(
     state: &Shared,
     peer: &mut Peer,
     addr: &str,
     expect: &Expect,
-    send: impl AsyncFnOnce(&mut Peer, Option<u64>) -> Result<()>,
+    current: impl Fn() -> Result<bool>,
+    send: impl AsyncFn(&mut Peer, Option<u64>) -> Result<()>,
 ) -> Result<Ready> {
     let after_input = session_start_after_input(&expect.cli);
+    let wait = ready_wait();
     let start = Instant::now();
+    let mut timeout_reason = "No initial status within 30 seconds".to_owned();
     let mismatch = |model: &str| {
         Ready::Failed(format!(
             "New CLI reported model {model}, expected {}",
@@ -1375,12 +1386,20 @@ pub(super) async fn deliver_first(
         ))
     };
     let changed = loop {
-        let t = match peer.call("terminal.get", json!({"terminal":addr})).await {
+        let remaining = wait.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(Ready::Failed(timeout_reason));
+        }
+        let get = peer.call("terminal.get", json!({"terminal":addr}));
+        let Ok(status) = tokio::time::timeout(remaining, get).await else {
+            return Ok(Ready::Failed(timeout_reason));
+        };
+        let t = match status {
             Ok(t) => t,
             Err(error) if finished(&error) => return Ok(Ready::Exited),
             Err(error) => return Err(error),
         };
-        if t["state"] == "finished" {
+        if t["state"] == "finished" || !current()? {
             return Ok(Ready::Exited);
         }
         let started = if after_input {
@@ -1393,29 +1412,27 @@ pub(super) async fn deliver_first(
         {
             return Ok(mismatch(model));
         }
-        let blocked = t["status"]["state"] == "blocked";
-        let ready = crate::hc::terminal_ready(&t) && !blocked;
-        if ready && (after_input || started.is_some()) {
-            break t["status_ms"].as_u64();
+        let ready = crate::hc::terminal_ready(&t);
+        if t["status"]["state"] == "blocked" {
+            timeout_reason = blocked_timeout(&t);
+        } else if ready && !after_input && started.is_none() {
+            timeout_reason = "No SessionStart from the new process within 30 seconds".into();
+        } else if ready && start.elapsed() < wait {
+            let changed = t["status_ms"].as_u64();
+            timeout_reason = match send(peer, changed).await {
+                Ok(()) => break changed,
+                Err(e) if crate::hc::kind(&e) == Some("blocked") => blocked_timeout(&t),
+                Err(e) if crate::hc::input_unsettled(&e) => {
+                    "Timed out waiting for the new CLI. Terminal output did not settle".into()
+                }
+                Err(e) => return Err(e),
+            };
         }
-        if start.elapsed() >= ready_wait() {
-            return Ok(Ready::Failed(if blocked {
-                format!(
-                    "Timed out waiting for the new CLI. Terminal still blocked: {}",
-                    t["status"]["msg"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Open the terminal to resolve this")
-                )
-            } else if ready {
-                "No SessionStart from the new process within 30 seconds".into()
-            } else {
-                "No initial status within 30 seconds".into()
-            }));
-        }
-        sleep(Duration::from_millis(250)).await;
+        sleep(conversation::INPUT_POLL.min(wait.saturating_sub(start.elapsed()))).await;
     };
-    send(peer, changed).await?;
+    if !current()? {
+        return Ok(Ready::ExitedAfterSend);
+    }
     confirm_first(state, peer, addr, expect, changed, Duration::ZERO).await
 }
 
@@ -1751,6 +1768,22 @@ pub(super) async fn acknowledge_manager(
     Ok(true)
 }
 
+fn current_manager_handoff(
+    db: &Connection,
+    id: &SessionId,
+    addr: &str,
+    path: &str,
+    stage: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoffs h JOIN runtime_entities s ON s.id=h.owner
+         WHERE h.owner=?1 AND h.state=?2 AND h.path=?3 AND (h.state!='asking' OR h.terminal=?4)
+         AND s.kind='session' AND json_extract(s.value,'$.managerTerminal.hcTerminalId')=?4)",
+        params![id.0, stage, path, addr],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) async fn ask_manager(state: &Shared, session: &mut Session) -> Result<bool, Fault> {
     let id = session.id.clone();
     let (manager, profile, directory, terminal) = {
@@ -1889,17 +1922,24 @@ pub(super) async fn ask_manager(state: &Shared, session: &mut Session) -> Result
         "Troupe is handing the Manager over to another CLI. Pause work and edit only the Handoff note section of {}. Describe progress, next steps and cautions. Then run trp report Handoff-ready --file {}",
         path, path
     );
-    if let Err(error) = peer
-        .call(
-            "terminal.send",
-            json!({"terminal":terminal.hc_terminal_id,"text":ask}),
-        )
-        .await
-    {
-        cancel_manager_ask(state, &id, previous_state)?;
+    let addr = &terminal.hc_terminal_id;
+    let current = || current_manager_handoff(&state.borrow().store.db, &id, addr, &path, "asking");
+    let sent = conversation::send_input(&mut peer, addr, &ask, ready_wait(), current).await;
+    let pending = load(&state.borrow().store.db, &id.0)?.is_some_and(|active| {
+        active.state == "asking"
+            && active.path == path
+            && active.terminal == row.terminal
+            && active.asked_ms == row.asked_ms
+    });
+    if let Err(error) = sent {
+        if pending {
+            cancel_manager_ask(state, &id, previous_state)?;
+        }
         return Err(error.into());
     }
-    drive_manager(state, id);
+    if pending {
+        drive_manager(state, id);
+    }
     Ok(true)
 }
 
@@ -2687,15 +2727,19 @@ pub(super) fn greet_manager(
     let state = state.clone();
     tokio::task::spawn_local(async move {
         let outcome = async {
-            let mut peer = Peer::bounded(Duration::from_secs(10)).await?;
+            let mut peer = Peer::bounded(Duration::from_secs(90)).await?;
             let (message, attached_rules) = conversation::attach_manager_rules(
                 &state.borrow().store.db,
                 &id.0,
                 &addr,
                 manager_message(&path),
             )?;
-            deliver_first(&state, &mut peer, &addr, &expect, async |peer, _| {
+            let current = || current_manager_handoff(&state.borrow().store.db, &id, &addr, &path, "sending");
+            let result = deliver_first(&state, &mut peer, &addr, &expect, current, async |peer, _| {
                 peer.call("terminal.send", json!({"terminal":addr,"text":message})).await?;
+                if !current()? {
+                    return Ok(());
+                }
                 let db = &state.borrow().store.db;
                 if attached_rules {
                     conversation::clear_manager_rules(db, &id.0, &addr)?;
@@ -2706,7 +2750,11 @@ pub(super) fn greet_manager(
                 )?;
                 Ok(())
             })
-            .await
+            .await;
+            match result {
+                Err(e) if crate::hc::send_finished(&e) => Ok(Ready::Exited),
+                other => other,
+            }
         }
         .await;
         let activity = match outcome {
@@ -2721,17 +2769,12 @@ pub(super) fn greet_manager(
         let result = (|| -> Result<()> {
             let mut s = state.borrow_mut();
             let tx = s.store.db.transaction()?;
-            let mut session: Session = store::get(&tx, "session", &id.0)?;
-            if session
-                .manager_terminal
-                .as_ref()
-                .is_some_and(|t| t.hc_terminal_id == addr)
-                && tx.execute(
-                    "DELETE FROM handoffs WHERE owner=? AND state='sending' AND path=?",
-                    params![id.0, path],
-                )? != 0
-                && let Some(activity) = activity
-            {
+            if !current_manager_handoff(&tx, &id, &addr, &path, "sending")? {
+                return Ok(());
+            }
+            tx.execute("DELETE FROM handoffs WHERE owner=?", [&id.0])?;
+            if let Some(activity) = activity {
+                let mut session: Session = store::get(&tx, "session", &id.0)?;
                 session.manager_state = PaneState::Known { activity };
                 store::put(&tx, "session", &id.0, &session)?;
             }

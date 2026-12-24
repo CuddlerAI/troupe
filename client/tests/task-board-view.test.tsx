@@ -24,9 +24,9 @@ async function mountBoard(t: TestContext, draft = false) {
   const root = createRoot(view);
   t.after(() => act(() => { root.unmount(); view.remove(); client.stop(); }));
   const props: TaskBoardViewProps = {
-    client, snapshot, session: snapshot.sessions[0], manager: snapshot.managers[0], worktree: snapshot.worktrees[0],
+    client, snapshot, session: snapshot.sessions[0], worktree: snapshot.worktrees[0],
     project: snapshot.projects[0], entries: [], canSendPrompt: true,
-    onChangeDraftTeam: t.mock.fn(), onOpenChat: t.mock.fn(), onOpenArchive: t.mock.fn(), onOpenRole: t.mock.fn(), onOpenLink: t.mock.fn(),
+    onOpenChat: t.mock.fn(), onOpenArchive: t.mock.fn(), onOpenRole: t.mock.fn(), onOpenLink: t.mock.fn(),
     onReloadBoard: t.mock.fn(), onLoadOlderEvents: t.mock.fn(),
   };
   const render = async (update: Partial<TaskBoardViewProps>) => {
@@ -101,12 +101,10 @@ for (const phase of ["draft", "live"]) {
     await press(view, "Open Manager conversation");
     assert.equal(onOpenChat.mock.callCount(), 1);
     if (phase === "draft") {
-      assert.ok(view.querySelector('.board-top-right select[aria-label="Board draft team"]'));
       await press(view, "Open conversation");
       assert.equal(onOpenChat.mock.callCount(), 2);
-      await render({ manager: undefined });
     }
-    assert.equal(view.querySelector(".board-top-right"), null);
+    assert.equal(view.querySelectorAll(".board-top select").length, 0, "The status row owns Draft Team");
   });
 }
 

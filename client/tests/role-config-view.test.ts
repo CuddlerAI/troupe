@@ -3,6 +3,7 @@ import test from "node:test";
 import { emptySnapshot } from "../src/domain-state";
 import type { CliProfile, Role, TeamRole } from "../src/generated/contract";
 import { resolveRoleConfigView } from "../src/role-config-view";
+import { repoRoleSyntheticId } from "../src/repo-config";
 import { sessionScenario } from "./session-scenario";
 import { pane } from "./terminal-scenario";
 
@@ -24,7 +25,7 @@ function configScenario() {
   const snapshot = emptySnapshot();
   const worktree = base.updateWorktree({ frozenTeam: {
     roles: [role], cliProfiles: [profile],
-    team: { id: session.teamId, config: { name: "Delivery", roles: [member] } },
+    team: { id: session.teamId, projectId: base.projectId, config: { name: "Delivery", roles: [member] } },
   } });
   snapshot.roles = [role];
   snapshot.managers = [{ id: base.managerId, projectId: base.projectId, config: {
@@ -53,13 +54,41 @@ test("a running task shows its frozen role and model order with live project rul
     { id: "cli:missing", label: "Deleted (cli:missing)" },
   ]);
   assert.deepEqual(view.layers, [
-    { name: "Role instructions", source: "Frozen", text: role.config.instructions },
-    { name: "Team overrides", source: "Frozen", text: "Keep raw logs." },
-    { name: "Project rules", source: "Live · read on pane launch", text: "Today's project rules." },
+    { name: "1 · Global role", source: "Frozen", text: role.config.instructions },
+    { name: "2 · Project rules", source: "Live · read on pane launch", text: "Today's project rules." },
+    { name: "3 · Project role rules", source: "Frozen", text: "Keep raw logs." },
   ]);
-  assert.equal(view.composed, "\n  ## Review changes\nKeep the evidence.\n\nKeep raw logs.\n\nToday's project rules.");
+  assert.equal(view.composed, "\n  ## Review changes\nKeep the evidence.\n\nToday's project rules.\n\nKeep raw logs.");
   assert.deepEqual(view.skills, [{ packId: "pack:delivery", skill: "review" }]);
   assert.equal(view.draftRequest, null);
+});
+
+test("a frozen project-only role skips Layer 1 without reporting a deleted global role", () => {
+  const { snapshot, session, worktree } = configScenario();
+  const synthetic = repoRoleSyntheticId("project:troupe", "review");
+  const projectOnlyRole = { ...role, id: synthetic };
+  const projectOnlyMember = { ...member, roleId: synthetic, overrides: "Project-specific review rules." };
+  worktree.frozenTeam.roles = [projectOnlyRole];
+  worktree.frozenTeam.team.config.roles = [projectOnlyMember];
+  snapshot.roles = [projectOnlyRole];
+  snapshot.projects[0].repoRoles = [{ role: "review", name: "Reviewer", writesCode: false, status: "projectOnly", roleId: null }];
+  const view = resolveRoleConfigView(snapshot, session, worktree, synthetic);
+  assert.ok(view);
+  assert.equal(view.templateStatus, "current");
+  assert.equal(view.layers[0].text, "");
+  assert.deepEqual(view.layers.map(layer => layer.text), ["", "Today's project rules.", "Project-specific review rules."]);
+});
+
+test("running Role config skips blank layers without trimming the frozen instructions or role rules", () => {
+  const { snapshot, session, worktree } = configScenario();
+  snapshot.projects[0].config.rules = " \n\t ";
+  const frozen = { ...member };
+  worktree.frozenTeam.team.config.roles = [frozen];
+  frozen.overrides = "  Keep the indentation.\n";
+  assert.equal(resolveRoleConfigView(snapshot, session, worktree, role.id)?.composed,
+    role.config.instructions + "\n\n  Keep the indentation.\n");
+  frozen.overrides = "   ";
+  assert.equal(resolveRoleConfigView(snapshot, session, worktree, role.id)?.composed, role.config.instructions);
 });
 
 test("role instances retain their own machine, current model and selection mode", () => {
@@ -119,9 +148,9 @@ test("an on-call role outside the team previews live instructions and the manage
   assert.ok(view);
   assert.equal(view.templateStatus, "current");
   assert.deepEqual(view.layers, [
-    { name: "Role instructions", source: "Live template", text: "Inspect incidents." },
-    { name: "Team overrides", source: "Live template", text: "" },
-    { name: "Project rules", source: "Live · read on pane launch", text: "Today's project rules." },
+    { name: "1 · Global role", source: "Live template", text: "Inspect incidents." },
+    { name: "2 · Project rules", source: "Live · read on pane launch", text: "Today's project rules." },
+    { name: "3 · Project role rules", source: "Live template", text: "" },
   ]);
   assert.equal(view.tierSource, "Inherited from Manager on spawn");
   assert.deepEqual(view.tiers, [{ id: "cli:one", label: "machine:primary · current-model · high" }]);
@@ -143,11 +172,25 @@ test("a draft on-call role uses the current team, role and profiles for a projec
   assert.deepEqual(view.tiers, [{ id: "cli:one", label: "machine:primary · live-model · high" }]);
   assert.deepEqual(view.instances, []);
   assert.deepEqual(view.layers, [
-    { name: "Role instructions", source: "Live template", text: "Review live changes." },
-    { name: "Team overrides", source: "Live template", text: "Check live deployments." },
-    { name: "Project rules", source: "Live template", text: "Today's project rules." },
+    { name: "1 · Global role", source: "Live template", text: "Review live changes." },
+    { name: "2 · Project rules", source: "Live template", text: "Today's project rules." },
+    { name: "3 · Project role rules", source: "Live template", text: "Check live deployments." },
   ]);
   assert.deepEqual(view.draftRequest, { teamId: session.teamId, projectId: "project:troupe", roleId: role.id });
+});
+
+test("draft role previews exclude legacy and foreign Teams without changing frozen membership", () => {
+  const { snapshot, session, worktree } = configScenario();
+  snapshot.cliProfiles = [profile];
+  for (const projectId of [null, "project:other"]) {
+    snapshot.teams = [{ ...worktree.frozenTeam.team, projectId }];
+    const view = resolveRoleConfigView(snapshot, session, undefined, role.id);
+    assert.ok(view);
+    assert.equal(view.draftRequest, null);
+    assert.equal(view.effectiveRequest?.teamId, undefined);
+    assert.deepEqual(view.skills, []);
+    assert.equal(resolveRoleConfigView(snapshot, session, worktree, role.id)?.frozen, true);
+  }
 });
 
 test("a missing draft template still exposes the team's layers and authoritative preview request", () => {
@@ -159,7 +202,7 @@ test("a missing draft template still exposes the team's layers and authoritative
   assert.equal(view.name, role.id);
   assert.equal(view.access, null);
   assert.equal(view.templateStatus, "deleted");
-  assert.deepEqual(view.layers.map(layer => layer.text), ["", "Keep raw logs.", "Today's project rules."]);
+  assert.deepEqual(view.layers.map(layer => layer.text), ["", "Today's project rules.", "Keep raw logs."]);
   assert.deepEqual(view.draftRequest, { teamId: session.teamId, projectId: "project:troupe", roleId: role.id });
 });
 

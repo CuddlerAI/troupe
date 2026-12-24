@@ -19,7 +19,13 @@ fn project_board_undo_preserves_the_team_selected_by_an_existing_draft() -> Resu
             "projectId":project_id,"managerId":manager["id"],"roles":[],"expectedRevision":original["revision"]
         }),
     );
-    let private_team = &updated["managers"][0]["config"]["defaultTeamId"];
+    let initial_team = &original["teams"][0];
+    let private_team = &initial_team["id"];
+    assert_eq!(
+        updated["managers"][0]["config"]["defaultTeamId"],
+        *private_team
+    );
+    assert_eq!(updated["teams"][0]["config"]["roles"], json!([]));
     let draft = call(
         &mut client,
         "session.create",
@@ -33,8 +39,8 @@ fn project_board_undo_preserves_the_team_selected_by_an_existing_draft() -> Resu
     );
     assert_eq!(restored["managers"], original["managers"]);
     assert_eq!(
-        call(&mut client, "team.get", json!({"id":private_team}))["config"]["roles"],
-        json!([])
+        call(&mut client, "team.get", json!({"id":private_team})),
+        *initial_team
     );
     let wt = call(
         &mut client,
@@ -42,6 +48,7 @@ fn project_board_undo_preserves_the_team_selected_by_an_existing_draft() -> Resu
         json!({"name":"kept-team","sessionId":draft["id"]}),
     );
     assert!(wt["id"].is_string());
+    assert_eq!(wt["frozenTeam"]["team"], *initial_team);
     Ok(())
 }
 
@@ -122,7 +129,7 @@ fn frozen_role_until_archive(name: &str, writes_code: bool) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"On call","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"On call","roles":[{
             "roleId":role["id"],"count":0,"cliOrder":[profile["id"]],"overrides":"Frozen override","skills":[{"packId":pack["id"],"skill":"check"}]
         }]}}),
     );
@@ -257,14 +264,14 @@ fn prompt_fixture(
     )?;
     let (server, mut c) = control_with(core, extra);
     let manager = setup(&mut c, core, "", json!([]));
-    let team = dormant_rd_team(&mut c);
+    let team = dormant_rd_team(&mut c, &manager["projectId"]);
     let (session, _) = start_on_demand(&mut c, &manager, &team);
     fs::write(core.root().join("prompt"), "")?;
     Ok((server, c, session))
 }
 
-fn dormant_rd_team(c: &mut Client) -> Value {
-    let team = claude_team(c, "role:rd");
+fn dormant_rd_team(c: &mut Client, project_id: &Value) -> Value {
+    let team = claude_team(c, project_id, "role:rd");
     let mut cfg = team["config"].clone();
     cfg["roles"][0]["count"] = json!(0);
     call(c, "team.update", json!({"id":team["id"],"config":cfg}))
@@ -325,7 +332,7 @@ fn invalid_prompt_arguments_leave_dormant_roles_and_git_untouched() -> Result<()
     )?;
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let mut cfg = team["config"].clone();
     cfg["roles"][0]["count"] = json!(0);
     let mut reviewer = cfg["roles"][0].clone();
@@ -490,7 +497,7 @@ fn agy_startup_prompt(wait_for_login: bool) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"On call","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"On call","roles":[{
             "roleId":"role:rd","count":0,"cliOrder":[profile["id"]],"overrides":"","skills":[]
         }]}}),
     );
@@ -671,7 +678,7 @@ fn blocked_reply_to_the_first_send_retries_on_the_same_terminal() -> Result<()> 
     )?;
     let (_proxy, _server, mut c) = control_through_proxy(&core, "reject-first-send");
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = dormant_rd_team(&mut c);
+    let team = dormant_rd_team(&mut c, &manager["projectId"]);
     let (_, wt) = start_on_demand(&mut c, &manager, &team);
     let pane = call(
         &mut c,

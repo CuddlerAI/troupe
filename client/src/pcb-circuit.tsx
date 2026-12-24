@@ -33,7 +33,8 @@ function PixelBot({ chip, event }: { chip: PcbChip; event?: BoardEvent }) {
   const pose = event ? poses[event.kind] : fallback[chip.state] ?? "idle";
   const role = chip.members[0]?.roleName.toLowerCase() ?? "";
   const head = chip.kind !== "role" ? chip.kind : role.includes("review") ? "review" : role.includes("expert") ? "expert" : "rd";
-  const strokes = (paths: Record<string, string>) => Object.entries(paths).map(([color, d]) => <path key={color} stroke={color} d={d} />);
+  const strokes = (paths: Record<string, string>) => Object.entries(paths).map(([part, d]) =>
+    <path key={part} stroke={`var(--pcb-bot-${part})`} d={d} />);
   return <g transform="translate(41 12) scale(3) translate(0 .5)" shapeRendering="crispEdges" fill="none" aria-hidden="true">
     {pose !== "blocked" && strokes(botHeads[head])}
     {botFrames[pose].map((frame, i) => <g key={i} className={i ? "pcb-frame-two" : "pcb-frame-one"}>{strokes(frame)}</g>)}

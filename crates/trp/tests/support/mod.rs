@@ -73,6 +73,7 @@ pub fn start_command_within(root: &Path, command: &mut Command, limit: Duration)
 }
 
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPLORER_MULTI_HOP_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MANAGER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PANE_MOVE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -84,6 +85,7 @@ pub fn reply_timeout(method: &str) -> Duration {
         "session.create"
         | "session.relaunch"
         | "session.resume"
+        | "conversation.editAndResend"
         | "plugin.delete"
         | "project.delete"
         | "plugin.closeLogin"
@@ -98,6 +100,12 @@ pub fn reply_timeout(method: &str) -> Duration {
         | "machine.update"
         | "machine.delete"
         | "skillPack.preview"
+        | "skillPack.previewUpdate"
+        | "skillPack.checkUpdates"
+        | "skills.effective"
+        | "skillConflict.inspect"
+        | "skillConflict.resolve"
+        | "skillConflict.restoreBackup"
         | "skillPack.create"
         | "skillPack.update"
         | "skillPack.pin"
@@ -109,6 +117,7 @@ pub fn reply_timeout(method: &str) -> Duration {
         | "machine.checkHosting"
         | "project.checkHosting" => MANAGER_LAUNCH_TIMEOUT,
         "pane.move" | "cliProfile.switch" => PANE_MOVE_TIMEOUT,
+        "explorer.readFile" | "explorer.resolvePath" => EXPLORER_MULTI_HOP_TIMEOUT,
         _ => RPC_TIMEOUT,
     }
 }

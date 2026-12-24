@@ -23,13 +23,21 @@ pub(super) fn working_team(wt: &Worktree) -> Result<FrozenTeam> {
 }
 
 fn choose(s: &State, wt: &Worktree, id: &RoleId) -> Result<(Role, Option<AddedRole>), Fault> {
+    let session: Session = store::get(&s.store.db, "session", &wt.session_id.0)?;
+    let manager = s.accepted.manager(&session.manager_id.0)?;
     let team = working_team(wt)?;
     if let Some(role) = team.roles.into_iter().find(|r| r.id == *id) {
         return Ok((role, None));
     }
+    if s.accepted
+        .unresolved_repo_role(&manager.project_id.0, &id.0)?
+        .is_some()
+    {
+        return Err(Fault::invalid(
+            "Resolve this repository Role with Create global, Bind existing, or Project only before launching".into(),
+        ));
+    }
     let role = s.accepted.role(&id.0)?;
-    let session: Session = store::get(&s.store.db, "session", &wt.session_id.0)?;
-    let manager = s.accepted.manager(&session.manager_id.0)?;
     let mut profiles = Vec::new();
     for profile in &manager.config.cli_order {
         profiles.push(s.accepted.profile(&profile.0)?);

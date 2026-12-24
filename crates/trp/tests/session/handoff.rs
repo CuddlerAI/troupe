@@ -96,7 +96,7 @@ fn levels_with_task(
     let team = call(
         c,
         "team.create",
-        json!({"config":{"name":"handoff","roles":[{"roleId":role,"count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"handoff","roles":[{"roleId":role,"count":1,
         "cliOrder":ids,"overrides":"","skills":[]}]}}),
     );
     let session = call(
@@ -361,6 +361,296 @@ fn codex_manager_with_snapshot() -> Value {
         {"capture_input":"manager-handoff","through":"</troupe>",
             "snapshot":{"marker":"/handoff-","to":"handoff-at-first-message"}},
         {"state":"working"},{"hook":"SessionStart"},{"await_file":"hold"}])
+}
+
+fn switch_to_codex(core: &HcSession, c: &mut Client, steps: Value) -> Result<Value> {
+    script(
+        core,
+        "claude",
+        json!([{"state":"idle"},{"hook":"SessionStart"},
+            {"state":"blocked","kind":"permission","msg":"Continue?"},{"await_file":"hold"}]),
+        0,
+    )?;
+    script(core, "codex", steps, 0)?;
+    manager_switches(core, c, "blocked")
+}
+
+fn manager_outcome(c: &mut Client, session: &Value) -> Value {
+    wait_for(
+        || call(c, "session.get", json!({"id":session["id"]})),
+        |s| s["managerState"]["kind"] != "switching",
+    )
+}
+
+#[test]
+fn manager_handoff_retries_unsettled_output_on_the_same_terminal() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "observe-unsettled-input");
+    let mut steps = codex_manager_with_snapshot();
+    steps.as_array_mut().unwrap().insert(
+        1,
+        json!({"run":["sh","-c",
+        r#"while [ ! -f "$HOME/quiet" ]; do echo starting; sleep .05; done"#]}),
+    );
+    let session = switch_to_codex(&core, &mut c, steps)?;
+    let addr = capture(&core, "proxy.sock.trace");
+    assert_eq!(add_panes::hc_get(&core, &addr)["status"]["state"], "idle");
+    fs::write(core.root().join("quiet"), "")?;
+    let current = manager_outcome(&mut c, &session);
+    assert_eq!(current["managerTerminal"]["hcTerminalId"], addr);
+    assert!(
+        matches!(
+            current["managerState"]["activity"]["kind"].as_str(),
+            Some("idle" | "working")
+        ),
+        "{current}"
+    );
+    assert_eq!(
+        current["cliSessions"].as_array().unwrap().last().unwrap()["cli"],
+        "codex"
+    );
+    assert!(capture(&core, "manager-handoff").contains("Read the Handoff file"));
+    assert!(handoff_complete(&read_snapshot(
+        &core,
+        "handoff-at-first-message"
+    )?));
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_unsettled_only_until_the_ready_deadline() -> Result<()> {
+    manager_send_deadline("unsettled", "Terminal output did not settle")
+}
+
+#[test]
+fn manager_handoff_retries_blocked_only_until_the_ready_deadline() -> Result<()> {
+    manager_send_deadline("blocked", "Terminal still blocked:")
+}
+
+fn manager_send_deadline(kind: &str, reason: &str) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) =
+        control_through_proxy_with_env(&core, "retry-input", &[("TROUPE_HANDOFF_READY_SECS", "2")]);
+    fs::write(core.root().join("proxy.sock.arm"), kind)?;
+    let session = switch_to_codex(&core, &mut c, codex_manager_with_snapshot())?;
+    let addr = capture(&core, "proxy.sock.trace");
+    let current = manager_outcome(&mut c, &session);
+    let message = &current["managerState"]["activity"]["message"];
+    assert!(
+        message.as_str().is_some_and(|m| m.starts_with(&format!(
+            "New CLI not ready after Handoff: Timed out waiting for the new CLI. {reason}"
+        ))),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read_to_string(core.root().join("proxy.sock.retried"))?,
+        addr
+    );
+    assert!(!core.root().join("manager-handoff").exists());
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_blocked_without_counting_the_unblock_as_a_turn() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    fs::write(core.root().join("proxy.sock.arm"), "blocked")?;
+    let session = switch_to_codex(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"await_file":"proxy.sock.trace"},
+            {"state":"blocked","kind":"auth","msg":"Login"},{"await_file":"proxy.sock.release"},
+            {"state":"idle"},{"capture_input":"manager-handoff"},{"hook":"SessionStart"},{"await_file":"hold"}
+        ]),
+    )?;
+    let addr = capture(&core, "proxy.sock.trace");
+    wait_for(
+        || add_panes::hc_get(&core, &addr),
+        |t| t["status"]["state"] == "blocked",
+    );
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let current = manager_outcome(&mut c, &session);
+    assert_eq!(
+        current["managerState"]["activity"]["message"],
+        "New CLI not ready after Handoff: Did not enter working within 5 seconds of the first message"
+    );
+    assert!(capture(&core, "manager-handoff").contains("Read the Handoff file"));
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_then_checks_the_reported_model() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "reject-first-send");
+    let session = switch_to_codex(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"capture_input":"manager-handoff"},{"state":"working"},
+            {"hook":"SessionStart","fields":{"model":"wrong-model"}},{"await_file":"hold"}
+        ]),
+    )?;
+    let current = manager_outcome(&mut c, &session);
+    assert_eq!(
+        current["managerState"]["activity"]["message"],
+        "New CLI not ready after Handoff: New CLI reported model wrong-model, expected level-codex"
+    );
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_stop_when_the_terminal_exits() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    let session = switch_to_codex(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"await_file":"proxy.sock.trace"}
+        ]),
+    )?;
+    let addr = capture(&core, "proxy.sock.closed");
+    assert_eq!(
+        fs::read_to_string(core.root().join("proxy.sock.checked")).ok(),
+        Some(addr),
+        "Poll the terminal after an unsettled send"
+    );
+    assert!(!core.root().join("proxy.sock.retried").exists());
+    let current = manager_outcome(&mut c, &session);
+    assert_eq!(
+        current["managerState"]["activity"]["message"],
+        "User exited CLI"
+    );
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert!(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM handoffs WHERE owner=?)",
+        [session["id"].as_str()],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_leave_a_finished_send_to_the_exit_watcher() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    fs::write(core.root().join("proxy.sock.arm"), "finished")?;
+    let session = switch_to_codex(
+        &core,
+        &mut c,
+        json!([
+            {"state":"idle"},{"await_file":"exit"}
+        ]),
+    )?;
+    capture(&core, "proxy.sock.closed");
+    let current = call(&mut c, "session.get", json!({"id":session["id"]}));
+    assert_eq!(current["managerState"]["kind"], "switching", "{current}");
+    fs::write(core.root().join("exit"), "")?;
+    let current = manager_outcome(&mut c, &session);
+    assert_eq!(
+        current["managerState"]["activity"]["message"],
+        "User exited CLI"
+    );
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_drop_a_superseded_target() -> Result<()> {
+    for change in [
+        "UPDATE runtime_entities SET value=json_set(value,'$.managerTerminal.hcTerminalId','replacement') WHERE id=?",
+        "UPDATE handoffs SET path='replacement' WHERE owner=?",
+    ] {
+        let core = HcSession::start()?;
+        install(&core)?;
+        let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+        fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+        fs::write(core.root().join("proxy.sock.hold"), "")?;
+        let session = switch_to_codex(&core, &mut c, codex_manager_with_snapshot())?;
+        wait_input_retry_check(&core);
+        let closed = core.root().join("proxy.sock.closed");
+        let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+        assert_eq!(db.execute(change, [session["id"].as_str()])?, 1);
+        fs::write(core.root().join("proxy.sock.release"), "")?;
+        wait_for(|| json!(closed.exists()), |v| v == true);
+        assert!(!core.root().join("proxy.sock.retried").exists());
+        assert!(!core.root().join("manager-handoff").exists());
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs WHERE owner=? AND state='sending')",
+            [session["id"].as_str()],
+            |r| r.get::<_, bool>(0)
+        )?);
+    }
+    Ok(())
+}
+
+#[test]
+fn manager_handoff_retries_an_unsettled_request_for_the_old_managers_note() -> Result<()> {
+    retry_manager_ask(false)
+}
+
+#[test]
+fn manager_handoff_retries_never_send_or_roll_back_a_replacement_ask() -> Result<()> {
+    retry_manager_ask(true)
+}
+
+fn retry_manager_ask(replaced: bool) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    script(
+        &core,
+        "claude",
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},{"state":"working"},
+            {"capture_input":"ask"},{"await_file":"hold"}
+        ]),
+        0,
+    )?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let source = manager_switch_source(&core, &mut c, "working")?;
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    fs::write(core.root().join("proxy.sock.hold"), "")?;
+    c.send("session.nextLevel", json!({"id":source["id"]}));
+    let addr = capture(&core, "proxy.sock.trace");
+    assert_eq!(source["managerTerminal"]["hcTerminalId"], addr);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    let id = source["id"].as_str().unwrap();
+    if replaced {
+        wait_input_retry_check(&core);
+        assert_eq!(
+            db.execute(
+                "UPDATE handoffs SET terminal='replacement' WHERE owner=? AND state='asking'",
+                [id]
+            )?,
+            1
+        );
+    }
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let reply = c.receive();
+    if replaced {
+        assert!(reply["error"].is_object(), "{reply}");
+        assert!(!core.root().join("proxy.sock.retried").exists());
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM handoffs WHERE owner=? AND terminal='replacement' AND state='asking')",
+            [id], |row| row.get::<_,bool>(0))?);
+        return Ok(());
+    }
+    assert_eq!(
+        reply["result"]["managerState"]["kind"], "switching",
+        "{reply}"
+    );
+    assert!(capture(&core, "ask").contains("Handoff note"));
+    assert_eq!(
+        fs::read_to_string(core.root().join("proxy.sock.checked"))?,
+        addr
+    );
+    Ok(())
 }
 
 #[test]
@@ -2213,6 +2503,198 @@ fn agy_startup_auth_handoff_confirms_against_the_idle_status() -> Result<()> {
         baseline, idle["status_ms"],
         "Handoff must sample the unblocked Terminal before sending"
     );
+    Ok(())
+}
+
+#[test]
+fn role_handoff_exits_during_first_send_after_startup() -> Result<()> {
+    role_exits_during_first_send(true)
+}
+
+#[test]
+fn role_launch_exits_during_first_send_before_startup_ends() -> Result<()> {
+    role_exits_during_first_send(false)
+}
+
+fn role_exits_during_first_send(handoff: bool) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let watch_secs = if cfg!(feature = "test-support") {
+        2
+    } else {
+        30
+    };
+    let mut steps = vec![
+        json!({"state":"idle"}),
+        json!({"await_file":"proxy.sock.trace"}),
+    ];
+    if handoff {
+        blocked_old_claude(&core, json!([]))?;
+        steps.push(json!({"run":["sleep",(watch_secs + 1).to_string()]}));
+    }
+    script(&core, "agy", json!(steps), 0)?;
+    let (_proxy, _server, mut c) =
+        control_through_proxy_with_env(&core, "hold-role-send", SHORT_STARTUP_WATCH);
+    let arm = core.root().join("proxy.sock.arm");
+    if handoff {
+        levels(
+            &core,
+            &mut c,
+            "role:reviewer",
+            &[("claude", "level-claude"), ("agy", "level-agy")],
+        )?;
+        let pane = blocked_pane(&core, &mut c, "permission");
+        fs::write(arm, "")?;
+        let switching = call(&mut c, "pane.nextLevel", json!({"id":pane["id"]}));
+        assert_eq!(switching["state"]["kind"], "switching");
+    } else {
+        fs::write(arm, "")?;
+        levels(&core, &mut c, "role:reviewer", &[("agy", "level-agy")])?;
+    }
+    let addr = capture(&core, "proxy.sock.trace");
+    wait_until("Role exit watcher to consume the clean exit", || {
+        fs::read_to_string(core.root().join("proxy.sock.consumed")).is_ok_and(|s| s == addr)
+    });
+    let terminal = add_panes::hc_get(&core, &addr);
+    assert_eq!(terminal["exit_code"], 0);
+    let pane = &call(&mut c, "pane.list", json!({}))[0];
+    assert_eq!(pane["terminal"]["hcTerminalId"], addr);
+    let id = &pane["id"];
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    wait_delivery_in(&db, id, ROLE_LAUNCH_TIMEOUT, &["sending"]);
+    if handoff {
+        assert!(
+            terminal["finished_ms"].as_u64().unwrap()
+                > terminal["created_ms"].as_u64().unwrap() + watch_secs * 1000
+        );
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs WHERE owner=? AND state='ready')",
+            [id.as_str()],
+            |row| row.get::<_, bool>(0)
+        )?);
+    }
+    db.execute_batch(
+        "CREATE TABLE first_send_result(delivery TEXT);
+         CREATE TRIGGER trace_first_send AFTER UPDATE OF delivery ON pane_launches
+         WHEN OLD.delivery='sending' BEGIN INSERT INTO first_send_result VALUES(NEW.delivery); END;",
+    )?;
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    wait_delivery_in(&db, id, ROLE_LAUNCH_TIMEOUT, &["complete", "failed"]);
+    let current = call(&mut c, "pane.get", json!({"id":id}));
+    assert_eq!(current["state"]["kind"], "known");
+    let activity = &current["state"]["activity"];
+    assert_eq!(
+        activity["kind"], "blocked",
+        "Handle terminal.send: finished even when the Role exit watcher has stopped"
+    );
+    assert_eq!(
+        activity["message"],
+        "Role CLI launch failed: hc terminal.send: finished"
+    );
+    assert_eq!(activity["actions"], json!(["relaunch", "nextLevel"]));
+    let after_send: String =
+        db.query_row("SELECT delivery FROM first_send_result", [], |r| r.get(0))?;
+    assert_eq!(
+        after_send, "pending",
+        "Reset the rejected first send before running launch failure handling"
+    );
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM handoffs WHERE owner=?)",
+            [id.as_str()],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "Remove the failed Handoff for this launch"
+    );
+    Ok(())
+}
+
+#[test]
+fn role_handoff_stops_polling_a_replaced_generation() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    blocked_old_claude(&core, json!([]))?;
+    script(
+        &core,
+        "agy",
+        json!([{"state":"idle"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    levels(
+        &core,
+        &mut c,
+        "role:reviewer",
+        &[("claude", "level-claude"), ("agy", "level-agy")],
+    )?;
+    let pane = blocked_pane(&core, &mut c, "permission");
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    fs::write(core.root().join("proxy.sock.hold"), "")?;
+    call(&mut c, "pane.nextLevel", json!({"id":pane["id"]}));
+    wait_input_retry_check(&core);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE pane_launches SET launch_generation=launch_generation+1 WHERE pane=?",
+            [pane["id"].as_str()]
+        )?,
+        1
+    );
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    assert_eq!(
+        capture(&core, "proxy.sock.closed"),
+        capture(&core, "proxy.sock.checked")
+    );
+    assert!(!core.root().join("proxy.sock.retried").exists());
+    assert!(
+        !core.root().join("proxy.sock.polled-again").exists(),
+        "Check the launch generation before polling the old terminal again"
+    );
+    Ok(())
+}
+
+#[test]
+fn role_handoff_retries_with_the_unblocked_status_as_its_saved_baseline() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    blocked_old_claude(&core, json!([]))?;
+    script(
+        &core,
+        "agy",
+        json!([
+            {"state":"idle"},{"await_file":"proxy.sock.trace"},
+            {"state":"blocked","kind":"auth","msg":"Login"},{"await_file":"proxy.sock.release"},
+            {"state":"idle"},{"capture_input":"next-input"},{"await_file":"hold"}
+        ]),
+        0,
+    )?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    levels(
+        &core,
+        &mut c,
+        "role:reviewer",
+        &[("claude", "level-claude"), ("agy", "level-agy")],
+    )?;
+    let pane = blocked_pane(&core, &mut c, "permission");
+    fs::write(core.root().join("proxy.sock.arm"), "blocked")?;
+    call(&mut c, "pane.nextLevel", json!({"id":pane["id"]}));
+    let addr = capture(&core, "proxy.sock.trace");
+    wait_for(
+        || add_panes::hc_get(&core, &addr),
+        |t| t["status"]["state"] == "blocked",
+    );
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    assert!(capture(&core, "next-input").contains("Read the Handoff file"));
+    let idle = add_panes::hc_get(&core, &addr);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    let baseline = wait_for(
+        || {
+            json!(db.query_row("SELECT first_status_ms FROM pane_launches WHERE pane=? AND delivery='checking'",
+            [pane["id"].as_str()], |row| row.get::<_, u64>(0)).ok())
+        },
+        Value::is_number,
+    );
+    assert_eq!(baseline, idle["status_ms"]);
     Ok(())
 }
 

@@ -1,3 +1,5 @@
+import type { BrowserPreferenceApi, OpenResult } from "./browser-preference-api";
+import type { AppearanceApi } from "./appearance-api";
 import { browserOpenOptions, type BrowserApi, type BrowserShortcut, type BrowserSnapshot } from "./browser-api";
 import type { ControlDiagnosticKind, ControlApi } from "./control-profiles";
 import { externalClickAction } from "./external-link";
@@ -69,12 +71,23 @@ const control: ControlApi = {
   interactiveLogin: loginChannel("controlLogin"),
 };
 
+const linkFailures = new Set<(result: OpenResult) => void>();
+
+async function openExternal(channel: string, ...args: string[]): Promise<OpenResult> {
+  const result: OpenResult = await ipcRenderer.invoke(channel, ...args).catch(() =>
+    ({ ok: false, usedFallback: false, error: "Unable to open this link." }));
+  if (result && (!result.ok || result.usedFallback)) {
+    for (const listener of linkFailures) listener(result);
+  }
+  return result;
+}
+
 document.addEventListener("click", event => {
-  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  if (event.defaultPrevented || !event.isTrusted || !(event.target instanceof Element)) return;
   const action = externalClickAction(event.target);
   if (!action) return;
   event.preventDefault();
-  ipcRenderer.send(action.channel, action.href);
+  void openExternal(action.channel, action.href);
 });
 
 function installerAction(channel: string, options?: { targetTag?: string }) {
@@ -82,6 +95,27 @@ function installerAction(channel: string, options?: { targetTag?: string }) {
 }
 
 contextBridge.exposeInMainWorld("troupe", {
+  browserPreference: {
+    read: () => ipcRenderer.sendSync("browserPreference:read"),
+    save: value => ipcRenderer.sendSync("browserPreference:save", value),
+    checkPath: path => ipcRenderer.sendSync("browserPreference:checkPath", path),
+    rescan: () => ipcRenderer.invoke("browserPreference:rescan"),
+    pickCustomApp: () => ipcRenderer.invoke("browserPreference:pickCustomApp"),
+    openExternal: url => openExternal("markdown:openExternal", url),
+    onOpenFailure(listener) {
+      linkFailures.add(listener);
+      return () => { linkFailures.delete(listener); };
+    },
+  } satisfies BrowserPreferenceApi,
+  appearance: {
+    read: () => ipcRenderer.sendSync("appearance:read"),
+    save: value => ipcRenderer.sendSync("appearance:save", value),
+    onChange(listener) {
+      const receive = () => listener();
+      ipcRenderer.on("appearance:changed", receive);
+      return () => { ipcRenderer.off("appearance:changed", receive); };
+    },
+  } satisfies AppearanceApi,
   onPower(listener: (event: PowerEvent) => void) {
     const receive = (_event: Electron.IpcRendererEvent, event: PowerEvent) => listener(event);
     ipcRenderer.on("control:power", receive);
@@ -133,7 +167,7 @@ contextBridge.exposeInMainWorld("troupe", {
     reload: (scope, tabId) => ipcRenderer.invoke("browser:reload", scope, tabId),
     stop: (scope, tabId) => ipcRenderer.invoke("browser:stop", scope, tabId),
     clearSession: scope => ipcRenderer.invoke("browser:clearSession", scope),
-    openExternal: (scope, tabId) => ipcRenderer.invoke("browser:openExternal", scope, tabId),
+    openExternal: async (scope, tabId) => { await openExternal("browser:openExternal", scope, tabId); },
     toggleDevTools: (scope, tabId) => ipcRenderer.invoke("browser:toggleDevTools", scope, tabId),
     onFocusAddress(listener) {
       const focus = () => listener();

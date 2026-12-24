@@ -4,11 +4,7 @@ const ALLOWED: &[(&str, usize)] = &[
     ("trp/build.rs", 1),
     ("trp/src/prepare.rs", 2),
     ("trp/src/skill_pack.rs", 1),
-    ("trp/src/control/org_publish.rs", 1),
-    ("trp/tests/org_publish.rs", 1),
     ("trp/tests/support/git.rs", 1),
-    ("trp/tests/org_registries.rs", 1),
-    ("trp/tests/org_import.rs", 1),
     ("trp/tests/skills.rs", 1),
     ("trp/tests/session.rs", 1),
 ];

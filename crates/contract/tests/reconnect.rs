@@ -32,8 +32,9 @@ fn expired_cursor_can_replace_all_collections_at_one_watermark() {
         "mode": "snapshot", "latest": "42",
         "snapshot": {
             "projects": [], "projectTerminals": [], "managers": [], "sessions": [], "worktrees": [], "panes": [],
-            "machines": [], "teams": [], "roles": [], "cliProfiles": [], "skillPacks": [],
-            "machineProfiles": [], "plugins": [], "orgRegistries": [], "unrecognizedTerminals": [], "archives": []
+            "machines": [], "teams": [], "roles": [], "cliProfiles": [], "skillPacks": [], "skillPackImports": [],
+            "machineProfiles": [], "plugins": [], "unrecognizedTerminals": [], "archives": [],
+            "builtInGuides": []
         }
     });
     let mut legacy = wire.clone();
@@ -41,6 +42,14 @@ fn expired_cursor_can_replace_all_collections_at_one_watermark() {
         .as_object_mut()
         .unwrap()
         .remove("projectTerminals");
+    legacy["snapshot"]
+        .as_object_mut()
+        .unwrap()
+        .remove("skillPackImports");
+    legacy["snapshot"]
+        .as_object_mut()
+        .unwrap()
+        .remove("builtInGuides");
     let restored: ResumeResult = serde_json::from_value(legacy).unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap(), wire);
     let decoded: ResumeResult = serde_json::from_value(wire.clone()).unwrap();

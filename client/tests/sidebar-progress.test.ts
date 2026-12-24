@@ -4,7 +4,8 @@ import { emptySnapshot } from "../src/domain-state";
 import type { Activity, DeliveryBranch, Manager, Pane } from "../src/generated/contract";
 import {
   isDraftTask, loadSidebarGrouping, primaryDeliveryPr, projectMonogram, projectProgressSummary,
-  saveSidebarGrouping, SIDEBAR_GROUPING_KEY, taskProgressKind, workspaceProgressSummary,
+  saveSidebarGrouping, SIDEBAR_GROUPING_KEY, sortWaitingTasks, taskBlockedBadge, taskProgressKind,
+  taskSidebarLane, workspaceProgressSummary, type SidebarTaskStatus,
 } from "../src/sidebar-progress";
 import { sessionScenario } from "./session-scenario";
 import { pane } from "./terminal-scenario";
@@ -167,14 +168,14 @@ function projectTasks() {
 test("Project progress counts all Managers and open PRs, skips archived Sessions and ignores closed Panes", () => {
   const { snapshot, project } = projectTasks();
   assert.deepEqual(projectProgressSummary(snapshot, project),
-    { total: 3, blocked: 1, working: 0, done: 0, idle: 2, openPrs: 2, donePercent: 0 });
+    { total: 3, wait: 3, blocked: 1, working: 0, done: 0, idle: 2, openPrs: 2, donePercent: 0 });
   snapshot.worktrees[1].archiveProgress = { status: "running", step: "cleanup" };
   assert.deepEqual(projectProgressSummary(snapshot, project),
-    { total: 3, blocked: 0, working: 1, done: 0, idle: 2, openPrs: 2, donePercent: 0 });
+    { total: 3, wait: 2, blocked: 0, working: 1, done: 0, idle: 2, openPrs: 2, donePercent: 0 });
   snapshot.worktrees[1].archiveProgress = { status: "notStarted" };
   assert.deepEqual(projectProgressSummary(snapshot, project),
-    { total: 3, blocked: 0, working: 0, done: 1, idle: 2, openPrs: 2, donePercent: 33 });
-  const empty = { total: 0, blocked: 0, working: 0, done: 0, idle: 0, openPrs: 0, donePercent: 0 };
+    { total: 3, wait: 2, blocked: 0, working: 0, done: 1, idle: 2, openPrs: 2, donePercent: 33 });
+  const empty = { total: 0, wait: 0, blocked: 0, working: 0, done: 0, idle: 0, openPrs: 0, donePercent: 0 };
   assert.deepEqual(projectProgressSummary(snapshot, { ...project, closed: true }), empty);
   assert.deepEqual(projectProgressSummary(snapshot, { id: "project:empty" }), empty);
 });
@@ -194,11 +195,80 @@ test("global progress uses task totals, excludes closed Projects and respects Se
     { ...worktree, id: "wt:stale", sessionId: "session:other", activity: blocked, deliveryBranches: [github] },
     { ...worktree, id: "wt:closed", sessionId: "session:closed", activity: blocked, deliveryBranches: [github] });
   snapshot.panes.push({ ...knownPane({ kind: "working" }), worktreeId: writing.worktreeId, sessionId: writing.id });
-  assert.deepEqual(workspaceProgressSummary(snapshot, [project, docs, old]),
-    { total: 5, blocked: 1, working: 1, done: 1, idle: 2, openPrs: 3, donePercent: 20 });
-  assert.deepEqual(workspaceProgressSummary(snapshot, [docs]),
-    { total: 2, blocked: 0, working: 1, done: 1, idle: 0, openPrs: 1, donePercent: 50 });
+  const all = workspaceProgressSummary(snapshot, [project, docs, old]);
+  assert.deepEqual(all, { total: 5, wait: 3, blocked: 1, working: 1, done: 1, idle: 2, openPrs: 3, donePercent: 20 });
+  assert.equal(all.wait, all.blocked + all.idle);
+  assert.equal(all.wait + all.working + all.done, all.total);
+  const docsOnly = workspaceProgressSummary(snapshot, [docs]);
+  assert.deepEqual(docsOnly, { total: 2, wait: 0, blocked: 0, working: 1, done: 1, idle: 0, openPrs: 1, donePercent: 50 });
+  assert.equal(docsOnly.wait + docsOnly.working + docsOnly.done, docsOnly.total);
   assert.equal(workspaceProgressSummary(snapshot, []).donePercent, 0);
+});
+
+test("taskSidebarLane maps blocked and idle to wait while preserving working and done", () => {
+  assert.equal(taskSidebarLane("blocked"), "wait");
+  assert.equal(taskSidebarLane("idle"), "wait");
+  assert.equal(taskSidebarLane("working"), "working");
+  assert.equal(taskSidebarLane("done"), "done");
+});
+
+test("sortWaitingTasks stably pins blocked tasks before idle tasks without mutating input", () => {
+  const input: { id: string; kind: SidebarTaskStatus }[] = [
+    { id: "idle-1", kind: "idle" },
+    { id: "blocked-1", kind: "blocked" },
+    { id: "idle-2", kind: "idle" },
+    { id: "blocked-2", kind: "blocked" },
+    { id: "idle-3", kind: "idle" },
+  ];
+  const sorted = sortWaitingTasks(input);
+  assert.deepEqual(sorted.map(item => item.id), ["blocked-1", "blocked-2", "idle-1", "idle-2", "idle-3"]);
+  assert.deepEqual(input.map(item => item.id), ["idle-1", "blocked-1", "idle-2", "blocked-2", "idle-3"]);
+  assert.deepEqual(sortWaitingTasks([]), []);
+});
+
+test("taskBlockedBadge maps archive and all four blocked reasons in priority order", () => {
+  const { session, worktree } = activeTask();
+  const reasonActivity = (reason: "permission" | "auth" | "error" | "question"): Activity => ({
+    kind: "blocked", reason, message: "Blocked", actions: [],
+  });
+  const blockedManager = { ...session, managerState: { kind: "known" as const, activity: reasonActivity("question") } };
+  const blockedWorktree = { ...worktree, activity: reasonActivity("auth") };
+  const errorPane = knownPane(reasonActivity("error"), "pane:err");
+  const permPane = knownPane(reasonActivity("permission"), "pane:perm");
+  const offlineBlockedPane: Pane = {
+    ...pane("pane:off", "off", null),
+    state: { kind: "unknown", reason: "offline", lastKnown: reasonActivity("error"), lastLines: [] },
+  };
+  const pausedWorktree = {
+    ...blockedWorktree,
+    archiveProgress: { status: "blocked" as const, step: "preflight" as const, reason: "Offline" },
+  };
+
+  assert.deepEqual(taskBlockedBadge(blockedManager, pausedWorktree, [errorPane, permPane]), { label: "Archive", tone: "amber" });
+  assert.deepEqual(taskBlockedBadge(blockedManager, blockedWorktree, [knownPane({ kind: "working" }), offlineBlockedPane, errorPane, permPane]),
+    { label: "Error", tone: "red" });
+  assert.deepEqual(taskBlockedBadge(blockedManager, blockedWorktree, [permPane, errorPane]),
+    { label: "Permission", tone: "amber" });
+  assert.deepEqual(taskBlockedBadge(blockedManager, blockedWorktree, [knownPane({ kind: "done" })]),
+    { label: "Sign in", tone: "amber" });
+  assert.deepEqual(taskBlockedBadge(blockedManager, worktree, [knownPane({ kind: "idle" })]),
+    { label: "Question", tone: "amber" });
+
+  for (const [reason, expected] of [
+    ["permission", { label: "Permission", tone: "amber" }],
+    ["auth", { label: "Sign in", tone: "amber" }],
+    ["error", { label: "Error", tone: "red" }],
+    ["question", { label: "Question", tone: "amber" }],
+  ] as const) {
+    assert.deepEqual(taskBlockedBadge(session, worktree, [knownPane(reasonActivity(reason))]), expected, "pane " + reason);
+    assert.deepEqual(taskBlockedBadge(session, { ...worktree, activity: reasonActivity(reason) }, []), expected, "worktree " + reason);
+    assert.deepEqual(taskBlockedBadge({ ...session, managerState: { kind: "known", activity: reasonActivity(reason) } }, undefined, []),
+      expected, "manager " + reason);
+  }
+
+  const offlineManager = { ...session, managerState: { kind: "unknown" as const, reason: "offline" as const, lastKnown: blocked, lastLines: [] } };
+  assert.equal(taskBlockedBadge(offlineManager, worktree, [offlineBlockedPane, knownPane({ kind: "working" })]), null);
+  assert.equal(taskBlockedBadge(session, undefined, []), null);
 });
 
 test("Project monograms split Latin words and keep up to two characters for single words and supplementary Unicode letters", () => {

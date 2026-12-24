@@ -3,7 +3,6 @@
   "client/src/attachment-preview.tsx": 2,
   "client/src/board-activity.tsx": 1,
   "client/src/browser-split-pane.tsx": 7,
-  "client/src/catch-up-bar.tsx": 1,
   "client/src/composer-completion.tsx": 3,
   "client/src/composer-context-usage.tsx": 4,
   "client/src/composer-file-search.ts": 1,
@@ -30,10 +29,9 @@
   "client/src/machines-models.tsx": 3,
   "client/src/modal-dialog.tsx": 1,
   "client/src/model-spec.tsx": 3,
-  "client/src/org-share.tsx": 1,
   "client/src/pane-resize.tsx": 3,
   "client/src/pcb-circuit.tsx": 1,
-  "client/src/plugins.tsx": 3,
+  "client/src/plugins.tsx": 2,
   "client/src/preparation-failure.tsx": 1,
   "client/src/project-task-modals.tsx": 1,
   "client/src/right-split.tsx": 3,
@@ -42,7 +40,6 @@
   "client/src/sidebar-toggle.tsx": 1,
   "client/src/task-board-view.tsx": 1,
   "client/src/terminal-view.tsx": 7,
-  "client/src/use-catch-up.ts": 1,
   "client/src/widget-chart.tsx": 1,
   "client/src/workspace-sidebar.tsx": 1
 }

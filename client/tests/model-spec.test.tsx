@@ -9,7 +9,7 @@ import type { CliProfile, Machine } from "../src/generated/contract";
 import { buildModelOptions, formatModelOptionText, ModelCombobox, profileToOption, ProfileModelSpec } from "../src/model-spec";
 import { ProfileSwitcher } from "../src/profile-switcher";
 import { FakeControl } from "./fake-control";
-import { click, fill } from "./org-dom";
+import { click, fill } from "./dom";
 
 const tiered: CliProfile = { id: "profile:1", config: {
   cli: "agy", model: "gemini-4-neon-xhigh", machineId: "machine:worker", name: "Primary", flags: [],

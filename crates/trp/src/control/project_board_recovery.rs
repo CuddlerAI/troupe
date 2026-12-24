@@ -23,6 +23,9 @@ struct Journal {
 }
 
 fn target(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative == Path::new(crate::config::MIGRATION_MARKER) {
+        return checked_file(root.join(relative));
+    }
     let mut parts = relative.components();
     let (Some(Component::Normal(directory)), Some(Component::Normal(_)), None) =
         (parts.next(), parts.next(), parts.next())
@@ -35,8 +38,10 @@ fn target(root: &Path, relative: &Path) -> Result<PathBuf> {
                 directory.to_str(),
                 relative.extension().and_then(|s| s.to_str())
             ),
-            (Some("project-boards" | "teams"), Some("json"))
-                | (Some("projects" | "managers"), Some("md"))
+            (
+                Some("project-boards" | "teams" | ".retired-team-templates"),
+                Some("json")
+            ) | (Some("projects" | "managers"), Some("md"))
         ),
         "Unexpected Project board recovery file {}",
         relative.display()
@@ -47,7 +52,10 @@ fn target(root: &Path, relative: &Path) -> Result<PathBuf> {
         "Invalid configuration directory {}",
         parent.display()
     );
-    let path = root.join(relative);
+    checked_file(root.join(relative))
+}
+
+fn checked_file(path: PathBuf) -> Result<PathBuf> {
     match fs::symlink_metadata(&path) {
         Ok(metadata) => ensure!(
             metadata.is_file(),
@@ -105,7 +113,7 @@ impl Journal {
     }
 }
 
-pub(super) fn recover(data: &Path, config: &Path) -> Result<()> {
+pub(crate) fn recover(data: &Path, config: &Path) -> Result<()> {
     let path = data.join(JOURNAL);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -135,7 +143,21 @@ pub(super) fn commit(
     paths: Vec<PathBuf>,
     write: impl FnOnce() -> Result<(), Fault>,
 ) -> Result<i64, Fault> {
-    crate::runtime_store::event(&tx, event)?;
+    commit_config(data, config, tx, std::slice::from_ref(event), paths, write)
+}
+
+pub(crate) fn commit_config(
+    data: &Path,
+    config: &Path,
+    tx: Transaction<'_>,
+    events: &[Event],
+    paths: Vec<PathBuf>,
+    write: impl FnOnce() -> Result<(), Fault>,
+) -> Result<i64, Fault> {
+    for event in events {
+        crate::runtime_store::event(&tx, event)?;
+    }
+    let event = events.last().context("Missing configuration event")?;
     let sequence = crate::db::latest_from(&tx)?;
     let journal = Journal::prepare(data, config, sequence, event, paths)?;
     let result = write().and_then(|()| tx.commit().map_err(Fault::from));

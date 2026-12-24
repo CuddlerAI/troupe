@@ -98,6 +98,120 @@ fn github_ci_excludes_cancelled_from_rate_duration_and_failure_streak() {
     }
 }
 
+#[test]
+fn github_ci_summarizes_only_passes_and_keeps_run_details_in_both_orders() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    github(dir);
+    let mut runs = vec![
+        gh_run(9, "success", 18),
+        gh_run(8, "failure", 0),
+        gh_run(7, "cancelled", 59),
+        gh_run(6, "success", 14),
+        gh_run(5, "", 10),
+        gh_run(4, "success", 10),
+        gh_run(3, "failure", 55),
+        gh_run(2, "success", 6),
+        gh_run(1, "failure", 0),
+    ];
+    runs[0]["createdAt"] = json!("2026-01-01T23:56:00Z");
+    runs[0]["headBranch"] = json!("rd/feature");
+    runs[1]["createdAt"] = json!("2026-01-01T23:05:00Z");
+    runs[1]["updatedAt"] = json!("2026-01-02T00:00:30Z");
+    runs[3]["createdAt"] = json!("2026-01-01T23:58:00Z");
+    runs[5]["createdAt"] = json!("2026-01-02T00:00:05Z");
+    write(dir, "runs.json", json!(runs));
+    let result = collect(dir, "github.com", json!({}), false);
+    let ci = &result["widgets"][CI];
+    assert_eq!(ci["badge"], "4/7 passed");
+    assert_eq!(ci["kpi"]["label"], "Pass rate");
+    assert_eq!(ci["kpi"]["headline"], "57.1%");
+    assert_eq!(ci["kpi"]["secondaryLabel"], "Exec med");
+    assert_eq!(ci["kpi"]["secondaryHeadline"], "12.0m");
+    assert_eq!(ci["kpi"]["secondarySub"], "P90 14.0m · queue avg 2.0m");
+    for term in ["12.0m", "P90 14.0m", "queue avg 2.0m", "2 queued"] {
+        assert!(ci["note"].as_str().unwrap().contains(term));
+    }
+    assert_eq!(ci["series"]["unit"], "minutes");
+    assert_eq!(ci["series"]["stackLabel"], "Queue");
+    let points = ci["series"]["points"].as_array().unwrap();
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| p["x"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "6", "8", "9"]
+    );
+    assert!(points[1].get("stack").is_none());
+    assert_eq!(points[3]["stack"], 0.0);
+    assert_eq!(points[5]["y"], 0.5);
+    assert_eq!(points[5]["tone"], "error");
+    assert_eq!(points[5]["stack"], 55.0);
+    assert!(points[5]["detail"].as_str().unwrap().contains("Failed"));
+    assert_eq!(points[6]["tone"], "ok");
+    for term in [
+        "9",
+        "Passed",
+        "rd/feature",
+        "Exec 18.0m",
+        "Queue 4.0m",
+        "Total 22.0m",
+    ] {
+        assert!(points[6]["detail"].as_str().unwrap().contains(term));
+    }
+    assert_eq!(
+        ci["table"]["columns"],
+        json!(["Run", "Result", "Exec", "Queue", "Total"])
+    );
+    assert_eq!(
+        ci["table"]["rows"][0],
+        json!(["9", "Passed", "18.0m", "4.0m", "22.0m"])
+    );
+    assert_eq!(
+        ci["table"]["rows"][1],
+        json!(["8", "Failed", "0.5m", "55.0m", "55.5m"])
+    );
+    let calls = fs::read_to_string(dir.join("hosting-calls")).unwrap();
+    let lists: Vec<_> = calls.lines().filter(|l| l.starts_with("run ")).collect();
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].contains("--event pull_request --limit 30 --json databaseId,conclusion,createdAt,startedAt,updatedAt,headBranch"));
+}
+
+#[test]
+fn github_ci_omits_missing_waits_and_handles_no_passes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    github(dir);
+    write(
+        dir,
+        "runs.json",
+        json!([gh_run(2, "success", 11), gh_run(1, "failure", 1)]),
+    );
+    let result = collect(dir, "github.com", json!({}), false);
+    let ci = &result["widgets"][CI];
+    assert_eq!(ci["kpi"]["secondarySub"], "P90 11.0m");
+    assert!(
+        !ci["note"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("queue")
+    );
+    assert!(ci["series"].get("stackLabel").is_none());
+    assert!(ci["series"]["points"][0].get("stack").is_none());
+    assert_eq!(
+        ci["table"]["rows"][0],
+        json!(["2", "Passed", "11.0m", "—", "—"])
+    );
+    write(dir, "runs.json", json!([gh_run(1, "failure", 1)]));
+    let result = collect(dir, "github.com", json!({}), false);
+    let ci = &result["widgets"][CI];
+    assert_eq!(ci["kpi"]["headline"], "0.0%");
+    assert_eq!(ci["kpi"]["sub"], "No passed runs");
+    assert!(ci["kpi"].get("secondaryHeadline").is_none());
+    assert_eq!(ci["series"]["points"][0]["tone"], "error");
+}
+
 fn gh_pr(number: u64, decision: &str, day: u8) -> Value {
     let merged = format!("2026-01-{day:02}T12:00:00Z");
     json!({"number":number, "createdAt":format!("2026-01-{day:02}T00:00:00Z"),"mergedAt":merged,"updatedAt":merged,"reviewDecision":decision})
@@ -354,6 +468,56 @@ fn gitlab_reads_nested_project_approvals_comment_fallback_and_pipeline_durations
 }
 
 #[test]
+fn gitlab_ci_uses_reported_wait_then_timestamps_without_extra_queries() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    fake::install(dir, "glab").unwrap();
+    write(dir, "merged.json", json!([]));
+    write(
+        dir,
+        "runs.json",
+        json!([
+            {"id":6,"status":"success","duration":840,"queued_duration":90,
+             "created_at":"2026-01-01T00:00:00Z","started_at":"2026-01-01T00:20:00Z","ref":"feature"},
+            {"id":5,"status":"success","created_at":"2026-01-01T00:00:00Z","ref":"listed"},
+            {"id":4,"status":"success","duration":360,"queued_duration":-5},
+            {"id":3,"status":"success","duration":120,"queued_duration":0},
+            {"id":2,"status":"failed","duration":30,"queued_duration":3600},
+            {"id":1,"status":"canceled","duration":120}
+        ]),
+    );
+    write(
+        dir,
+        "run-5.json",
+        json!({"id":5,"status":"success","duration":480,
+        "queued_duration":null,"started_at":"2026-01-01T00:02:30Z"}),
+    );
+    let result = collect(dir, "gitlab.example.org", json!({}), false);
+    let ci = &result["widgets"][CI];
+    assert_eq!(ci["badge"], "4/5 passed");
+    assert_eq!(ci["kpi"]["secondaryHeadline"], "7.0m");
+    assert_eq!(ci["kpi"]["secondarySub"], "P90 8.0m · queue avg 1.0m");
+    assert_eq!(
+        ci["table"]["rows"][1],
+        json!(["5", "Passed", "8.0m", "2.5m", "10.5m"])
+    );
+    let points = &ci["series"]["points"];
+    assert_eq!(points[0]["stack"], 60.0);
+    assert_eq!(points[2]["stack"], 0.0);
+    assert!(points[3]["detail"].as_str().unwrap().contains("listed"));
+    assert!(points[4]["detail"].as_str().unwrap().contains("feature"));
+    assert_eq!(points[4]["stack"], 1.5);
+    let calls = fs::read_to_string(dir.join("hosting-calls")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.contains("/pipelines/"))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn gitlab_counts_finished_pipelines_when_duration_is_missing() {
     let fixture = tempfile::tempdir().unwrap();
     let dir = fixture.path();
@@ -376,12 +540,23 @@ fn gitlab_counts_finished_pipelines_when_duration_is_missing() {
     );
     assert_eq!(ci["status"], "error");
     assert_eq!(ci["kpi"]["sub"], "2.0 min median duration");
-    assert_eq!(ci["table"]["rows"][0], json!(["15", "Failed", "—"]));
-    assert_eq!(ci["series"]["points"], json!([{"x":"13","y":2.0}]));
+    assert_eq!(
+        ci["table"]["rows"][0],
+        json!(["15", "Failed", "—", "—", "—"])
+    );
+    let points = ci["series"]["points"].as_array().unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0]["x"], "13");
+    assert_eq!(points[0]["y"], 2.0);
+    assert_eq!(points[2]["tone"], "error");
+    assert!(points[2]["detail"].as_str().unwrap().contains("Exec —"));
     write(dir, "runs.json", json!([failed]));
     let untimed = collect(dir, "gitlab.example.org", json!({}), false);
     assert_eq!(untimed["widgets"][CI]["kpi"]["headline"], "0.0%");
-    assert_eq!(untimed["widgets"][CI]["kpi"]["sub"], "No duration reported");
+    assert_eq!(untimed["widgets"][CI]["kpi"]["sub"], "No passed runs");
+    write(dir, "runs.json", json!([{"id":14,"status":"success"}]));
+    let passed = collect(dir, "gitlab.example.org", json!({}), false);
+    assert_eq!(passed["widgets"][CI]["kpi"]["sub"], "No duration reported");
 }
 
 #[test]

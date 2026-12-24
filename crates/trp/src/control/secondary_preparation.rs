@@ -34,7 +34,8 @@ pub(in crate::control::sessions) async fn prepare_secondary(
             Some((_, true)) => return Ok(()),
             Some((raw, false)) => serde_json::from_str(&raw)?,
             None => {
-                let (prepare, cleanup) = project.config.commands_for_machine(machine);
+                let (prepare, cleanup) = crate::control::repo_config::commands(project, machine)
+                    .map_err(|e| anyhow::anyhow!(e.message))?;
                 let mut plan = plan.clone();
                 plan.command = command_text(prepare);
                 plan.cleanup = command_text(cleanup);

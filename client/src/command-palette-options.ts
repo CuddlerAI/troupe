@@ -7,10 +7,17 @@ const quickActions = {
   "new-project": "New Project",
   "new-task": "New task",
   settings: "Settings",
+  roles: "Settings: Roles",
   "toggle-view": "Switch to Board",
   "toggle-left": "Toggle left sidebar",
   "toggle-right": "Toggle right sidebar",
   shortcuts: "Keyboard shortcuts",
+  "settings-browser": "Settings: Browser",
+  "browser-external": "Browser: External browser",
+  "browser-split": "Browser: Troupe split pane",
+  "theme-light": "Theme: Light",
+  "theme-dark": "Theme: Dark",
+  "theme-auto": "Theme: Auto (Follow System)",
 } as const;
 
 export type QuickAction = keyof typeof quickActions;

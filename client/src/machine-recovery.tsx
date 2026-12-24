@@ -35,19 +35,6 @@ export function LeftoverRecovery({ client, sessionId, item }: {
   </div>;
 }
 
-export function RetryOfflineArchive({ client, session, worktree }: {
-  client: ControlClient; session: Session; worktree: Worktree;
-}) {
-  const { busy, error, run } = useRequest();
-  const progress = worktree.archiveProgress;
-  if (progress.status !== "blocked" || !progress.waitingMachineId || progress.step !== "preflight") return null;
-  return <>
-    <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void run(() =>
-      client.call(session.phase === "abandoning" ? "worktree.abandon" : "worktree.archive", { id: worktree.id }))}>Retry archive</button>
-    {error && <span role="alert">{error}</span>}
-  </>;
-}
-
 function writingRole(snapshot: Snapshot, worktree?: Worktree, pane?: Pane) {
   const role = pane && worktree && roleChoices(worktree, snapshot.roles).find(r => r.id === pane.role?.roleId);
   return role?.config.writesCode && role.id !== "role:reviewer";

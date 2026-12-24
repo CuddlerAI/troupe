@@ -16,10 +16,11 @@ fn team_edits_round_trip_between_control_and_file() {
     let _control = start(dir.path());
     let mut client = Client::connect(dir.path());
     client.handshake("editor", None);
+    let owner = call(&mut client, "project.create", project("Example", ""))["id"].clone();
     let team = call(
         &mut client,
         "team.create",
-        json!({"config":{"name":"Engineering","roles":[]}}),
+        json!({"projectId":owner,"config":{"name":"Engineering","roles":[]}}),
     );
     let id = &team["id"];
     call(
@@ -62,10 +63,11 @@ fn on_demand_team_member_round_trips_and_must_be_unique() {
     client.handshake("editor", None);
     let mut rd = member(&json!("role:rd"), &profile(&mut client)["id"], "");
     rd["count"] = json!(0);
+    let owner = call(&mut client, "project.create", project("Example", ""))["id"].clone();
     let team = call(
         &mut client,
         "team.create",
-        json!({"config":{"name":"On call","roles":[rd]}}),
+        json!({"projectId":owner,"config":{"name":"On call","roles":[rd]}}),
     );
     assert_eq!(team["config"]["roles"][0]["count"], 0);
     let update = |roles: Value| json!({"id":team["id"],"config":{"name":"Edited","roles":roles}});
@@ -97,10 +99,11 @@ fn six_shipped_roles_resolve_by_id_after_rename_and_report_deletion() {
         );
         members.push(member(&role["id"], &p["id"], ""));
     }
+    let owner = call(&mut c, "project.create", project("Example", ""))["id"].clone();
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Delivery","roles":members}}),
+        json!({"projectId":owner,"config":{"name":"Delivery","roles":members}}),
     );
     let role_id = &members[0]["roleId"];
     let roles_dir = dir.path().join("config/roles");
@@ -160,8 +163,22 @@ fn shipped_rd_and_reviewer_carry_the_approved_check_rules() {
             .iter()
             .find(|(name, _)| role["config"]["name"] == *name)
         {
-            Some((_, rule)) => {
+            Some((name, rule)) => {
                 assert!(instructions.contains(rule), "{role}");
+                if *name == "Reviewer" {
+                    for phrase in [
+                        "Avoid redundant full reruns",
+                        "## Severity tiers",
+                        "**Blocker**",
+                        "**Advisory**",
+                        "On re-review rounds, verify only that the original blocker list is resolved",
+                    ] {
+                        assert!(
+                            instructions.contains(phrase),
+                            "missing {phrase:?} in {role}"
+                        );
+                    }
+                }
                 carried += 1;
             }
             None => assert!(!instructions.contains("automatable"), "{role}"),
@@ -449,18 +466,13 @@ fn project_delete_publishes_only_owned_manager_team_and_project_removals() {
     let mut c = Client::connect(dir.path());
     c.handshake("editor", None);
     let cli = profile(&mut c);
-    let global = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"Shared","roles":[]}}),
-    );
     let roles = call(&mut c, "role.list", json!({}));
     let mut setup = |name| {
         let project = call(&mut c, "project.create", project(name, ""));
         let team = call(
             &mut c,
-            "team.copy",
-            json!({"teamId":global["id"],"projectId":project["id"]}),
+            "team.create",
+            json!({"projectId":project["id"],"config":{"name":name,"roles":[]}}),
         );
         let manager = call(
             &mut c,
@@ -500,7 +512,7 @@ fn project_delete_publishes_only_owned_manager_team_and_project_removals() {
     );
     let teams = call(&mut c, "team.list", json!({}));
     let teams = teams.as_array().unwrap();
-    assert!(teams.len() == 2 && teams.contains(&global) && teams.contains(&other_team));
+    assert_eq!(teams, &[other_team]);
     assert_eq!(call(&mut c, "role.list", json!({})), roles);
     assert_eq!(call(&mut c, "cliProfile.list", json!({})), json!([cli]));
 }
@@ -864,14 +876,22 @@ fn project_board_team_save_and_undo_are_atomic_across_config_files_and_sqlite() 
     let b = call(&mut client, "project.create", project("Second", ""))["id"].clone();
     let profile_id = profile(&mut client)["id"].clone();
     let rd = member(&json!("role:rd"), &profile_id, "Keep override");
-    let shared = call(
-        &mut client,
-        "team.create",
-        json!({"config":{"name":"Shared","roles":[rd]}}),
-    );
-    let manager = |id: &Value, name| json!({"projectId":id,"config":{"name":name,"scope":"","defaultTeamId":shared["id"],"cliOrder":[profile_id],"handbook":""}});
-    let first = call(&mut client, "manager.create", manager(&a, "First manager"))["id"].clone();
-    let other = call(&mut client, "manager.create", manager(&b, "Second manager"))["id"].clone();
+    let mut setup = |id: &Value, name| {
+        let team = call(
+            &mut client,
+            "team.create",
+            json!({"projectId":id,"config":{"name":name,"roles":[rd]}}),
+        );
+        let manager = call(
+            &mut client,
+            "manager.create",
+            json!({"projectId":id,"config":{"name":name,"scope":"","defaultTeamId":team["id"],"cliOrder":[profile_id],"handbook":""}}),
+        );
+        (team, manager["id"].clone())
+    };
+    let (original, first) = setup(&a, "First manager");
+    let (second, other) = setup(&b, "Second manager");
+    let teams = call(&mut client, "team.list", json!({}));
     let mut on_call = rd.clone();
     on_call["count"] = json!(0);
     let update = |id: &Value, rev, role: &Value| json!({"projectId":id,"managerId":first,"expectedRevision":rev,"roles":[role]});
@@ -888,22 +908,22 @@ fn project_board_team_save_and_undo_are_atomic_across_config_files_and_sqlite() 
         call(&mut client, "projectBoard.get", json!({"projectId":a})),
         initial
     );
-    assert_eq!(call(&mut client, "team.list", json!({})), json!([shared]));
+    assert_eq!(call(&mut client, "team.list", json!({})), teams);
     db.execute_batch("DROP TRIGGER reject_board_event").unwrap();
     let updated = call(&mut client, "project.updateTeam", update(&a, 0, &on_call));
     assert_eq!(updated["revision"], 1);
     let private_id = &updated["managers"][0]["config"]["defaultTeamId"];
-    assert_ne!(private_id, &shared["id"]);
+    assert_eq!(private_id, &original["id"]);
     let private = call(&mut client, "team.get", json!({"id":private_id}));
     assert_eq!(private["projectId"], a);
     assert_eq!(private["config"]["roles"], json!([on_call]));
     assert_eq!(
-        call(&mut client, "team.get", json!({"id":shared["id"]})),
-        shared
+        call(&mut client, "team.get", json!({"id":second["id"]})),
+        second
     );
     assert_eq!(
         call(&mut client, "manager.get", json!({"id":other}))["config"]["defaultTeamId"],
-        shared["id"]
+        second["id"]
     );
     assert_eq!(
         client.rpc("project.updateTeam", update(&a, 0, &rd))["error"]["data"]["currentRevision"],
@@ -924,11 +944,11 @@ fn project_board_team_save_and_undo_are_atomic_across_config_files_and_sqlite() 
     assert_eq!(restored["revision"], 4);
     assert_eq!(restored["undoDepth"], 0);
     assert_eq!(restored["managers"], initial["managers"]);
-    assert_eq!(call(&mut client, "team.list", json!({})), json!([shared]));
+    assert_eq!(call(&mut client, "team.list", json!({})), teams);
 }
 
 #[test]
-fn project_copy_and_manager_keep_ownership_and_compose_three_rule_layers() {
+fn private_team_and_manager_keep_ownership_and_compose_three_rule_layers() {
     let dir = TempDir::new().unwrap();
     let _control = start(dir.path());
     let mut c = Client::connect(dir.path());
@@ -950,57 +970,59 @@ fn project_copy_and_manager_keep_ownership_and_compose_three_rule_layers() {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Global","roles":[member(&role["id"],&cli["id"],"Team notes\n\n## Prohibited actions\n- Deploy")]}}),
+        json!({"projectId":p["id"],"config":{"name":"Application Roles","roles":[member(&role["id"],&cli["id"],"Member notes")]}}),
     );
-    let copy = call(
-        &mut c,
-        "team.copy",
-        json!({"projectId":p["id"],"teamId":team["id"]}),
-    );
-    assert_ne!(copy["id"], team["id"]);
-    assert_eq!(copy["projectId"], p["id"]);
-    let mut cfg = copy["config"].clone();
-    cfg["name"] = json!("Project copy");
-    call(&mut c, "team.update", json!({"id":copy["id"],"config":cfg}));
-    assert_eq!(
-        call(&mut c, "team.get", json!({"id":team["id"]}))["config"]["name"],
-        "Global"
-    );
+    assert_eq!(team["projectId"], p["id"]);
     let manager = call(
         &mut c,
         "manager.create",
-        json!({"projectId":p["id"],"config":{"name":"Backend","scope":"Server","defaultTeamId":copy["id"],"cliOrder":[cli["id"]],"handbook":"Verify requirements first"}}),
+        json!({"projectId":p["id"],"config":{"name":"Backend","scope":"Server","defaultTeamId":team["id"],"cliOrder":[cli["id"]],"handbook":"Verify requirements first"}}),
     );
     assert_eq!(
         call(&mut c, "manager.get", json!({"id":manager["id"]}))["projectId"],
         p["id"]
     );
-    let preview = call(
-        &mut c,
-        "team.resolveRole",
-        json!({"projectId":p["id"],"teamId":copy["id"],"roleId":role["id"]}),
+    let resolve = json!({"projectId":p["id"],"teamId":team["id"],"roleId":role["id"]});
+    let global = role["config"]["instructions"].as_str().unwrap();
+    let rules = p["config"]["rules"].as_str().unwrap();
+    assert_eq!(
+        call(&mut c, "team.resolveRole", resolve.clone()),
+        format!("{global}\n\n{rules}\n\nMember notes")
     );
-    let text = preview.as_str().unwrap();
-    assert!(
-        text.find("Role notes").unwrap() < text.find("Team notes").unwrap()
-            && text.find("Team notes").unwrap() < text.find("Project notes").unwrap()
-    );
-    for rule in ["Merge", "Deploy", "Publish"] {
-        assert!(text.contains(rule));
-    }
-    for (bullet, rule) in [("-", "Merge"), ("+", "Deploy")] {
-        let config = project(
-            "Application",
-            &format!("## Allowed actions\n{bullet} {rule}"),
-        );
-        let error = c.rpc("project.update", json!({"id":p["id"],"config":config}))["error"].clone();
+    let update = |overrides: &str| {
+        let mut config = team["config"].clone();
+        config["roles"][0]["overrides"] = json!(overrides);
+        json!({"id":team["id"], "config":config})
+    };
+    for rule in ["Merge", "Publish"] {
+        let error = c.rpc(
+            "team.update",
+            update(&format!("## Allowed actions\n- {rule}")),
+        )["error"]
+            .clone();
         assert_eq!(error["code"], 1001);
         assert_eq!(error["data"]["rule"], rule);
     }
-    assert_eq!(
-        call(&mut c, "project.get", json!({"id":p["id"]}))["config"],
-        p["config"]
-    );
+    let invalid = project("Application", "## Allowed actions\n+ Merge");
+    let error = c.rpc("project.update", json!({"id":p["id"],"config":invalid}))["error"].clone();
+    assert_eq!(error["code"], 1001);
+    assert_eq!(error["data"]["rule"], "Merge");
+    assert_eq!(call(&mut c, "project.get", json!({"id":p["id"]})), p);
+    assert_eq!(call(&mut c, "team.get", json!({"id":team["id"]})), team);
+    for (project_rules, overrides, expected) in [
+        ("Project", "", format!("{global}\n\nProject")),
+        ("", "Member", format!("{global}\n\nMember")),
+        ("", "", global.to_string()),
+        (" \n", "\t", global.to_string()),
+    ] {
+        call(
+            &mut c,
+            "project.update",
+            json!({"id":p["id"],"config":project("Application",project_rules)}),
+        );
+        call(&mut c, "team.update", update(overrides));
+        assert_eq!(call(&mut c, "team.resolveRole", resolve.clone()), expected);
+    }
 }
 
 #[test]
@@ -1009,6 +1031,7 @@ fn subscription_and_restart_reconcile_files_at_the_snapshot_watermark() {
     let server = start(dir.path());
     let mut reader = Client::connect(dir.path());
     reader.handshake("reader", None);
+    let owner = call(&mut reader, "project.create", project("Example", ""))["id"].clone();
     let snapshot = call(&mut reader, "events.resume", json!({}));
     assert_eq!(snapshot["snapshot"]["roles"].as_array().unwrap().len(), 6);
     let mut writer = Client::connect(dir.path());
@@ -1016,7 +1039,7 @@ fn subscription_and_restart_reconcile_files_at_the_snapshot_watermark() {
     let team = call(
         &mut writer,
         "team.create",
-        json!({"config":{"name":"Original name","roles":[]}}),
+        json!({"projectId":owner,"config":{"name":"Original name","roles":[]}}),
     );
     let event = reader.receive()["params"]["record"].clone();
     assert_eq!(event["event"]["change"]["entity"]["value"], team);
@@ -1050,10 +1073,11 @@ fn file_edits_obey_cli_order_and_project_repository_constraints() {
     let mut invalid = project("Application", "");
     invalid["primaryMachineId"] = json!("machine:missing");
     assert_eq!(c.rpc("project.create", invalid)["error"]["code"], -32602);
+    let owner = call(&mut c, "project.create", project("Example", ""))["id"].clone();
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Delivery","roles":[]}}),
+        json!({"projectId":owner,"config":{"name":"Delivery","roles":[]}}),
     );
     let dir = dir.path().join("config/teams");
     let path = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
@@ -1098,10 +1122,11 @@ fn rejected_manual_edit_keeps_desktop_connected_and_can_be_fixed() {
     let _server = start(dir.path());
     let mut c = Client::connect(dir.path());
     c.handshake("writer", None);
+    let owner = call(&mut c, "project.create", project("Example", ""))["id"].clone();
     let original = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Delivery","roles":[]}}),
+        json!({"projectId":owner,"config":{"name":"Delivery","roles":[]}}),
     );
     let path = fs::read_dir(dir.path().join("config/teams"))
         .unwrap()
@@ -1145,10 +1170,11 @@ fn offline_truncated_file_keeps_snapshot_and_delta_consistent() {
     let server = start(dir.path());
     let mut c = Client::connect(dir.path());
     c.handshake("before", None);
+    let owner = call(&mut c, "project.create", project("Example", ""))["id"].clone();
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Temporary","roles":[]}}),
+        json!({"projectId":owner,"config":{"name":"Temporary","roles":[]}}),
     );
     let before = call(&mut c, "events.resume", json!({}));
     drop(c);
@@ -2019,7 +2045,7 @@ fn clients_read_import_link_problems_before_writing_and_after_repair() {
         let team = call(
             &mut client,
             "team.create",
-            json!({"config":{"name":"Removable","roles":[]}}),
+            json!({"projectId":project["id"],"config":{"name":"Removable","roles":[]}}),
         );
         call(&mut client, "team.delete", json!({"id":team["id"]}));
         let copy = dir.path().join("copy.md");
@@ -2244,7 +2270,7 @@ fn corrupt_import_links_do_not_block_configuration_interfaces() {
     let team = call(
         &mut client,
         "team.create",
-        json!({"config":{"name":"Also broken Team","roles":[]}}),
+        json!({"projectId":project["id"],"config":{"name":"Also broken Team","roles":[]}}),
     );
     let team_path = fs::read_dir(dir.path().join("config/teams"))
         .unwrap()
@@ -3670,4 +3696,614 @@ fn project_board_template_import_merges_layout_resets_approval_and_undoes_atomic
     ] {
         assert_eq!(current[field], copies[field], "{field}");
     }
+}
+
+#[test]
+fn project_board_history_persists_labels_across_reopen_and_clears_on_external_edit() {
+    let dir = TempDir::new().unwrap();
+    let control = start(dir.path());
+    let mut client = Client::connect(dir.path());
+    client.handshake("editor", None);
+    let created = call(&mut client, "project.create", project("Typed history", ""));
+    let id = created["id"].clone();
+    let profile_id = profile(&mut client)["id"].clone();
+    let rd = member(&json!("role:rd"), &profile_id, "");
+    let team = call(
+        &mut client,
+        "team.create",
+        json!({"projectId":id,"config":{"name":"Core Team","roles":[rd]}}),
+    );
+    let manager_id = call(
+        &mut client,
+        "manager.create",
+        json!({"projectId":id,"config":{"name":"Lead","scope":"","defaultTeamId":team["id"],"cliOrder":[profile_id],"handbook":""}}),
+    )["id"]
+        .clone();
+
+    let initial = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(initial["history"], json!([]));
+
+    let b1 = call(
+        &mut client,
+        "project.updateIntegrationBranch",
+        json!({"projectId":id,"expectedRevision":0,"integrationBranch":"release/v1"}),
+    );
+    assert_eq!(b1["history"][0]["revision"], 1);
+    assert_eq!(b1["history"][0]["kind"], "branch");
+    assert_eq!(b1["history"][0]["label"], "Changed branch to release/v1");
+    assert!(b1["history"][0]["createdAt"].as_i64().unwrap() > 0);
+
+    let mut on_call = rd.clone();
+    on_call["count"] = json!(0);
+    let b2 = call(
+        &mut client,
+        "project.updateTeam",
+        json!({"projectId":id,"managerId":manager_id,"expectedRevision":1,"roles":[on_call]}),
+    );
+    assert_eq!(b2["history"][0]["revision"], 2);
+    assert_eq!(b2["history"][0]["kind"], "team");
+    assert_eq!(b2["history"][0]["label"], "Updated Team \"Core Team\"");
+
+    let b3 = call(
+        &mut client,
+        "projectBoard.setPinned",
+        json!({"projectId":id,"expectedRevision":2,"widgetId":"builtin:churn-files","pinned":true}),
+    );
+    assert_eq!(b3["history"][0]["kind"], "layout");
+    assert_eq!(b3["history"][0]["label"], "Added \"Top 10 churn files\"");
+
+    let b4 = call(
+        &mut client,
+        "projectBoard.setPinned",
+        json!({"projectId":id,"expectedRevision":3,"widgetId":"builtin:churn-files","pinned":false}),
+    );
+    assert_eq!(b4["history"][0]["label"], "Removed \"Top 10 churn files\"");
+
+    let b5 = call(
+        &mut client,
+        "projectBoard.setLayout",
+        json!({
+            "projectId":id,
+            "expectedRevision":4,
+            "layout":[
+                {"widgetId":"builtin:module-heatmap","x":0,"y":0,"w":2,"h":2,"mode":"table"},
+                {"widgetId":"builtin:change-locality","x":2,"y":0,"w":2,"h":2,"mode":"line"}
+            ]
+        }),
+    );
+    assert_eq!(
+        b5["history"][0]["label"],
+        "Changed \"Module heatmap\" view to table"
+    );
+
+    let b6 = call(
+        &mut client,
+        "projectBoard.setLayout",
+        json!({
+            "projectId":id,
+            "expectedRevision":5,
+            "layout":[
+                {"widgetId":"builtin:module-heatmap","x":0,"y":0,"w":1,"h":1,"mode":"table"},
+                {"widgetId":"builtin:change-locality","x":2,"y":0,"w":2,"h":2,"mode":"line"}
+            ]
+        }),
+    );
+    assert_eq!(
+        b6["history"][0]["label"],
+        "Resized \"Module heatmap\" to 1×1"
+    );
+
+    let b7 = call(
+        &mut client,
+        "projectBoard.setLayout",
+        json!({
+            "projectId":id,
+            "expectedRevision":6,
+            "layout":[
+                {"widgetId":"builtin:module-heatmap","x":1,"y":0,"w":1,"h":1,"mode":"table"},
+                {"widgetId":"builtin:change-locality","x":2,"y":0,"w":2,"h":2,"mode":"line"}
+            ]
+        }),
+    );
+    assert_eq!(b7["history"][0]["label"], "Moved \"Module heatmap\"");
+
+    let b8 = call(
+        &mut client,
+        "projectBoard.setLayout",
+        json!({
+            "projectId":id,
+            "expectedRevision":7,
+            "layout":[
+                {"widgetId":"builtin:module-heatmap","x":2,"y":0,"w":1,"h":1,"mode":"table"},
+                {"widgetId":"builtin:change-locality","x":0,"y":0,"w":2,"h":2,"mode":"line"}
+            ]
+        }),
+    );
+    assert_eq!(
+        b8["history"][0]["label"],
+        "Reordered \"Module heatmap\" and \"Change locality\""
+    );
+
+    let b9 = call(
+        &mut client,
+        "projectBoard.setLayout",
+        json!({
+            "projectId":id,
+            "expectedRevision":8,
+            "layout":[
+                {"widgetId":"builtin:module-heatmap","x":0,"y":2,"w":4,"h":1,"mode":"heatmap"},
+                {"widgetId":"builtin:change-locality","x":0,"y":0,"w":3,"h":2,"mode":"bar"}
+            ]
+        }),
+    );
+    assert_eq!(b9["history"][0]["label"], "Updated Widget layout");
+
+    let custom_widget = json!({
+        "id":"custom:checks",
+        "title":"Checks",
+        "modes":["kpi"],
+        "collector":{"command":"checks","args":[],"workingMode":"L2","envAllowlist":[]}
+    });
+    let b10 = call(
+        &mut client,
+        "projectBoard.upsertWidget",
+        json!({"projectId":id,"expectedRevision":9,"widget":custom_widget,"pin":false}),
+    );
+    assert_eq!(b10["history"][0]["label"], "Updated widget \"Checks\"");
+
+    let b11 = call(
+        &mut client,
+        "projectBoard.deleteWidget",
+        json!({"projectId":id,"expectedRevision":10,"widgetId":"custom:checks"}),
+    );
+    assert_eq!(b11["history"][0]["label"], "Removed widget \"Checks\"");
+
+    let b12 = call(
+        &mut client,
+        "projectBoard.importTemplate",
+        json!({
+            "projectId":id,
+            "expectedRevision":11,
+            "template":{"schemaVersion":1,"widgets":[custom_widget]}
+        }),
+    );
+    assert_eq!(b12["history"][0]["label"], "Imported board template");
+    assert_eq!(b12["undoDepth"], 10);
+    assert_eq!(b12["history"].as_array().unwrap().len(), 10);
+    assert_eq!(b12["history"][9]["revision"], 3);
+
+    drop((client, control));
+    let _control = start(dir.path());
+    let mut client = Client::connect(dir.path());
+    client.handshake("reopened", None);
+    let reopened = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(reopened["undoDepth"], 10);
+    assert_eq!(reopened["history"], b12["history"]);
+
+    let mut config = created["config"].clone();
+    config["integrationBranch"] = json!("external-change");
+    call(
+        &mut client,
+        "project.update",
+        json!({"id":id,"config":config}),
+    );
+    let cleared = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(cleared["undoDepth"], 0);
+    assert_eq!(cleared["history"], json!([]));
+}
+
+#[test]
+fn project_board_history_deserializes_legacy_undo_rows_without_metadata() {
+    let dir = TempDir::new().unwrap();
+    let control = start(dir.path());
+    let mut client = Client::connect(dir.path());
+    client.handshake("editor", None);
+    let id = call(&mut client, "project.create", project("Legacy rows", ""))["id"].clone();
+    let profile_id = profile(&mut client)["id"].clone();
+    let rd = member(&json!("role:rd"), &profile_id, "");
+    let team = call(
+        &mut client,
+        "team.create",
+        json!({"projectId":id,"config":{"name":"Legacy Team","roles":[rd]}}),
+    );
+    let manager_id = call(
+        &mut client,
+        "manager.create",
+        json!({"projectId":id,"config":{"name":"Lead","scope":"","defaultTeamId":team["id"],"cliOrder":[profile_id],"handbook":""}}),
+    )["id"]
+        .clone();
+    call(
+        &mut client,
+        "project.updateIntegrationBranch",
+        json!({"projectId":id,"expectedRevision":0,"integrationBranch":"legacy-branch"}),
+    );
+    let mut on_call = rd.clone();
+    on_call["count"] = json!(0);
+    call(
+        &mut client,
+        "project.updateTeam",
+        json!({"projectId":id,"managerId":manager_id,"expectedRevision":1,"roles":[on_call]}),
+    );
+    call(
+        &mut client,
+        "projectBoard.setPinned",
+        json!({"projectId":id,"expectedRevision":2,"widgetId":"builtin:churn-files","pinned":true}),
+    );
+    drop((client, control));
+
+    let config = dir.path().join("config");
+    let marker = config.join(".migrated-private-teams-v1");
+    if marker.exists() {
+        fs::remove_file(marker).unwrap();
+    }
+    fs::write(
+        config.join("teams/legacy.json"),
+        json!({"id":"team:legacy","config":team["config"]}).to_string(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    let rows: Vec<(u64, String)> = {
+        let mut stmt = db
+            .prepare("SELECT revision, snapshot FROM project_board_undo WHERE project_id=?1")
+            .unwrap();
+        stmt.query_map([id.as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 3);
+    for (rev, raw) in rows {
+        let mut value: Value = serde_json::from_str(&raw).unwrap();
+        if value["change"]["Roles"].is_object() {
+            value["change"] = json!({
+                "SharedTeam":{"manager":manager_id,"shared":"team:legacy","copy":team["id"]}
+            });
+        }
+        let object = value.as_object_mut().unwrap();
+        object.remove("post_revision");
+        object.remove("summary");
+        object.remove("created_at");
+        db.execute(
+            "UPDATE project_board_undo SET snapshot=?1 WHERE project_id=?2 AND revision=?3",
+            rusqlite::params![
+                serde_json::to_string(&value).unwrap(),
+                id.as_str().unwrap(),
+                rev
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let _control = start(dir.path());
+    let mut client = Client::connect(dir.path());
+    client.handshake("reopened", None);
+    let board = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(board["undoDepth"], 3);
+    assert_eq!(
+        board["history"],
+        json!([
+            {"revision":3,"kind":"layout","label":"Updated board layout"},
+            {"revision":2,"kind":"team","label":"Updated Team"},
+            {"revision":1,"kind":"branch","label":"Updated integration branch"}
+        ])
+    );
+    let undone = call(
+        &mut client,
+        "projectBoard.undo",
+        json!({"projectId":id,"expectedRevision":3,"steps":3}),
+    );
+    assert_eq!(undone["revision"], 4);
+    assert_eq!(undone["undoDepth"], 0);
+    assert_eq!(undone["history"], json!([]));
+    assert_eq!(undone["integrationBranch"], "integration");
+    assert_eq!(undone["managers"][0]["config"]["defaultTeamId"], team["id"]);
+    assert_eq!(undone["teams"], json!([team]));
+}
+
+#[test]
+fn project_board_multi_step_undo_is_atomic_across_layout_branch_and_team() {
+    let dir = TempDir::new().unwrap();
+    let _control = start(dir.path());
+    let mut client = Client::connect(dir.path());
+    client.handshake("editor", None);
+    let id = call(&mut client, "project.create", project("Multi step", ""))["id"].clone();
+    let profile_id = profile(&mut client)["id"].clone();
+    let rd = member(&json!("role:rd"), &profile_id, "Keep rule");
+    let original_team = call(
+        &mut client,
+        "team.create",
+        json!({"projectId":id,"config":{"name":"Multi step Roles","roles":[rd]}}),
+    );
+    let manager_id = call(
+        &mut client,
+        "manager.create",
+        json!({"projectId":id,"config":{"name":"Lead","scope":"","defaultTeamId":original_team["id"],"cliOrder":[profile_id],"handbook":""}}),
+    )["id"]
+        .clone();
+    let initial = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+
+    let mut step1_role = rd.clone();
+    step1_role["count"] = json!(0);
+    let s1 = call(
+        &mut client,
+        "project.updateTeam",
+        json!({"projectId":id,"managerId":manager_id,"expectedRevision":0,"roles":[step1_role]}),
+    );
+    let private_team_id = s1["managers"][0]["config"]["defaultTeamId"].clone();
+    assert_eq!(private_team_id, original_team["id"]);
+
+    call(
+        &mut client,
+        "project.updateIntegrationBranch",
+        json!({"projectId":id,"expectedRevision":1,"integrationBranch":"release/multi"}),
+    );
+    let mut step3_role = step1_role.clone();
+    step3_role["overrides"] = json!("Keep rule\nExtra check");
+    call(
+        &mut client,
+        "project.updateTeam",
+        json!({"projectId":id,"managerId":manager_id,"expectedRevision":2,"roles":[step3_role]}),
+    );
+    let s4 = call(
+        &mut client,
+        "projectBoard.setPinned",
+        json!({"projectId":id,"expectedRevision":3,"widgetId":"builtin:churn-files","pinned":true}),
+    );
+    assert_eq!(s4["revision"], 4);
+    assert_eq!(s4["undoDepth"], 4);
+    assert_eq!(s4["history"].as_array().unwrap().len(), 4);
+
+    assert_eq!(
+        client.rpc(
+            "projectBoard.undo",
+            json!({"projectId":id,"expectedRevision":4,"steps":0})
+        )["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        client.rpc(
+            "projectBoard.undo",
+            json!({"projectId":id,"expectedRevision":4,"steps":5})
+        )["error"]["code"],
+        -32602
+    );
+    let unchanged = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(unchanged["revision"], 4);
+    assert_eq!(unchanged["undoDepth"], 4);
+
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    let original_snapshot: String = db
+        .query_row(
+            "SELECT snapshot FROM project_board_undo WHERE project_id=?1 AND revision=0",
+            [id.as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut tampered: Value = serde_json::from_str(&original_snapshot).unwrap();
+    tampered["change"]["Roles"]["team"] = json!("team:missing");
+    db.execute(
+        "UPDATE project_board_undo SET snapshot=?1 WHERE project_id=?2 AND revision=0",
+        rusqlite::params![
+            serde_json::to_string(&tampered).unwrap(),
+            id.as_str().unwrap()
+        ],
+    )
+    .unwrap();
+    let failed = client.rpc(
+        "projectBoard.undo",
+        json!({"projectId":id,"expectedRevision":4,"steps":4}),
+    );
+    assert_eq!(failed["error"]["code"], -32004);
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("team:missing")
+    );
+    let after_failed = call(&mut client, "projectBoard.get", json!({"projectId":id}));
+    assert_eq!(after_failed["revision"], 4);
+    assert_eq!(after_failed["undoDepth"], 4);
+    assert_eq!(after_failed["integrationBranch"], "release/multi");
+    assert_eq!(
+        after_failed["managers"][0]["config"]["defaultTeamId"],
+        private_team_id
+    );
+
+    db.execute(
+        "UPDATE project_board_undo SET snapshot=?1 WHERE project_id=?2 AND revision=0",
+        rusqlite::params![original_snapshot, id.as_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+
+    let restored = call(
+        &mut client,
+        "projectBoard.undo",
+        json!({"projectId":id,"expectedRevision":4,"steps":4}),
+    );
+    assert_eq!(restored["revision"], 5);
+    assert_eq!(restored["undoDepth"], 0);
+    assert_eq!(restored["history"], json!([]));
+    assert_eq!(restored["integrationBranch"], "integration");
+    assert_eq!(restored["layout"], initial["layout"]);
+    assert_eq!(restored["managers"], initial["managers"]);
+    assert_eq!(
+        call(&mut client, "team.list", json!({})),
+        json!([original_team])
+    );
+}
+
+#[test]
+fn team_creation_requires_a_project_and_rejection_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let _control = start(dir.path());
+    let mut c = Client::connect(dir.path());
+    c.handshake("editor", None);
+    let cursor = call(&mut c, "events.resume", json!({}))["latest"].clone();
+    let config = json!({"name":"Example", "roles":[]});
+    for input in [
+        json!({"config":config}),
+        json!({"projectId":null,"config":config}),
+    ] {
+        assert_eq!(c.rpc("team.create", input)["error"]["code"], -32602);
+    }
+    for method in ["team.copy", "orgRegistry.list"] {
+        assert_eq!(c.rpc(method, json!({}))["error"]["code"], -32601);
+    }
+    assert!(
+        fs::read_dir(dir.path().join("config/teams"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let mut reader = Client::connect(dir.path());
+    reader.handshake("reader", None);
+    assert_eq!(
+        call(&mut reader, "events.resume", json!({"lastSequence":cursor}))["events"],
+        json!([])
+    );
+}
+
+#[test]
+fn existing_rule_conflict_is_readable_and_can_be_repaired() {
+    let dir = TempDir::new().unwrap();
+    let server = start(dir.path());
+    let mut c = Client::connect(dir.path());
+    c.handshake("editor", None);
+    let p = call(
+        &mut c,
+        "project.create",
+        project("Example", "## Prohibited actions\n- Publish"),
+    );
+    let rd = member(&json!("role:rd"), &profile(&mut c)["id"], "");
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":p["id"], "config":{"name":"Example Roles","roles":[rd]}}),
+    );
+    call(
+        &mut c,
+        "project.updateIntegrationBranch",
+        json!({"projectId":p["id"],"expectedRevision":0,"integrationBranch":"next"}),
+    );
+    let path = fs::read_dir(dir.path().join("config/teams"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut old = team.clone();
+    old["config"]["roles"][0]["overrides"] = json!("## Allowed actions\n- Publish");
+    let original = serde_json::to_vec(&old).unwrap();
+    fs::write(&path, &original).unwrap();
+    let error = c.rpc(
+        "team.resolveRole",
+        json!({
+            "projectId":p["id"],"teamId":team["id"],"roleId":"role:rd"
+        }),
+    )["error"]
+        .clone();
+    assert_eq!(error["code"], 1001);
+    let mut reader = Client::connect(dir.path());
+    reader.handshake("reader", None);
+    assert_eq!(
+        call(&mut reader, "events.resume", json!({}))["snapshot"]["teams"],
+        json!([team])
+    );
+    drop((reader, c, server));
+    let mut another = old.clone();
+    another["id"] = json!("team:another");
+    fs::write(path.with_file_name("another.json"), another.to_string()).unwrap();
+    let _server = start(dir.path());
+    let mut c = Client::connect(dir.path());
+    c.handshake("editor", None);
+    assert_eq!(
+        call(&mut c, "project.get", json!({"id":p["id"]}))["config"]["name"],
+        "Example"
+    );
+    assert_eq!(call(&mut c, "team.get", json!({"id":team["id"]})), old);
+    assert_eq!(
+        call(&mut c, "projectBoard.get", json!({"projectId":p["id"]}))["undoDepth"],
+        1
+    );
+    for (method, input) in [
+        (
+            "team.resolveRole",
+            json!({"projectId":p["id"],"teamId":team["id"],"roleId":"role:rd"}),
+        ),
+        (
+            "team.update",
+            json!({"id":team["id"],"config":old["config"]}),
+        ),
+    ] {
+        let error = c.rpc(method, input)["error"].clone();
+        assert_eq!(error["code"], 1001);
+        assert_eq!(error["data"]["rule"], "Publish");
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        call(
+            &mut c,
+            "team.update",
+            json!({"id":team["id"],"config":team["config"]})
+        ),
+        team
+    );
+    call(
+        &mut c,
+        "team.update",
+        json!({"id":another["id"],"config":team["config"]}),
+    );
+}
+
+#[test]
+fn existing_rule_conflicts_do_not_prevent_deleting_a_team_or_unrelated_role() {
+    let dir = TempDir::new().unwrap();
+    let server = start(dir.path());
+    let mut c = Client::connect(dir.path());
+    c.handshake("editor", None);
+    let project = call(
+        &mut c,
+        "project.create",
+        project("Example", "## Prohibited actions\n- Publish"),
+    );
+    let unrelated = call(
+        &mut c,
+        "role.create",
+        json!({"name":"Unused","instructions":""}),
+    );
+    let rd = member(
+        &json!("role:rd"),
+        &profile(&mut c)["id"],
+        "## Allowed actions\n- Publish",
+    );
+    drop((c, server));
+    let teams = dir.path().join("config/teams");
+    for name in ["first", "second"] {
+        fs::write(
+            teams.join(format!("{name}.json")),
+            json!({"id":format!("team:{name}"),"projectId":project["id"],"config":{"name":name,"roles":[rd]}}).to_string(),
+        ).unwrap();
+    }
+    let _server = start(dir.path());
+    let mut c = Client::connect(dir.path());
+    c.handshake("editor", None);
+    for team in ["team:first", "team:second"] {
+        let args = json!({"projectId":project["id"],"teamId":team,"roleId":"role:rd"});
+        assert_eq!(c.rpc("team.resolveRole", args)["error"]["code"], 1001);
+    }
+    let role = c.rpc("role.delete", json!({"id":unrelated["id"]}));
+    let team = c.rpc("team.delete", json!({"id":"team:first"}));
+    assert_eq!(
+        (role.get("result"), team.get("result")),
+        (Some(&Value::Null), Some(&Value::Null)),
+        "validate entry structure without rechecking unchanged rules on delete: {role} {team}"
+    );
+    assert!(!teams.join("first.json").exists());
+    assert_eq!(call(&mut c, "team.list", json!({}))[0]["id"], "team:second");
+    assert_eq!(
+        c.rpc("role.get", json!({"id":unrelated["id"]}))["error"]["code"],
+        -32004
+    );
 }

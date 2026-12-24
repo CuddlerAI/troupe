@@ -81,7 +81,7 @@ fn crew_with(
         None => String::new(),
     };
     let m = setup(&mut c, &core, &prepare, json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &m["projectId"], "role:rd");
     let session = c.call(
         "session.create",
         json!({"name":"crew","managerId":m["id"],"teamId":team["id"]}),
@@ -1432,7 +1432,7 @@ pub(super) fn start_offline_move_team(
     let team = call(
         c,
         "team.create",
-        json!({"config":{"name":"Remote roles","roles":roles}}),
+        json!({"projectId":manager["projectId"],"config":{"name":"Remote roles","roles":roles}}),
     );
     let session = c.call(
         "session.create",
@@ -1950,7 +1950,7 @@ fn start_failed_two_level_expert_move(machines: &TwoMachines) -> Result<FailedTw
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Move levels","roles":[{"roleId":"role:expert","count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"Move levels","roles":[{"roleId":"role:expert","count":1,
             "cliOrder":[level_claude["id"], level_codex["id"]],"overrides":"","skills":[]}]}}),
     );
     let session = c.call(
@@ -2877,7 +2877,7 @@ fn start_agy_expert_without_task(
     let team = call(
         c,
         "team.create",
-        json!({"config":{"name":"Agy expert","roles":[{"roleId":"role:expert","count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"Agy expert","roles":[{"roleId":"role:expert","count":1,
             "cliOrder":[profile["id"]],"overrides":"","skills":[]}]}}),
     );
     let session = c.call(
@@ -3194,7 +3194,7 @@ fn readonly_remote_worktree_isolates_prepare_and_cleanup_from_the_registered_rep
         "project.update",
         json!({"id":project["id"],"config":config}),
     );
-    let team = claude_team(&mut c, "role:expert");
+    let team = claude_team(&mut c, &manager["projectId"], "role:expert");
     let session = call(
         &mut c,
         "session.create",

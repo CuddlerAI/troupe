@@ -11,17 +11,18 @@ import ts from "typescript";
 const debtFile = "scripts/ui-ux-debt.json";
 const iconGlyphs = /[⚙⊞✕×←→↻↑↓▴▾◂▸✓■‹›−↗●]\uFE0F?/gu;
 const unknownOperand = "\uFFFC";
-const strictHunkRules = new Set(["raw-color", "font-size-token", "raw-radius", "fixed-drag-region"]);
+const strictHunkRules = new Set(["raw-color", "font-size-token", "raw-radius", "fixed-drag-region", "undefined-var"]);
 const fixes = {
   "text-icon": "Use the shared vector <Icon /> component.",
   "font-size": "Use the five standard sizes (11/12/13/15/20px).",
   "bare-dialog": "Use the native <dialog> wrapper shared by all modals.",
   "native-dialog": "Replace bare <dialog> with client/src/modal-dialog.tsx.",
   "reduced-motion": "In the same CSS file add a prefers-reduced-motion: reduce fallback.",
-  "raw-color": "Use :root semantic colors from client/src/style.css or color-mix() with those variables. Define new semantic colors in that :root block.",
+  "raw-color": "Use :root semantic colors from client/src/style.css or color-mix() with those variables. Define new semantic colors in a top-level :root or :root[data-theme] palette.",
   "font-size-token": "Use standard size variables (--text-xs 11px / --text-sm 12px / --text-base 13px / --text-lg 15px / --text-xl 20px).",
   "raw-radius": "Use standard radii (--radius-sm 6px / --radius-md 8px / --radius-lg 10px / --radius-xl 12px), 999px, 50%, 0 or inherit.",
   "fixed-drag-region": "Add -webkit-app-region: no-drag in this block or pointer-events: none for pass-through containers.",
+  "undefined-var": "Define this custom property in :root in client/src/style.css (or locally) or replace it with an existing :root semantic variable.",
 };
 
 const namedColors = new Set(`
@@ -88,16 +89,66 @@ function checkFixedRegion(block, report) {
   }
 }
 
-function scanCss(file, source, report) {
+const customPropertyName = /^--[A-Za-z0-9_-]+$/;
+
+function collectCssDefinedVars(file, source, defined) {
+  const root = postcss.parse(source, { from: file });
+  root.walkDecls(decl => {
+    if (decl.prop.startsWith("--")) defined.add(decl.prop);
+  });
+}
+
+function collectScriptDefinedVars(file, source, defined) {
+  if (!source.includes("--")) return;
+  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const root = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, kind);
+  function visit(node) {
+    if (ts.isPropertyAssignment(node) && ts.isStringLiteralLike(node.name) && customPropertyName.test(node.name.text)) {
+      defined.add(node.name.text);
+    } else if (
+      ts.isCallExpression(node)
+      && ts.isPropertyAccessExpression(node.expression)
+      && node.expression.name.text === "setProperty"
+      && node.arguments.length >= 1
+      && ts.isStringLiteralLike(node.arguments[0])
+      && customPropertyName.test(node.arguments[0].text)
+    ) {
+      defined.add(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(root);
+}
+
+function hasUndefinedVar(nodes, definedVars) {
+  let found = false;
+  function walk(list) {
+    for (const node of list) {
+      if (node.type !== "function") continue;
+      if (node.value.toLowerCase() === "var") {
+        const first = node.nodes.find(child => child.type === "word");
+        if (first && first.value.startsWith("--") && !definedVars.has(first.value)) found = true;
+      }
+      walk(node.nodes);
+    }
+  }
+  walk(nodes);
+  return found;
+}
+
+function scanCss(file, source, report, definedVars) {
   const root = postcss.parse(source, { from: file });
   root.walk(node => {
     if (node.nodes) return checkFixedRegion(node, report);
     if (node.type !== "decl") return;
-    if (file === "client/src/style.css" && node.parent.parent === root && node.parent.selector?.toLowerCase() === ":root") return;
+    const palette = file === "client/src/style.css" && node.parent.parent === root && node.parent.selector;
     const prop = node.prop.toLowerCase();
     const line = node.source.start.line;
     const { nodes } = parseValue(node.value);
-    if (hasRawColor(nodes, colorProperty.test(prop))) report("raw-color", line);
+    if (definedVars && hasUndefinedVar(nodes, definedVars)) report("undefined-var", line);
+    if (palette && palette.toLowerCase() === ":root") return;
+    const themeColor = palette && /^:root\[data-theme=(["']?)(?:light|dark)\1\]$/i.test(palette) && node.prop.startsWith("--");
+    if (!themeColor && hasRawColor(nodes, colorProperty.test(prop))) report("raw-color", line);
     if (prop === "font" || prop === "font-size") {
       const end = nodes.findIndex(token => token.type === "div" || token.type === "string");
       if (hasFixedPixels(end === -1 ? nodes : nodes.slice(0, end), [0])) report("font-size-token", line);
@@ -230,10 +281,10 @@ function scanTsx(file, source, report) {
   visit(root);
 }
 
-export function scanUi(file, source) {
+export function scanUi(file, source, options = {}) {
   const findings = [];
-  const scan = file.endsWith(".css") ? scanCss : scanTsx;
-  scan(file, source, (rule, line) => findings.push({ rule, line }));
+  if (file.endsWith(".css")) scanCss(file, source, (rule, line) => findings.push({ rule, line }), options.definedVars);
+  else scanTsx(file, source, (rule, line) => findings.push({ rule, line }));
   return findings;
 }
 
@@ -263,6 +314,25 @@ function addedFindings(rule, matches, prior, hunks) {
   });
 }
 
+function readGitBlobs(base, files) {
+  if (!files.length) return new Map();
+  const input = files.map(file => `${base}:${file}\n`).join("");
+  const raw = execFileSync("git", ["cat-file", "--batch"], { input, maxBuffer: 64 * 1024 * 1024 });
+  const contents = new Map();
+  let offset = 0;
+  for (const file of files) {
+    const newline = raw.indexOf(10, offset);
+    if (newline === -1) break;
+    const header = raw.subarray(offset, newline).toString("utf8");
+    offset = newline + 1;
+    if (header.endsWith(" missing")) continue;
+    const size = Number(header.split(" ")[2]);
+    contents.set(file, raw.subarray(offset, offset + size).toString("utf8"));
+    offset += size + 1;
+  }
+  return contents;
+}
+
 function check() {
   const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   const paths = (...args) => git(...args, "-z", "--", "client/src").split("\0").filter(Boolean);
@@ -278,20 +348,44 @@ function check() {
   }
   const renamedAway = new Set(original.values());
   const debt = JSON.parse(readFileSync(debtFile, "utf8"));
-  const scoped = new Set(paths("ls-files", "--cached", "--others", "--exclude-standard").filter(file => /\.(tsx|css)$/.test(file)));
+  const allWorking = paths("ls-files", "--cached", "--others", "--exclude-standard");
+  const scoped = new Set(allWorking.filter(file => /\.(tsx|css)$/.test(file)));
+  const workingDefined = new Set();
+  for (const file of allWorking) {
+    if (!/\.(css|tsx|ts)$/.test(file) || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+    const source = readFileSync(file, "utf8");
+    if (file.endsWith(".css")) collectCssDefinedVars(file, source, workingDefined);
+    else collectScriptDefinedVars(file, source, workingDefined);
+  }
+  const workingOptions = scoped.has("client/src/style.css") || workingDefined.size > 0 ? { definedVars: workingDefined } : {};
+  let baseOptionsCache;
+  function getBaseOptions() {
+    if (baseOptionsCache !== undefined) return baseOptionsCache;
+    const baseFiles = [...existing].filter(file => /\.(css|tsx|ts)$/.test(file));
+    const blobs = readGitBlobs(base, baseFiles);
+    const baseDefined = new Set();
+    for (const [file, source] of blobs) {
+      if (file.endsWith(".css")) collectCssDefinedVars(file, source, baseDefined);
+      else collectScriptDefinedVars(file, source, baseDefined);
+    }
+    baseOptionsCache = existing.has("client/src/style.css") || baseDefined.size > 0 ? { definedVars: baseDefined } : {};
+    return baseOptionsCache;
+  }
   const files = new Set([...scoped, ...Object.values(debt).flatMap(Object.keys)]);
   const errors = [];
   for (const file of [...files].sort()) {
     const actual = scoped.has(file) && lstatSync(file, { throwIfNoEntry: false })?.isFile()
-      ? scanUi(file, readFileSync(file, "utf8")) : [];
+      ? scanUi(file, readFileSync(file, "utf8"), workingOptions) : [];
     const before = original.get(file) ?? file;
     let baseline = [];
     let hunks = [];
     if (actual.length && existing.has(before) && !(before === file && renamedAway.has(file))) {
-      if (before !== file && file.endsWith(".css")) baseline = scanUi(before, git("show", `${base}:${before}`));
-      else if (before !== file || !changed.has(file)) baseline = actual;
+      const needsBaseCss = file.endsWith(".css") && actual.some(hit => hit.rule === "undefined-var");
+      if (before !== file && file.endsWith(".css")) baseline = scanUi(before, git("show", `${base}:${before}`), getBaseOptions());
+      else if ((before !== file || !changed.has(file)) && !needsBaseCss) baseline = actual;
+      else if (!changed.has(file) && needsBaseCss) baseline = scanUi(before, git("show", `${base}:${before}`), getBaseOptions());
       else {
-        baseline = scanUi(file, git("show", `${base}:${file}`));
+        baseline = scanUi(file, git("show", `${base}:${file}`), file.endsWith(".css") ? getBaseOptions() : {});
         const diff = git("diff", "--no-ext-diff", "--no-color", "--unified=0", "--ignore-space-at-eol", base, "--", file);
         hunks = [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)].map(match => ({
           oldLine: Number(match[1]), oldCount: Number(match[2] ?? 1),

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Locator, Page } from "playwright-core";
-import type { CliProfile, Event, Layout, Machine, Pane, Project, Role, Team, Worktree } from "../../src/generated/contract";
+import type { CliProfile, Event, Layout, Machine, Pane, Project, Role, Worktree } from "../../src/generated/contract";
 import { FakeRpcError } from "../fake-control";
 import { sessionScenario } from "../session-scenario";
-import { checkSidebarFooter, checkUiBaseline, usesColorToken, withLayoutBrowser } from "./browser";
+import { checkProjectRoleRows, checkSidebarFooter, checkUiBaseline, usesColorToken, withLayoutBrowser } from "./browser";
 
 const client = resolve(__dirname, "../../..");
 const args = process.argv.slice(2);
@@ -43,7 +43,7 @@ function stage() {
   }, { terminal: { machineId: local, hcTerminalId: "t7" }, label: "troupe-pane=local", createdMs: 124 },
   { terminal: { machineId: other, hcTerminalId: "spare/t8" }, label: "troupe-pane=other", createdMs: 125 }] });
   const upsert = (entity: { resource: "role"; value: Role } | { resource: "pane"; value: Pane } | { resource: "worktree"; value: Worktree }
-    | { resource: "team"; value: Team } | { resource: "cliProfile"; value: CliProfile }
+    | { resource: "cliProfile"; value: CliProfile }
     | { resource: "machine"; value: Machine } | { resource: "project"; value: Project }) =>
     control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });
   let terminal = 0;
@@ -62,8 +62,6 @@ function stage() {
     model: "gemini-4-neon-xhigh", machineId: "machine:primary", cli: "agy", flags: [] } } });
   upsert({ resource: "cliProfile", value: { id: "cli-profile:spare", config: { name: "Spare Codex · ultra", model: "gpt-6.3-astra", reasoning: "ultra",
     machineId: "machine:spare", cli: "codex", flags: spareFlags } } });
-  upsert({ resource: "team", value: { id: "team:review", projectId: null, config: { name: "Review team",
-    roles: ["role:reviewer", "role:writer"].map(roleId => ({ roleId, count: 0, cliOrder: ["cli-profile:quick"], overrides: "", skills: [] })) } } });
   upsert({ resource: "pane", value: pane("rd", "role:rd", "working") });
   const rd2 = { ...pane("rd2", "role:rd"), automaticModel: false };
   upsert({ resource: "pane", value: rd2 });
@@ -97,10 +95,11 @@ function stage() {
     connection, cliHealth: [], toolHealth: [] });
   for (const value of [machine("machine:primary", "gpu-box-01", "online"), machine("machine:spare", "dev-workstation", "online"),
     machine("machine:laptop", "laptop", "offline"), machine("machine:lab", "lab", "online")]) upsert({ resource: "machine", value });
-  upsert({ resource: "project", value: { id: scenario.projectId, hostingAccess: "ready", config: { name: "Troupe", repository: "troupe", hostingUrl: "",
+  const project: Project = { id: scenario.projectId, hostingAccess: "ready", config: { name: "Troupe", repository: "troupe", hostingUrl: "",
     integrationBranch: "main", primaryMachineId: "machine:primary", worktreeRoot: "/worktrees",
     rules: Array.from({ length: 30 }, (_, i) => "Check project rule " + (i + 1) + " before starting work.").join("\n"),
-    repositories: ["primary", "spare", "laptop"].map(name => ({ machineId: "machine:" + name, path: "/repo" })) } } });
+    repositories: ["primary", "spare", "laptop"].map(name => ({ machineId: "machine:" + name, path: "/repo" })) } };
+  upsert({ resource: "project", value: project });
   let moved: Pane | undefined;
   control.handle("cliProfile.switch", ({ target, profileId }) => {
     assert.equal(target.kind, "pane");
@@ -137,11 +136,19 @@ function stage() {
       upsert({ resource: "role", value: { id: "role:reviewer", config: { name: "Reviewer", instructions: "Read-only guidance", writesCode: false } } });
     },
   };
+  const frozen = worktree.frozenTeam;
   function frozenFlags(enabled: boolean) {
-    const cliProfiles: CliProfile[] = enabled ? [{ id: "cli-profile:dev", config: {
-      name: "Frozen", model: "gpt-6.3-astra", cli: "codex", flags: ["-p", "acme-lab", "--label", "long".repeat(40)],
-    } }] : [];
-    upsert({ resource: "worktree", value: { ...worktree, frozenTeam: { ...worktree.frozenTeam, cliProfiles } } });
+    upsert({ resource: "machine", value: machine("machine:primary", enabled ? "gpu-cluster-production-east-01-node-01" : "gpu-box-01", "online") });
+    upsert({ resource: "project", value: enabled ? { ...project, config: { ...project.config, rules: "Request a review before merging." } } : project });
+    const cliProfiles: CliProfile[] = [{ id: "cli-profile:dev", config: {
+      name: "Frozen", model: "gpt-6.3-astra-preview-long-edition", machineId: "machine:primary", cli: "codex",
+      flags: ["-p", "acme-lab", "--label", "long".repeat(40)],
+    } }];
+    const roles = frozen.roles.map(role => ({ ...role, config: { ...role.config, instructions: "Implement and test changes." } }));
+    if (enabled) upsert({ resource: "role", value: roles[0] });
+    const members = frozen.team.config.roles.map(member => ({ ...member, overrides: "Verify keyboard navigation." }));
+    const team = { ...frozen.team, config: { ...frozen.team.config, roles: members } };
+    upsert({ resource: "worktree", value: { ...worktree, frozenTeam: enabled ? { team, roles, cliProfiles } : frozen } });
   }
   return { control, changes, move, longRole, setSecondTask, frozenFlags };
 }
@@ -156,46 +163,18 @@ async function checkTeamRail(team: Locator) {
   assert.equal(starts.length, 5, "Measure Manager, single Role, multi-instance Role, Shell Pane and On call in the same Worktree");
   const spread = Math.max(...starts) - Math.min(...starts);
   assert.ok(spread <= 1, "Give all five labels the same rail inset, slot width and gap: " + JSON.stringify(starts));
-  const dot = team.locator(".tree-role-row .tree-rail-slot > .aggregate-dot");
-  assert.ok(await dot.isVisible(), "Place a visible aggregate activity dot before the multi-instance Role name");
-  const offset = await dot.evaluate(el => {
-    const center = (node: Element) => {
-      const rect = node.getBoundingClientRect();
-      return rect.left + rect.width / 2;
-    };
-    const avatar = el.closest(".tree-team-block")!.querySelector(".role-avatar.manager")!;
-    return Math.max(Math.abs(center(el) - center(el.parentElement!)), Math.abs(center(el) - center(avatar)));
+  const offsets = await team.evaluate(el => {
+    const left = el.closest(".sidebar-task")!.querySelector(".task-status svg")!.getBoundingClientRect().left;
+    return [".role-avatar.manager", ".role-strip-main:not(.tree-role-row) .dot", ".aggregate-dot", ".tree-inst-left .dot", ".bench-toggle svg"]
+      .map(selector => el.querySelector(selector)!.getBoundingClientRect().left - left);
   });
-  assert.ok(offset <= 1, "Center the aggregate dot in its rail slot on the same axis as the Manager avatar");
+  assert.deepEqual(offsets, [0, 0, 0, 0, 0], "Align the left edge of every Team marker with the task status icon");
   const statusRight = await team.locator(".role-strip-status").evaluate(el => el.getBoundingClientRect().right);
   const hostRight = await team.locator(".tree-node-host").evaluate(el => el.getBoundingClientRect().right);
   assert.ok(Math.abs(statusRight - hostRight) <= 1, "Reserve the same trailing action space for the single Role status and Manager machine");
   const width = await team.evaluate(el => el.closest(".sidebar")!.getBoundingClientRect().width);
   const expanded = await team.locator(".bench-toggle").getAttribute("aria-expanded");
-  console.log(`Sidebar ${width}px, On call ${expanded === "true" ? "expanded" : "collapsed"}: label spread=${spread}px, aggregate center offset=${offset}px`);
-}
-
-async function checkProjectRoleRows(dialog: Locator) {
-  const rows = dialog.locator(".project-team-role .member-grid-row");
-  assert.deepEqual(await rows.locator(".member-role-cell .badge").allTextContents(), ["Read-only", "Code"]);
-  for (const row of await rows.all()) {
-    assert.ok(await row.evaluate(el => {
-      const cell = el.querySelector(".member-role-cell")!;
-      const name = cell.querySelector("strong")!;
-      const text = document.createRange();
-      text.selectNodeContents(name);
-      const bounds = cell.getBoundingClientRect();
-      const badge = cell.querySelector(".badge")!.getBoundingClientRect();
-      const startup = el.querySelector("select")!.getBoundingClientRect();
-      const model = el.querySelector(".combo-trigger")!.getBoundingClientRect();
-      const width = el.closest(".project-team-fields")!.getBoundingClientRect().width;
-      const stacked = width <= 34 * parseFloat(getComputedStyle(document.documentElement).fontSize);
-      return (name.textContent !== "Reviewer" || text.getClientRects().length === 1)
-        && badge.left >= bounds.left - 1 && badge.right <= bounds.right + 1 && badge.bottom <= bounds.bottom + 1
-        && bounds.right <= startup.left + 1 && el.scrollWidth <= el.clientWidth + 1
-        && (stacked ? model.top >= Math.max(startup.bottom, bounds.bottom) - 1 : model.left >= startup.right - 1);
-    }), "Wrap the badge before breaking a short Role name and move its model below the startup control in a narrow dialog");
-  }
+  console.log(`Sidebar ${width}px, On call ${expanded === "true" ? "expanded" : "collapsed"}: label spread=${spread}px, icon offsets=${offsets}px`);
 }
 
 async function checkProfileTrigger(button: Locator, model: string, tier: string) {
@@ -227,7 +206,8 @@ async function checkProfileTrigger(button: Locator, model: string, tier: string)
       paint(getComputedStyle(node).backgroundColor);
       const background = luminance();
       paint(getComputedStyle(node).color);
-      return (luminance() + 0.05) / (background + 0.05);
+      const foreground = luminance();
+      return (Math.max(background, foreground) + 0.05) / (Math.min(background, foreground) + 0.05);
     });
     const fits = rect.left >= bounds.left && rect.right <= bounds.right && rect.top >= bounds.top && rect.bottom <= bounds.bottom
       && [bar, el].every(node => node.scrollWidth <= node.clientWidth + 1)
@@ -256,7 +236,7 @@ async function checkProfileTrigger(button: Locator, model: string, tier: string)
   if (metrics.machineVisible) {
     assert.ok(metrics.contrast[2] >= 6.0, "Keep the secondary Machine readable on the button background");
     const machine = button.locator(".machine-name");
-    assert.ok(await usesColorToken(machine, "color", "--dim-foreground"));
+    assert.ok(await usesColorToken(machine, "color", "--profile-machine"));
     await button.hover();
     assert.ok(await usesColorToken(machine, "color", "--muted-foreground"));
   }
@@ -265,13 +245,13 @@ async function checkProfileTrigger(button: Locator, model: string, tier: string)
 async function checkProfileWidths(button: Locator) {
   const machine = button.locator(".machine-name");
   const label = button.locator(".profile-trigger-machine");
-  await label.evaluate(el => el.style.setProperty("--dim-foreground", "red"));
-  assert.ok(!await usesColorToken(machine, "color", "--dim-foreground"), "Compare colors against :root even when a component overrides the token");
-  await label.evaluate(el => el.style.removeProperty("--dim-foreground"));
+  await label.evaluate(el => el.style.setProperty("--profile-machine", "red"));
+  assert.ok(!await usesColorToken(machine, "color", "--profile-machine"), "Compare colors against :root even when a component overrides the token");
+  await label.evaluate(el => el.style.removeProperty("--profile-machine"));
   for (const attr of ["disabled", "aria-disabled"]) {
     await button.evaluate((el, attr) => el.setAttribute(attr, "true"), attr);
     await button.hover();
-    assert.ok(await usesColorToken(machine, "color", "--dim-foreground"), "Hovering a " + attr + " trigger must not brighten the Machine name");
+    assert.ok(await usesColorToken(machine, "color", "--profile-machine"), "Hovering a " + attr + " trigger must not brighten the Machine name");
     await button.page().mouse.move(0, 0);
     await button.evaluate((el, attr) => el.removeAttribute(attr), attr);
   }
@@ -425,6 +405,25 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
       assert.ok(await drawer.locator(".flag-chip").evaluateAll(chips => chips.every(el => el.clientWidth > 50
         && el.scrollWidth > el.clientWidth && getComputedStyle(el).whiteSpace === "nowrap" && el.getAttribute("title")?.startsWith("-p acme-lab"))));
       await checkUiBaseline(page, size + " Role flags");
+      assert.deepEqual(await drawer.locator(".role-config-layer strong").allTextContents(),
+        ["1 · Global role", "2 · Project rules", "3 · Project role rules"]);
+      assert.deepEqual(await drawer.locator(".role-config-layer .badge").allTextContents(),
+        ["Frozen", "Live · read on pane launch", "Frozen"]);
+      const models = drawer.locator(".role-config-list").first();
+      assert.match(await models.innerText(), /gpu-cluster-production-east-01-node-01.*gpt-6.3-astra-preview-long-edition/s);
+      const scroll = drawer.locator(".role-config-scroll");
+      assert.ok(await scroll.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      const layers = drawer.getByRole("heading", { name: "Prompt layers" });
+      for (const theme of ["dark", "light"] as const) {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.locator("html[data-theme=" + theme + "]").waitFor();
+        await scroll.evaluate(el => { el.scrollTop = 0; });
+        await page.screenshot({ path: join(out, `role-config-models-${theme}-${size}.png`), scale: "css" });
+        await layers.evaluate(el => el.scrollIntoView({ block: "start" }));
+        await checkUiBaseline(page, size + " Role config " + theme);
+        await page.screenshot({ path: join(out, `role-config-layers-${theme}-${size}.png`), scale: "css" });
+      }
+      await scroll.evaluate(el => { el.scrollTop = 0; });
     }
     await shot(name + "-role-config");
     const copy = drawer.getByRole("button", { name: "Copy prompt", exact: true });
@@ -550,13 +549,19 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
       assert.ok(scroll.remaining <= 1, "The last project fields cannot be reached by scrolling");
       if (size === "800x600") assert.ok(scroll.offset > 0, "The project form should scroll in the smallest viewport");
       await dialog.getByRole("tab", { name: "Team & roles" }).click();
-      await dialog.getByRole("button", { name: /Review team/ }).click();
-      await dialog.getByRole("combobox", { name: "Reviewer startup" }).waitFor();
-      await checkProjectRoleRows(dialog);
+      for (const name of ["Reviewer", "Documentation Engineer"]) {
+        await dialog.getByRole("button", { name, exact: true }).click();
+      }
+      assert.deepEqual(await dialog.locator(".member-role-access").allTextContents(), ["Read-only", "Code"]);
+      await checkProjectRoleRows(dialog, size === "800x600");
       if (size === "800x600") {
         await page.setViewportSize({ width: 480, height: 600 });
-        await checkProjectRoleRows(dialog);
+        await checkProjectRoleRows(dialog, true);
         await page.setViewportSize({ width: 800, height: 600 });
+      } else if (size === "1280x800") {
+        await dialog.evaluate(el => { el.style.maxWidth = "480px"; });
+        await checkProjectRoleRows(dialog, true);
+        await dialog.evaluate(el => { el.style.maxWidth = ""; });
       }
       const model = dialog.getByRole("button", { name: "Reviewer model", exact: true });
       const list = dialog.getByRole("listbox", { name: "Reviewer model", exact: true });
@@ -574,7 +579,7 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
       await checkUiBaseline(page, size + " Reviewer model");
       await primary.getByRole("option", { name: /thorough/ }).click();
       assert.match(await model.innerText(), /thorough/, "Keep the model options clickable inside the project dialog");
-      await dialog.getByText("Overrides & skills", { exact: true }).first().click();
+      await dialog.getByText("Project role rules & skills", { exact: true }).first().click();
       assert.ok(await inside(dialog), "Fit Team & roles inside the viewport with the role details expanded");
       assert.ok(await dialog.evaluate(el => [el, el.querySelector(".modal-body")!, document.documentElement]
         .every(part => part.scrollWidth <= part.clientWidth + 1)), "Wrap Team & roles fields inside the dialog without horizontal scrolling");
@@ -665,19 +670,33 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
   assert.ok(await subbarFits(grid), "Role grid subbar title wrapped or clipped");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Role grid overflows horizontally");
   await shot("role-grid");
+  const sidebarResize = page.getByRole("separator", { name: "Resize sidebar", exact: true });
+  if (size === "800x600") {
+    await sidebarResize.press("Home");
+    assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);
+  }
   frozenFlags(true);
   await checkRoleConfig(grid, "active");
   frozenFlags(false);
+  if (size !== "800x600") await sidebarResize.press("Home");
   const rdRow = sidebar.locator(".role-strip-row").filter({ has: page.getByRole("button", { name: "RD frontend", exact: true }) });
   const pills = rdRow.getByRole("button", { name: /^rd\d* \(/ });
   const gridButton = rdRow.locator(".role-grid-button");
+  const summary = rdRow.locator(".role-summary-pill");
+  assert.equal(await summary.innerText(), "2");
+  assert.equal(await summary.locator("svg").count(), 0);
+  assert.equal(await summary.getAttribute("aria-current"), "true");
+  assert.equal(await pills.count(), 0, "Only expose the summary to keyboard and assistive technology below 260px");
+  await sidebarResize.dblclick();
+  await page.mouse.move(0, 0);
   assert.equal(await gridButton.getAttribute("aria-current"), "true");
   const iconSize = await gridButton.locator("svg").evaluate(svg => [svg.getAttribute("width"), svg.getAttribute("height")]);
   assert.deepEqual(iconSize, ["14", "14"], "Size the grid icon to match the adjacent sidebar actions");
   const gridBox = (await gridButton.boundingBox())!;
   const trackBox = (await rdRow.locator(".inline-pills").boundingBox())!;
-  assert.ok(gridBox.height === 20 && gridBox.width === 20 && Math.abs(trackBox.height - gridBox.height) <= 1,
-    "Align the instance strip with the 20px square grid button");
+  const gridSize = size === "800x600" ? 18 : 20;
+  assert.ok(gridBox.height === gridSize && gridBox.width === gridSize && Math.abs(trackBox.height - gridBox.height) <= 2,
+    "Keep the grid button square and aligned with the instance strip");
   assert.equal(await pills.count(), 2);
   assert.ok(await pills.evaluateAll(buttons => buttons.every(button => button.querySelector(".dot")?.getBoundingClientRect().width === 5)),
     "Keep regular instance status rings 5px wide");
@@ -734,7 +753,7 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
   await rdRow.getByRole("button", { name: "Add RD frontend pane", exact: true }).click({ trial: true });
   const controlsFit = () => rdRow.evaluate(row => {
     const bounds = row.closest("nav")!.getBoundingClientRect();
-    const buttons = Array.from(row.querySelectorAll("button"), button => button.getBoundingClientRect());
+    const buttons = [...row.querySelectorAll("button")].filter(button => button.checkVisibility()).map(button => button.getBoundingClientRect());
     const { top, height } = row.getBoundingClientRect();
     const center = top + height / 2;
     return row.scrollWidth <= row.clientWidth + 1 && buttons.every((b, i) => b.width > 0 && b.left >= bounds.left - 1
@@ -759,7 +778,8 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
   assert.ok(spacing.nameWidth >= Math.max(20, spacing.prefixWidth),
     "Reserve at least 20px and enough room to read RD before the ellipsis in the five-instance Role name: " + JSON.stringify(spacing));
   assert.ok(spacing.gap >= 3, "Leave at least 3px between the Role name and the instance strip: " + JSON.stringify(spacing));
-  assert.ok(spacing.padding >= 2 && spacing.gridMargin > 0, "Keep at least 2px of pill padding and a separate grid button at the regular width: " + JSON.stringify(spacing));
+  assert.ok(spacing.sidebar <= 284 ? spacing.padding >= 1 : spacing.padding >= 2 && spacing.gridMargin > 0,
+    "Allow tighter padding and grid spacing only on compact five-instance rows: " + JSON.stringify(spacing));
   step(`${spacing.sidebar}px sidebar: five-instance Role name ${spacing.nameWidth}px, gap ${spacing.gap}px, pill padding ${spacing.padding}px per side`);
   await checkTeamRail(team);
   const pulse = () => rdRow.locator(".aggregate-dot").evaluate(el => getComputedStyle(el).animationName);
@@ -768,25 +788,33 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
   await page.emulateMedia({ reducedMotion: "no-preference" });
   assert.notEqual(await pulse(), "none", "Pulse the blocked aggregate using the same animation as the blocked Pane");
   await teamToggle.click();
-  const amberDot = sidebar.locator(".mini-role-dots .dot-amber.pulse");
-  assert.equal(await amberDot.evaluate(dot => getComputedStyle(dot).animationName), "none",
-    "Keep the blocked Pane's amber dot still in the collapsed task");
+  assert.equal(await sidebar.locator(".task-reason-chip").textContent(), "Question",
+    "Show the compact blocked reason chip instead of Role dots on a collapsed blocked task");
+  assert.equal(await sidebar.locator(".mini-role-dots").count(), 0);
   await teamToggle.click();
-  const sidebarResize = page.getByRole("separator", { name: "Resize sidebar" });
   await sidebarResize.press("ArrowLeft");
   assert.ok(await controlsFit() && await rdRole.locator(".tree-role-name").evaluate(el => el.getBoundingClientRect().width > 0),
     "Switch to compact spacing before the five segments squeeze out the Role name when resizing the sidebar");
   await sidebarResize.press("Home");
   await checkTeamRail(team);
-  assert.ok(await controlsFit(), "Keep all five instance segments and action buttons inside the 200px sidebar without overlap");
+  assert.ok(await controlsFit(), "Keep the Role summary and action buttons inside the 200px sidebar without overlap");
+  assert.ok(await summary.isVisible() && !await gridButton.isVisible() && !await rdRow.locator(".inline-pills").isVisible());
+  assert.equal(await summary.getAttribute("aria-current"), "true");
+  await summary.click();
+  await grid.waitFor();
+  await rdRow.locator(".tree-more").click();
+  await contextMenu.getByRole("menuitem", { name: "Open terminals grid", exact: true }).click();
+  await grid.waitFor();
   const compact = await rdRow.evaluate(row => ({
     sidebarWidth: row.closest(".sidebar")!.getBoundingClientRect().width,
     overflow: row.scrollWidth - row.clientWidth,
     nameWidth: row.querySelector(".tree-role-name")!.getBoundingClientRect().width,
   }));
   assert.ok(compact.sidebarWidth === 200 && compact.overflow <= 1 && compact.nameWidth > 0,
-    "Reserve space for the Role name, five Panes and menu at the minimum sidebar width: " + JSON.stringify(compact));
+    "Reserve space for the Role name, summary and menu at the minimum sidebar width: " + JSON.stringify(compact));
   await sidebarResize.dblclick();
+  await gridButton.waitFor();
+  assert.ok(!await summary.isVisible(), "Restore the grid button and hide the summary at 260px or above");
   await rdRow.hover();
   await shot("inline-role-pills");
   step("Five instances fit in one sidebar row while the Role grid supports adding panes");
@@ -804,7 +832,7 @@ async function check(page: Page, size: string, { changes, move, longRole, setSec
   const normalHover = await pills.first().evaluate(el => getComputedStyle(el).backgroundColor);
   await blocked.hover();
   assert.ok(await blocked.evaluate((el, neutral) => getComputedStyle(el).backgroundColor !== neutral
-    && getComputedStyle(el).color === "rgb(252, 211, 77)" && getComputedStyle(el).boxShadow.includes("inset"), normalHover),
+    && getComputedStyle(el).boxShadow.includes("inset"), normalHover) && await usesColorToken(blocked, "color", "--activity-amber"),
     "Keep the amber highlight and selected inset stroke when hovering a blocked instance");
   await pills.nth(1).press("Tab");
   assert.ok(await blocked.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"

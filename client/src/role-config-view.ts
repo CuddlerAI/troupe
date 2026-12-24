@@ -1,8 +1,11 @@
-import type { Role, RoleId, Session, Snapshot, Worktree } from "./generated/contract";
+import type { Cli, Role, RoleId, Session, Snapshot, Worktree } from "./generated/contract";
 import { machineLabel } from "./machine-label";
 import { formatModelSpecText, profileToOption } from "./model-spec";
 import { frozenCliProfiles, paneProfiles } from "./pane-cli";
 import { comparePanes } from "./pane-order";
+import { composePrompt, promptLayers } from "./prompt-layers";
+import { resolveSessionTeam } from "./project-sessions";
+import { repoRoleForMember } from "./repo-config";
 
 function templateStatus(role: Role | undefined, live: Role | undefined) {
   if (!role || !live) return "deleted";
@@ -21,7 +24,7 @@ export function resolveRoleConfigView(
   const live = snapshot.roles.find(role => role.id === roleId);
   if (session.worktreeId && !worktree) return null;
   const added = worktree?.addedRoles.find(added => added.role.id === roleId);
-  const team = worktree?.frozenTeam.team ?? snapshot.teams.find(team => team.id === session.teamId);
+  const team = worktree?.frozenTeam.team ?? resolveSessionTeam(snapshot, session).team;
   const member = team?.config.roles.find(member => member.roleId === roleId) ?? added?.member;
   const frozen = worktree && member;
   const role = frozen ? worktree.frozenTeam.roles.find(role => role.id === roleId) ?? added?.role : live;
@@ -31,10 +34,13 @@ export function resolveRoleConfigView(
   if (!worktree && !manager) return null;
   const project = snapshot.projects.find(project => project.id === manager?.projectId);
   const memberSource = frozen ? "Frozen" : "Live template";
+  const repoRole = project ? repoRoleForMember(project, roleId) : undefined;
+  const projectOnly = repoRole?.status === "projectOnly";
+  const [globalRole, projectRules, projectRoleRules] = promptLayers(projectOnly ? "" : instructions, project?.config.rules ?? "", member?.overrides ?? "");
   const layers = [
-    { name: "Role instructions", source: memberSource, text: instructions },
-    { name: "Team overrides", source: memberSource, text: member?.overrides ?? "" },
-    { name: "Project rules", source: worktree ? "Live · read on pane launch" : "Live template", text: project?.config.rules ?? "" },
+    { ...globalRole, name: projectOnly ? "1 · Global role (skipped)" : globalRole.name, source: memberSource },
+    { ...projectRules, source: worktree ? "Live · read on pane launch" : "Live template" },
+    { ...projectRoleRules, source: memberSource },
   ];
   const tierProfiles = frozen ? frozenCliProfiles(worktree) : snapshot.cliProfiles;
   const activeProfiles = paneProfiles(worktree, snapshot.cliProfiles);
@@ -49,27 +55,50 @@ export function resolveRoleConfigView(
     };
   }
   const tiers = (member?.cliOrder ?? manager?.config.cliOrder ?? []).map(id => ({ id, ...modelInfo(id, "tier") }));
-  const instances = snapshot.panes.flatMap(pane => {
-    if (pane.worktreeId !== worktree?.id || pane.role?.roleId !== roleId || pane.state.kind === "closed") return [];
+  const activePanes = snapshot.panes
+    .filter(pane => pane.worktreeId === worktree?.id && pane.role?.roleId === roleId && pane.state.kind !== "closed")
+    .sort(comparePanes);
+  const instances = activePanes.map(pane => {
     const current = pane.currentProfileId ? modelInfo(pane.currentProfileId, "instance") : null;
     const unconfiguredModel = pane.automaticModel ? "Not started" : "Outside configured tiers";
-    return [{
-      id: pane.id, name: pane.name, agent: pane.role.agent,
+    return {
+      id: pane.id, name: pane.name, agent: pane.role?.agent ?? pane.name,
       machine: machineLabel(snapshot.machines, controlMachineId, pane.machineId),
       model: current?.label ?? unconfiguredModel, ...(current?.flagsText && { flagsText: current.flagsText }),
       mode: pane.automaticModel ? "Auto" : "Manual",
-    }];
-  }).sort(comparePanes);
+    };
+  });
+  const firstPane = activePanes[0];
+  const firstProfileId = firstPane?.currentProfileId ?? tiers[0]?.id;
+  const firstProfile = firstProfileId ? activeProfiles.find(profile => profile.id === firstProfileId) : undefined;
+  const effectiveMachineId = firstPane?.machineId
+    ?? firstProfile?.config.machineId
+    ?? worktree?.primaryMachineId
+    ?? session.managerMachineId
+    ?? project?.config.primaryMachineId
+    ?? controlMachineId
+    ?? null;
+  const effectiveCli: Cli | null = firstProfile?.config.cli ?? null;
+  const effectiveRequest = effectiveMachineId && effectiveCli ? {
+    machineId: effectiveMachineId,
+    cli: effectiveCli,
+    ...(manager?.projectId ? { projectId: manager.projectId } : {}),
+    ...(team?.id ? { teamId: team.id } : {}),
+    roleId,
+    sessionId: session.id,
+  } : null;
   return {
     name: role?.config.name ?? roleId,
     access: role ? (role.config.writesCode === false ? "Read-only" : "Code") : null,
     description: instructions.split("\n").find(line => line.trim())?.trim().replace(/^#+\s*/, "") ?? "",
     sourceLink: (live ?? role)?.sourceLink ?? null,
-    templateStatus: templateStatus(role, live),
-    tiers, instances, layers, composed: layers.map(layer => layer.text).filter(Boolean).join("\n\n"),
+    templateStatus: projectOnly ? "current" : templateStatus(role, live),
+    tiers, instances, layers, composed: composePrompt(layers),
     tierSource: member ? null : "Inherited from Manager on spawn",
     skills: member?.skills ?? [],
-    draftRequest: !worktree && member && manager ? { roleId, teamId: session.teamId, projectId: manager.projectId } : null,
+    frozen: Boolean(frozen),
+    effectiveRequest,
+    draftRequest: !worktree && team && member && manager ? { roleId, teamId: team.id, projectId: manager.projectId } : null,
   };
 }
 

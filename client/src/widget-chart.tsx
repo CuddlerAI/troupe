@@ -1,7 +1,7 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import { useEscapeHandler } from "./escape-stack";
-import type { HealthStatus, WidgetMode, WidgetPayload } from "./generated/contract";
+import type { HealthStatus, WidgetKpi, WidgetMode, WidgetPayload } from "./generated/contract";
 
 type Series = NonNullable<WidgetPayload["series"]>;
 type ProgressData = NonNullable<WidgetPayload["progress"]>;
@@ -104,8 +104,8 @@ function PointTooltip({ anchor, label, id }: { anchor: Element; label: string; i
   return createPortal(<div role="tooltip" className="widget-tooltip" id={id} ref={ref}>{label}</div>, document.body);
 }
 
-function ChartPoint({ as: Tag, label, style, children }: {
-  as: "span" | "td"; label: string; style?: CSSProperties; children?: ReactNode;
+function ChartPoint({ as: Tag, label, tone, style, children }: {
+  as: "span" | "td"; label: string; tone?: HealthStatus | null; style?: CSSProperties; children?: ReactNode;
 }) {
   const id = useId();
   const [anchor, setAnchor] = useState<Element | null>(null);
@@ -120,7 +120,7 @@ function ChartPoint({ as: Tag, label, style, children }: {
     setAnchor(point);
   }
   return <Tag className="widget-point" ref={pointRef} tabIndex={0} style={style} role={Tag === "span" ? "img" : undefined}
-    aria-label={label} aria-describedby={anchor ? id : undefined}
+    data-tone={tone} aria-label={label} aria-describedby={anchor ? id : undefined}
     onMouseEnter={select}
     onMouseLeave={event => {
       if (document.activeElement !== event.currentTarget) dismissPoint(event.currentTarget);
@@ -131,18 +131,50 @@ function ChartPoint({ as: Tag, label, style, children }: {
   </Tag>;
 }
 
-function seriesLabel(x: string, y: number, unit: Series["unit"]) {
-  return `${x} · ${formatDetail(y)}${unit ? " " + unit : ""}`;
+function seriesLabel({ x, y, detail, stack }: Series["points"][number], { unit, stackLabel }: Series) {
+  if (detail) return detail;
+  const value = (n: number) => formatDetail(n) + (unit ? " " + unit : "");
+  return `${x} · ${value(y)}` + (stack == null ? "" : ` · ${stackLabel ?? "Stack"} ${value(stack)}`);
 }
 
-function Line({ series }: { series: Series }) {
+function Metrics({ kpi, badge, standalone }: { kpi: WidgetKpi; badge?: string | null; standalone?: boolean }) {
+  const queue = kpi.secondarySub?.match(/ · queue avg (.+)$/)?.[1];
+  return <div className="widget-metrics" data-mode={standalone ? "kpi" : undefined}>
+    <div>
+      {kpi.label && <span className="widget-metric-label">{kpi.label}</span>}
+      <div className="widget-metric-value">
+        <strong className="mono">{kpi.headline}</strong>
+        {badge && <span className="widget-sample">{standalone ? badge : badge.replace(/ passed$/, "")}</span>}
+      </div>
+      {!kpi.secondaryHeadline && kpi.sub && <span>{kpi.sub}</span>}
+    </div>
+    {kpi.secondaryHeadline && <div>
+      {kpi.secondaryLabel && <span className="widget-metric-label">{kpi.secondaryLabel}</span>}
+      <div className="widget-metric-value">
+        <strong className="mono">{kpi.secondaryHeadline}</strong>
+        <span className="widget-metric-compact">{queue ? "Q " + queue : kpi.secondaryLabel}</span>
+      </div>
+      {kpi.secondarySub && <span className="widget-metric-sub">{kpi.secondarySub}</span>}
+    </div>}
+  </div>;
+}
+
+function Axis({ points, compact }: { points: Series["points"]; compact?: boolean }) {
+  function tick(x: string) {
+    return compact && /^\d+$/.test(x) ? <span title={x}>#{x.slice(-4)}</span> : <span>{x}</span>;
+  }
+  return <span className="widget-axis">{tick(points[0].x)}{points.length > 1 && tick(points[points.length - 1].x)}</span>;
+}
+
+function Line({ series, dual }: { series: Series; dual: boolean }) {
   const { points, unit } = series;
   const values = points.map(point => point.y);
   const low = Math.min(0, ...values);
   const high = Math.max(0, ...values);
+  const step = 96 / Math.max(1, points.length - 1);
   const positions = points.map((point, index) => ({
     ...point,
-    px: points.length === 1 ? 50 : 2 + 96 * index / (points.length - 1),
+    px: points.length === 1 ? 50 : 2 + step * index,
     py: 94 - 88 * (point.y - low) / (high - low || 1),
   }));
   return <div className="widget-line" data-mode="line">
@@ -151,24 +183,49 @@ function Line({ series }: { series: Series }) {
       <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
         <polyline fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke"
           points={positions.map(p => `${p.px},${p.py}`).join(" ")} />
-        {positions.map((point, index) => <circle key={index} cx={point.px} cy={point.py} r="1.3" fill="currentColor" />)}
+        {!dual && positions.map((point, index) => <circle key={index} cx={point.px} cy={point.py} r="1.3" fill="currentColor" />)}
       </svg>
-      {positions.map((point, index) => <ChartPoint as="span" key={index} label={seriesLabel(point.x, point.y, unit)}
-        style={{ left: point.px + "%", top: point.py + "%" }} />)}
+      {positions.map((point, index) => <ChartPoint as="span" key={index} label={seriesLabel(point, series)} tone={point.tone}
+        style={{ left: point.px + "%", top: point.py + "%", width: dual ? `min(16px, ${step}%)` : undefined }} />)}
     </div>
-    <span className="widget-axis"><span>{points[0].x}</span>{points.length > 1 && <span>{points[points.length - 1].x}</span>}</span>
+    <Axis points={points} compact={dual} />
   </div>;
 }
 
 function Bars({ series }: { series: Series }) {
   const max = Math.max(...series.points.map(p => Math.abs(p.y))) || 1;
   return <ul className="widget-bars" data-mode="bar">
-    {series.points.map(({ x, y }, index) => <li key={index}>
-      <ChartPoint as="span" label={seriesLabel(x, y, series.unit)}>
-        <span>{x}</span><i><b style={{ width: `${Math.abs(y) * 100 / max}%` }} /></i><strong>{formatValue(y)}</strong>
+    {series.points.map((point, index) => <li key={index}>
+      <ChartPoint as="span" label={seriesLabel(point, series)}>
+        <span>{point.x}</span><i><b style={{ width: `${Math.abs(point.y) * 100 / max}%` }} /></i><strong>{formatValue(point.y)}</strong>
       </ChartPoint>
     </li>)}
   </ul>;
+}
+
+function StackedBars({ series }: { series: Series }) {
+  const { points, stackLabel } = series;
+  const peak = Math.max(...points.map(p => Math.abs(p.y)));
+  const total = Math.max(...points.map(p => Math.abs(p.y) + (p.stack ?? 0)));
+  const scale = Math.min(total, peak * 2.5 || total) || 1;
+  return <div className="widget-matrix" data-mode="bar">
+    <div className="widget-legend">
+      <span data-tone="ok">Pass</span><span data-tone="error">Fail</span>
+      {stackLabel && <span data-tone="warn">{stackLabel}</span>}
+    </div>
+    <div className="widget-stacks" role="group" aria-label={series.unit || "Runs"}>
+      {points.map((point, index) => {
+        const stack = point.stack ?? 0;
+        const baseHeight = Math.min(stack > 0 ? 95 : 100, Math.max(8, Math.abs(point.y) / scale * 100));
+        const stackHeight = Math.min(100 - baseHeight, Math.max(5, stack / scale * 100));
+        return <ChartPoint key={index} as="span" tone={point.tone} label={seriesLabel(point, series)}>
+          {stack > 0 && <span className="widget-stack" style={{ height: stackHeight + "%" }} />}
+          <span className="widget-exec" style={{ height: baseHeight + "%" }} />
+        </ChartPoint>;
+      })}
+    </div>
+    <Axis points={points} compact />
+  </div>;
 }
 
 function Heatmap({ data }: { data: NonNullable<WidgetPayload["heatmap"]> }) {
@@ -177,7 +234,7 @@ function Heatmap({ data }: { data: NonNullable<WidgetPayload["heatmap"]> }) {
     <thead><tr><th scope="col">Module</th>{data.cols.map((col, i) => <th key={i} scope="col" title={col}>{col}</th>)}</tr></thead>
     <tbody>{data.rows.map(({ name, vals }, row) => <tr key={row}>
       <th scope="row" title={name}>{name}</th>{vals.map((value, col) => <ChartPoint as="td" key={col} label={`${name} · ${data.cols[col]} · ${value}`}>
-        <span style={{ backgroundColor: `rgb(255 255 255 / ${0.05 + 0.54 * value / max})` }}>{value}</span>
+        <span style={{ backgroundColor: `var(--heatmap-${Math.max(1, Math.min(4, 1 + Math.round(3 * value / max)))})` }}>{value}</span>
       </ChartPoint>)}
     </tr>)}</tbody>
   </table>;
@@ -185,8 +242,14 @@ function Heatmap({ data }: { data: NonNullable<WidgetPayload["heatmap"]> }) {
 
 function renderWidgetChart(mode: WidgetMode, payload?: WidgetPayload) {
   if (mode === "progress" && payload?.progress?.items.length) return <Progress data={payload.progress} fallbackTone={payload.status} />;
-  if (mode === "line" && payload?.series?.points.length) return <Line series={payload.series} />;
-  if (mode === "bar" && payload?.series?.points.length) return <Bars series={payload.series} />;
+  if ((mode === "line" || mode === "bar") && payload?.series?.points.length) {
+    const { kpi, series, badge } = payload;
+    const dual = !!kpi?.secondaryHeadline;
+    if (mode === "bar" && !series.points.some(p => p.tone || (dual && p.stack != null))) return <Bars series={series} />;
+    const plot = mode === "line" ? <Line series={series} dual={dual} /> : <StackedBars series={series} />;
+    if (!kpi || (!dual && mode === "line")) return plot;
+    return <div className="widget-combined"><Metrics kpi={kpi} badge={badge} />{plot}</div>;
+  }
   if (mode === "heatmap" && payload?.heatmap?.rows.length) return <Heatmap data={payload.heatmap} />;
   if (mode === "table" && payload?.table?.rows.length) return <table className="widget-table" data-mode="table">
     <thead><tr>{payload.table.columns.map((col, i) => <th scope="col" key={i}>{col}</th>)}</tr></thead>
@@ -194,6 +257,7 @@ function renderWidgetChart(mode: WidgetMode, payload?: WidgetPayload) {
       {row.map((cell, j) => <td key={j} title={cell}>{cell}</td>)}
     </tr>)}</tbody>
   </table>;
+  if (mode === "kpi" && payload?.kpi?.secondaryHeadline) return <Metrics kpi={payload.kpi} badge={payload.badge} standalone />;
   if (mode === "kpi" && payload?.kpi) return <div className="widget-kpi" data-mode="kpi">
     <strong>{payload.kpi.headline}</strong>{payload.kpi.sub && <span>{payload.kpi.sub}</span>}
   </div>;

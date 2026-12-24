@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     rc::Rc,
     time::Duration,
@@ -17,7 +17,36 @@ use tokio::{
     time::{self, timeout},
 };
 
+#[derive(Clone, Default)]
+pub(crate) struct Rewinds(Rc<RefCell<HashSet<String>>>);
+
+pub(crate) struct PausedManager {
+    rewinds: Rewinds,
+    short: String,
+}
+
+impl Rewinds {
+    pub(crate) fn pause(&self, short: &str) -> PausedManager {
+        self.0.borrow_mut().insert(short.to_owned());
+        PausedManager {
+            rewinds: self.clone(),
+            short: short.to_owned(),
+        }
+    }
+
+    pub(crate) fn contains(&self, short: &str) -> bool {
+        self.0.borrow().contains(short)
+    }
+}
+
+impl Drop for PausedManager {
+    fn drop(&mut self) {
+        self.rewinds.0.borrow_mut().remove(&self.short);
+    }
+}
+
 pub struct CommandHandler {
+    pub(crate) rewinds: Rewinds,
     pub config: std::path::PathBuf,
     pub changes: watch::Sender<i64>,
     pub dispatch: Rc<Dispatch>,
@@ -74,7 +103,8 @@ pub fn start(data: &Path, handler: Rc<CommandHandler>) -> Result<JoinHandle<()>>
         let mut workers = HashMap::<(String, String, String), (Option<String>, Task)>::new();
         loop {
             match routes(&db.borrow()) {
-                Ok(routes) => {
+                Ok(mut routes) => {
+                    routes.retain(|(short, _, _), _| !handler.rewinds.contains(short));
                     workers.retain(|_, (_, t)| !t.0.is_finished());
                     workers.retain(|key, (token, _)| routes.get(key) == Some(token));
                     if !routes.is_empty() && stream.is_none() {
@@ -154,6 +184,9 @@ impl Route {
         crate::hc::doc_name(&self.control_id, &self.short, suffix)
     }
     fn cursors(&self) -> Result<Option<(u64, u64)>> {
+        if self.handler.rewinds.contains(&self.short) {
+            return Ok(None);
+        }
         Ok(self.db.borrow().query_row("SELECT hook_seq,command_seq FROM doc_routes WHERE short=? AND machine=? AND control_id=? AND token IS ?",
             params![self.short,self.on,self.control_id,self.token],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
@@ -327,6 +360,9 @@ impl Route {
                 }
                 None => e.data.clone(),
             };
+            if self.handler.rewinds.contains(&self.short) {
+                return Ok(read_any);
+            }
             let found = self.accept_report(e, &body)?;
             self.publish()?;
             let mut read = match &found.transcript {
@@ -336,7 +372,9 @@ impl Route {
                 }
                 None => Ok(()),
             };
-            if let Some(text) = found.permission {
+            if let Some(text) = found.permission
+                && self.cursors()?.is_some()
+            {
                 manager_transcript::permission(&mut self.db.borrow_mut(), &self.short, text)?;
                 self.publish()?;
             }
@@ -519,6 +557,9 @@ impl Route {
             &mut waiter,
         )
         .await?;
+        if self.cursors()?.is_none() {
+            return Ok(OscTurnEnd::None);
+        }
         let outcome = complete_osc_turn(
             &mut self.db.borrow_mut(),
             &self.short,
@@ -561,7 +602,9 @@ impl Route {
         read
     }
     fn finish_turns(&self, read: bool) -> Result<()> {
-        if manager_transcript::finish_turns(&mut self.db.borrow_mut(), &self.short, read)? {
+        if self.cursors()?.is_some()
+            && manager_transcript::finish_turns(&mut self.db.borrow_mut(), &self.short, read)?
+        {
             self.publish()?;
         }
         Ok(())
@@ -629,6 +672,9 @@ impl Route {
             let full = pending.len() >= crate::transcript::READ_LIMIT;
             if !cursor.skipping && !full && !bytes.contains(&b'\n') {
                 continue;
+            }
+            if self.handler.rewinds.contains(&self.short) {
+                return Ok(());
             }
             let Some(consumed) = manager_transcript::store_from_route(
                 &mut self.db.borrow_mut(),
@@ -1192,6 +1238,7 @@ mod tests {
                 &dir.join("state.sqlite3"),
             )?)),
             handler: Rc::new(CommandHandler {
+                rewinds: Default::default(),
                 config: dir.into(),
                 changes: watch::channel(0).0,
                 dispatch,

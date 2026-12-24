@@ -1,4 +1,3 @@
-use crate::domain::PublishFinding;
 use crate::{domain::EntityKey, ids::*};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -46,10 +45,12 @@ pub struct VariableDenied {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PublishBlocked {
-    pub credentials: Vec<PublishFinding>,
-    pub absolute_paths: Vec<PublishFinding>,
-    pub reasons: Vec<String>,
+pub struct DuplicateSkillPackSource {
+    pub canonical_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_pack_id: Option<SkillPackId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_import_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

@@ -117,14 +117,14 @@ pub struct RoleConfig {
     pub writes_code: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkillSelection {
     pub pack_id: SkillPackId,
     pub skill: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamRole {
     pub role_id: RoleId,
@@ -142,7 +142,7 @@ pub struct TeamConfig {
     pub roles: Vec<TeamRole>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SkillSource {
     Git { url: String },
@@ -156,22 +156,6 @@ pub struct SkillPackConfig {
     pub source: SkillSource,
     pub locked_commit: Option<String>,
     pub enabled_skills: Vec<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum OrgSource {
-    Git { url: String, branch: Option<String> },
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgRegistryConfig {
-    #[schemars(length(min = 1))]
-    pub name: String,
-    pub source: OrgSource,
-    #[schemars(regex(pattern = "^([a-f0-9]{40}|[a-f0-9]{64})$"))]
-    pub locked_commit: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

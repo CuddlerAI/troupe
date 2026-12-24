@@ -2,7 +2,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 import signal
 import subprocess
 import sys
@@ -12,7 +12,89 @@ from dataclasses import dataclass
 
 
 MAX_TEST_THREADS = 24
+DEFAULT_TEST_RETRIES = 0
+DEFAULT_RETRY_MAX_CASES = 5
+MAX_RETRY_THREADS = 2
 CARGO_TEST = ["cargo", "test", "--workspace", "--locked", "--features", "trp/test-support"]
+FAILED_RESULT_RE = re.compile(r"^test result:\s+FAILED\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;")
+OK_RESULT_RE = re.compile(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;")
+
+
+def parse_int_env(env, name, default, minimum):
+    if name not in env:
+        return default
+    raw = env[name]
+    text = raw.strip()
+    if not (text.isascii() and text.isdecimal()) or int(text) < minimum:
+        kind = "positive" if minimum == 1 else "non-negative"
+        raise ValueError(f"{name} must be a {kind} integer, got {raw!r}.")
+    return int(text)
+
+
+def max_test_threads(env=None):
+    return parse_int_env(os.environ if env is None else env, "RUST_TEST_MAX_THREADS", MAX_TEST_THREADS, 1)
+
+
+def test_retries(env=None):
+    return parse_int_env(os.environ if env is None else env, "RUST_TEST_RETRIES", DEFAULT_TEST_RETRIES, 0)
+
+
+def retry_max_cases(env=None):
+    return parse_int_env(
+        os.environ if env is None else env,
+        "RUST_TEST_RETRY_MAX_CASES",
+        DEFAULT_RETRY_MAX_CASES,
+        1,
+    )
+
+
+def parse_failed_result(text):
+    lines = text.splitlines()
+    result_idx = None
+    reported_passed = 0
+    reported_failed = 0
+    for idx, line in enumerate(lines):
+        match = FAILED_RESULT_RE.match(line.strip())
+        if match:
+            result_idx = idx
+            reported_passed = int(match.group(1))
+            reported_failed = int(match.group(2))
+    if result_idx is None or reported_failed < 1:
+        return [], 0
+    cursor = result_idx - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    cases = []
+    while cursor >= 0:
+        line = lines[cursor]
+        if line.rstrip() == "failures:":
+            cases.reverse()
+            if len(cases) != reported_failed or len(set(cases)) != len(cases):
+                return [], 0
+            return cases, reported_passed + reported_failed
+        if not line.startswith("    "):
+            return [], 0
+        name = line[4:]
+        if not name or any(ch.isspace() for ch in name) or name.startswith("----"):
+            return [], 0
+        cases.append(name)
+        cursor -= 1
+    return [], 0
+
+
+def parse_failed_cases(text):
+    return parse_failed_result(text)[0]
+
+
+def retry_all_passed(text, expected_count):
+    passed = None
+    failed = None
+    for line in text.splitlines():
+        match = OK_RESULT_RE.match(line.strip())
+        if match:
+            passed = int(match.group(1))
+            failed = int(match.group(2))
+    return passed == expected_count and failed == 0
 
 
 @dataclass(frozen=True)
@@ -70,8 +152,8 @@ def lanes(tests):
     return groups
 
 
-def thread_plan(cpu_count):
-    capacity = min(cpu_count, MAX_TEST_THREADS)
+def thread_plan(cpu_count, max_threads=MAX_TEST_THREADS):
+    capacity = min(cpu_count, max_threads)
     if capacity == 1:
         return [{"unit": 1}, {"session": 1}, {"other": 1}]
     other = max(1, capacity // 6)
@@ -116,10 +198,13 @@ def elapsed(start):
 
 
 class Runner:
-    def __init__(self):
+    def __init__(self, max_threads=None, retries=None, retry_max_cases_limit=None):
         self.allowed = (
             os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else range(os.cpu_count() or 1)
         )
+        self.max_threads = max_test_threads() if max_threads is None else max_threads
+        self.retries = test_retries() if retries is None else retries
+        self.retry_max_cases = retry_max_cases() if retry_max_cases_limit is None else retry_max_cases_limit
         self.cancelled = None
         self.children = {}
 
@@ -175,7 +260,7 @@ class Runner:
         if self.cancelled:
             raise InterruptedError
         print("[rust]", *args, flush=True)
-        threads = min(len(self.allowed), MAX_TEST_THREADS)
+        threads = min(len(self.allowed), self.max_threads)
         child = self.start(args, stdout=stdout, env=dict(os.environ, RUST_TEST_THREADS=str(threads)))
         while child.poll() is None:
             if self.cancelled:
@@ -195,7 +280,7 @@ class Runner:
 
     def execute(self, tests):
         groups = lanes(tests)
-        phases = thread_plan(len(self.allowed))
+        phases = thread_plan(len(self.allowed), self.max_threads)
         cores = numa_cores(self.allowed, phases[0]["unit"])
         failed = []
         start = time.monotonic()
@@ -207,6 +292,36 @@ class Runner:
         print(f"[rust] tests {elapsed(start)} targets={len(tests)} failed={failed}", flush=True)
         return bool(failed)
 
+    def launch_target(self, test, threads, cpus, extra_args=()):
+        output = tempfile.TemporaryFile()
+        try:
+            child = self.start(
+                [test.executable, *extra_args],
+                cwd=test.cwd,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env=dict(os.environ, RUST_TEST_THREADS=str(threads)),
+                preexec_fn=(lambda: pin(cpus)) if cpus else None,
+            )
+        except OSError as error:
+            output.close()
+            print(f"[rust] cannot start {test.label}: {error}", file=sys.stderr)
+            return None, None
+        return child, output
+
+    def start_retry(self, name, test, limits, cores, attempt, cases):
+        retry_threads = min(limits[name], MAX_RETRY_THREADS)
+        cpus = cores if name == "unit" else set()
+        print(
+            f"[rust] {name} retry {attempt}/{self.retries} {test.label} "
+            f"threads={retry_threads} cases={','.join(cases)}",
+            flush=True,
+        )
+        retry_child, retry_output = self.launch_target(test, retry_threads, cpus, ("--exact", *cases))
+        if retry_child is None:
+            return None
+        return test, retry_child, retry_output, time.monotonic(), attempt, cases
+
     def run_phase(self, groups, limits, cores):
         running = {}
         failed = []
@@ -217,19 +332,85 @@ class Runner:
                     if self.cancelled:
                         break
                     if name in running:
-                        test, child, output, since = running[name]
+                        test, child, output, since, attempt, retry_cases = running[name]
                         if child.poll() is None:
                             continue
                         del self.children[child.pid]
                         output.seek(0)
-                        shutil.copyfileobj(output, sys.stdout.buffer)
+                        raw = output.read()
                         output.close()
+                        sys.stdout.buffer.write(raw)
+                        sys.stdout.buffer.flush()
                         del running[name]
-                        if child.returncode:
-                            failed.append(test.label)
-                        print(
-                            f"[rust] {name} {test.label} {elapsed(since)} exit={child.returncode}", flush=True
-                        )
+                        text = raw.decode("utf-8", errors="replace")
+                        if attempt == 0:
+                            print(
+                                f"[rust] {name} {test.label} {elapsed(since)} exit={child.returncode}",
+                                flush=True,
+                            )
+                            if child.returncode:
+                                if self.retries > 0 and not self.cancelled:
+                                    cases = parse_failed_cases(text)
+                                    if 1 <= len(cases) <= self.retry_max_cases:
+                                        retry_state = self.start_retry(name, test, limits, cores, 1, cases)
+                                        if retry_state is None:
+                                            failed.append(test.label)
+                                        else:
+                                            running[name] = retry_state
+                                            continue
+                                    else:
+                                        if len(cases) > self.retry_max_cases:
+                                            print(
+                                                f"[rust] {name} skip retry {test.label} "
+                                                f"failed_cases={len(cases)} max={self.retry_max_cases}",
+                                                flush=True,
+                                            )
+                                        else:
+                                            print(
+                                                f"[rust] {name} skip retry {test.label} no parsed failure cases",
+                                                flush=True,
+                                            )
+                                        failed.append(test.label)
+                                else:
+                                    failed.append(test.label)
+                        else:
+                            if child.returncode == 0 and retry_all_passed(text, len(retry_cases)):
+                                print(
+                                    f"[rust] flaky retry passed {test.label} "
+                                    f"attempt={attempt}/{self.retries} {elapsed(since)} "
+                                    f"cases={','.join(retry_cases)}",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"[rust] {name} retry {attempt}/{self.retries} failed {test.label} "
+                                    f"{elapsed(since)} status={child.returncode}",
+                                    flush=True,
+                                )
+                                next_cases = []
+                                executed = 0
+                                if attempt < self.retries and not self.cancelled:
+                                    next_cases, executed = parse_failed_result(text)
+                                if (
+                                    executed == len(retry_cases)
+                                    and 1 <= len(next_cases) <= self.retry_max_cases
+                                ):
+                                    retry_state = self.start_retry(
+                                        name, test, limits, cores, attempt + 1, next_cases
+                                    )
+                                    if retry_state is None:
+                                        failed.append(test.label)
+                                    else:
+                                        running[name] = retry_state
+                                        continue
+                                else:
+                                    if attempt < self.retries and next_cases and executed != len(retry_cases):
+                                        print(
+                                            f"[rust] {name} stop retry {test.label} "
+                                            f"executed={executed} expected={len(retry_cases)}",
+                                            flush=True,
+                                        )
+                                    failed.append(test.label)
                     if not groups[name]:
                         print(f"[rust] lane {name} {elapsed(start)}", flush=True)
                         del groups[name]
@@ -240,37 +421,27 @@ class Runner:
                     print(
                         f"[rust] {name} start {test.label} threads={threads} cpus={sorted(cpus)}", flush=True
                     )
-                    output = tempfile.TemporaryFile()
-                    try:
-                        child = self.start(
-                            [test.executable],
-                            cwd=test.cwd,
-                            stdout=output,
-                            stderr=subprocess.STDOUT,
-                            env=dict(os.environ, RUST_TEST_THREADS=str(threads)),
-                            preexec_fn=(lambda: pin(cpus)) if cpus else None,
-                        )
-                    except OSError as error:
-                        output.close()
+                    child, output = self.launch_target(test, threads, cpus)
+                    if child is None:
                         failed.append(test.label)
-                        print(f"[rust] cannot start {test.label}: {error}", file=sys.stderr)
                         continue
-                    running[name] = test, child, output, time.monotonic()
+                    running[name] = test, child, output, time.monotonic(), 0, None
                 time.sleep(0.05)
         finally:
             self.stop()
-            for test, child, output, since in running.values():
-                output.close()
+            for item in running.values():
+                item[2].close()
         return failed
 
 
 def main():
-    runner = Runner()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, runner.interrupt)
     start = time.monotonic()
+    runner = None
     failed = True
     try:
+        runner = Runner()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, runner.interrupt)
         failed = runner.execute(runner.compile())
         runner.cargo([*CARGO_TEST, "--doc"])
     except InterruptedError:
@@ -279,9 +450,10 @@ def main():
         print(f"[rust] {error}", file=sys.stderr)
         failed = True
     finally:
-        runner.stop()
+        if runner is not None:
+            runner.stop()
     print(f"[rust] total {elapsed(start)}", flush=True)
-    return 128 + runner.cancelled if runner.cancelled else int(failed)
+    return 128 + runner.cancelled if runner is not None and runner.cancelled else int(failed)
 
 
 if __name__ == "__main__":

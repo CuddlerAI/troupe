@@ -15,6 +15,7 @@ export interface Suggestion {
   name: string;
   description: string;
   source: "builtIn" | SkillSuggestionSource;
+  packName?: string;
 }
 
 export function detectComposerTrigger(text: string, start: number, end: number): ComposerTrigger | null {
@@ -39,18 +40,36 @@ function subsequence(text: string, query: string) {
   return true;
 }
 
-export function searchRelevance(suggestion: Pick<Suggestion, "name" | "description">, query: string) {
+function wordBoundaryMatch(raw: string, lower: string, query: string): boolean {
+  const boundaries = raw.matchAll(/(?<=[^\p{L}\p{N}])|(?<=\p{Ll})(?=\p{Lu})/gu);
+  for (const boundary of boundaries) {
+    if (lower.startsWith(query, boundary.index)) return true;
+  }
+  return false;
+}
+
+export function searchRelevance(
+  suggestion: Pick<Suggestion, "name" | "description" | "packName">,
+  query: string,
+) {
   const name = suggestion.name.toLowerCase();
   if (name === query) return 0;
   if (name.startsWith(query)) return 1;
-  const boundaries = suggestion.name.matchAll(/(?<=[^\p{L}\p{N}])|(?<=\p{Ll})(?=\p{Lu})/gu);
-  for (const boundary of boundaries) {
-    if (name.startsWith(query, boundary.index)) return 2;
-  }
+  if (wordBoundaryMatch(suggestion.name, name, query)) return 2;
   if (name.includes(query)) return 3;
+  const rawPack = suggestion.packName?.trim() ?? "";
+  const pack = rawPack.toLowerCase();
+  if (pack) {
+    if (pack === query) return 4;
+    if (pack.startsWith(query)) return 5;
+    if (wordBoundaryMatch(rawPack, pack, query)) return 6;
+    if (pack.includes(query)) return 7;
+  }
   const description = suggestion.description.toLowerCase();
-  if (description.includes(query)) return 4;
-  if (subsequence(name, query) || subsequence(description, query)) return 5;
+  if (description.includes(query)) return 8;
+  if (subsequence(name, query)) return 9;
+  if (pack && subsequence(pack, query)) return 10;
+  if (subsequence(description, query)) return 11;
   return Infinity;
 }
 
@@ -68,7 +87,16 @@ export function orderedSuggestionGroups(
   const commands: Suggestion[] = trigger.kind === "slash" && trigger.atPromptStart
     ? suggestions.commands.map(command => ({ ...command, kind: "command", source: "builtIn" }))
     : [];
-  const skills: Suggestion[] = suggestions.skills.map(skill => ({ ...skill, kind: "skill" }));
+  const skills: Suggestion[] = suggestions.skills.map(skill => {
+    const packName = skill.source === "pack" ? skill.packName?.trim() : undefined;
+    return {
+      kind: "skill",
+      name: skill.name,
+      description: skill.description,
+      source: skill.source,
+      ...(packName ? { packName } : {}),
+    };
+  });
   const query = trigger.query.toLowerCase();
   const groups = [
     { label: "Commands" as const, rows: ranked(commands, query) },

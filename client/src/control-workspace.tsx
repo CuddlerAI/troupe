@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useStore } from "zustand";
+import type { AppearanceApi } from "./appearance-api";
+import type { BrowserPreferenceApi } from "./browser-preference-api";
 import type { BrowserApi } from "./browser-api";
 import { observeClientActivity } from "./client-activity";
 import { ControlConnectionsContext } from "./connection-status";
@@ -21,6 +23,8 @@ import type { WindowChrome } from "./window-chrome";
 import { XtermScreen } from "./xterm-screen";
 
 export interface DesktopBridge {
+  appearance?: AppearanceApi;
+  browserPreference?: BrowserPreferenceApi;
   updater?: DesktopUpdaterApi;
   onPower?(listener: (event: PowerEvent) => void): () => void;
   browser?: BrowserApi;

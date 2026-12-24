@@ -54,23 +54,76 @@ test("root colors, text sizes and radii match the UI/UX baseline", () => {
   });
 });
 
-test("only :root defines the global semantic colors", () => {
+test("root palettes define the daylight baseline and isolate terminal and PCB surfaces", () => {
+  const light = ':root[data-theme="light"]';
+  const surface = light + '[data-terminal-surface="match-theme"]';
+  checkDeclarations("style.css", light, {
+    "--background": "#ffffff",
+    "--window-bg": "#f4f4f5",
+    "--sidebar": "#f4f4f5",
+    "--sidebar-accent": "#e6e6ea",
+    "--card": "#ffffff",
+    "--card-elevated": "#ffffff",
+    "--popover": "#ffffff",
+    "--secondary": "#eaecef",
+    "--accent": "#dfe2e7",
+    "--foreground": "#111111",
+    "--muted-foreground": "#52525b",
+    "--dim-foreground": "#63636e",
+    "--primary": "#171717",
+    "--primary-foreground": "#ffffff",
+    "--primary-hover": "#000000",
+    "--amber": "#a84b08",
+    "--blue": "#1d4ed8",
+    "--green": "#157347",
+    "--red": "#c81e1e",
+    "--cyan": "#0369a1",
+    "--violet": "#6d28d9",
+  });
+  checkDeclarations("style.css", ":root", { "--terminal-bg": "#070707", "--pcb-bg": "#080d13" });
+  checkDeclarations("style.css", surface, { "--terminal-bg": "var(--console-bg)", "--pcb-bg": "var(--blueprint-bg)" });
   const src = path.join(__dirname, "../src");
   const colors = new Set();
-  postcss.parse(readFileSync(path.join(src, "style.css"), "utf8")).walkRules(":root", rule => {
+  const palette = /^:root(?:\[data-theme=(["']?)(?:light|dark)\1\])?$/;
+  postcss.parse(readFileSync(path.join(src, "style.css"), "utf8")).walkRules(rule => {
+    if (rule.parent.type !== "root" || (!palette.test(rule.selector) && rule.selector !== surface)) return;
     rule.walkDecls(/^--/, decl => {
-      if (/^(#|rgba?\()/.test(decl.value)) colors.add(decl.prop);
+      if (rule.selector === surface || /^(#|rgba?\()/.test(decl.value)) colors.add(decl.prop);
     });
   });
   const overrides = [];
   for (const file of readdirSync(src).filter(name => name.endsWith(".css"))) {
     const source = path.join(src, file);
     postcss.parse(readFileSync(source, "utf8"), { from: source }).walkDecls(/^--/, decl => {
-      if (colors.has(decl.prop) && decl.parent.selector !== ":root")
-        overrides.push(`${file}:${decl.source.start.line} Do not override global baseline ${decl.prop} outside :root. Reuse the :root definition.`);
+      if (!colors.has(decl.prop)) return;
+      if (file === "style.css" && decl.parent.parent?.type === "root") {
+        if (palette.test(decl.parent.selector)) return;
+        if (decl.parent.selector === surface && /^--(terminal|pcb)-/.test(decl.prop) && /^var\(--[\w-]+\)$/.test(decl.value)) return;
+      }
+      overrides.push(`${file}:${decl.source.start.line} Define ${decl.prop} in a top-level style.css palette. Use only terminal or PCB aliases for Match theme.`);
     });
   }
   assert.deepEqual(overrides, []);
+});
+
+test("PixelBot paths use semantic parts defined by the PCB palette", () => {
+  const source = readFileSync(path.join(__dirname, "../src/pixel-bots.ts"), "utf8");
+  assert.doesNotMatch(source, /#[\da-f]{3,8}\b/i, "Route PixelBot colors through --pcb-bot-* tokens in style.css");
+  const { botHeads, botFrames } = require("../dist/src/pixel-bots.js");
+  const parts = new Set([...Object.values(botHeads), ...Object.values(botFrames).flat()].flatMap(Object.keys));
+  const css = readFileSync(path.join(__dirname, "../src/style.css"), "utf8");
+  for (const part of parts) {
+    assert.ok(css.includes(`--pcb-bot-${part}:`), `Define --pcb-bot-${part} in the PCB palette`);
+  }
+});
+
+test("desktop startup backgrounds match both window color tokens", () => {
+  const { prepareAppearance } = require("../dist/src/appearance-main.js");
+  for (const dark of [true, false]) {
+    const native = { themeSource: "system", shouldUseDarkColors: dark };
+    const { backgroundColor } = prepareAppearance(path.join(__dirname, "missing-user-data"), native);
+    checkDeclarations("style.css", dark ? ":root" : ':root[data-theme="light"]', { "--window-bg": backgroundColor });
+  }
 });
 
 test("the connection card title uses the baseline heading size", () => {

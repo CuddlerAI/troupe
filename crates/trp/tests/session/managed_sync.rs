@@ -36,7 +36,7 @@ trp archive > "$HOME/archived-$TROUPE_SESSION" 2>&1"#]},
     let db = rusqlite::Connection::open(primary.root().join("data/state.sqlite3"))?;
     add_panes::insert_ssh_machine(&db, &machine, "worker")?;
     let manager = setup(&mut c, &primary, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let mut previous_cache = None;
     let mut archives = Vec::new();
     let tasks = if removal == Removal::Project { 2 } else { 1 };

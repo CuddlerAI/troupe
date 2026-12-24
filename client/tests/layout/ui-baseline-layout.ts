@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium, type Browser, type Page } from "playwright-core";
-import { checkUiBaseline } from "./browser";
+import { checkEqualRowCards, checkUiBaseline } from "./browser";
 
 const tmp = mkdtempSync(join(__dirname, "ui-baseline-"));
 let browser: Browser;
@@ -20,9 +20,9 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-async function check(label: string, content: string, css = "") {
+async function check(label: string, content: string, css = "", theme = "dark") {
   await page.setContent(`<!doctype html>
-    <style>
+    <html data-theme="${theme}"><style>
       :root { color-scheme: dark; --window-bg: #111; background: var(--window-bg); color: #eee; }
       body { margin: 0; }
       .overlay { position: fixed; top: 0; right: 0; background: #222; }
@@ -34,6 +34,14 @@ async function check(label: string, content: string, css = "") {
 
 void test("readable dark window with an interactive overlay", async () => {
   await check("valid", '<p>Readable</p><div class="overlay">Menu</div>', ".overlay { -webkit-app-region: no-drag; }");
+});
+
+void test("light windows enforce their own scheme, background and contrast", async () => {
+  const css = ":root { --window-bg: #f4f4f5; color-scheme: light; color: #111; }";
+  await check("day", "Readable", css, "light");
+  await assert.rejects(check("missing", "", "", ""), /Set data-theme/);
+  await assert.rejects(check("scheme", "", "", "light"), /Set color-scheme: light/);
+  await assert.rejects(check("contrast", "Unreadable", css + "body { color: #aaa; }", "light"), /contrast=.*4.5:1/);
 });
 
 void test("hidden, clipped, disabled, fading and non-UI text is excluded", async () => {
@@ -106,4 +114,33 @@ void test("root overflow and shifted bounds are checked independently of the win
     /\[overflow\] #root horizontal overflow:.*810.*Constrain/);
   await assert.rejects(check("offset", "", "#root { transform:translateX(-2px); }"),
     /\[offset\] #root horizontal overflow:.*bounds=-2.*Constrain/);
+});
+
+void test("checkEqualRowCards allows equal same-row cards and stacked single-column cards while rejecting mismatched widths, heights and dead selectors", async () => {
+  await page.setContent(`<!doctype html>
+    <style>
+      .equal { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+      .stacked { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .uneven-width { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 10px; align-items: stretch; }
+      .uneven-height { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+      .card { background: #171717; padding: 10px; }
+    </style>
+    <div class="equal"><div class="card">Short</div><div class="card">Line 1<br>Line 2<br>Line 3</div></div>
+    <div class="stacked"><div class="card">One line</div><div class="card">Line 1<br>Line 2<br>Line 3</div></div>
+    <div class="uneven-width"><div class="card">Left</div><div class="card">Right</div></div>
+    <div class="uneven-height"><div class="card">Short</div><div class="card">Tall 1<br>Tall 2<br>Tall 3</div></div>`);
+  await checkEqualRowCards(page, ".equal", ".card", "equal");
+  await checkEqualRowCards(page, ".stacked", ".card", "stacked");
+  await assert.rejects(
+    checkEqualRowCards(page, ".uneven-width", ".card", "uneven-width"),
+    /\[uneven-width\] \.uneven-width > \.card row 1 has unequal sibling card sizes \(card 1: .*card 2: .*\).*repeat\(N, minmax\(0, 1fr\)\).*align-items: stretch/,
+  );
+  await assert.rejects(
+    checkEqualRowCards(page, ".uneven-height", ".card", "uneven-height"),
+    /\[uneven-height\] \.uneven-height > \.card row 1 has unequal sibling card sizes \(card 1: .*card 2: .*\).*align-items: stretch/,
+  );
+  await assert.rejects(
+    checkEqualRowCards(page, ".missing-grid", ".card", "missing"),
+    /\[missing\] No visible container matched "\.missing-grid"/,
+  );
 });

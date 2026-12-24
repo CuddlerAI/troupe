@@ -1,11 +1,12 @@
 use crate::conversation_files;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, ErrorKind, Read},
+    io::{self, ErrorKind, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
 };
 use troupe_contract::{
@@ -21,6 +22,9 @@ const SCAN_FILES: usize = 5000;
 const SCAN_BYTES: usize = 32 * 1024 * 1024;
 const FILE_BYTES: usize = 1024 * 1024;
 const PREVIEW_BYTES: u32 = 128 * 1024;
+pub(crate) const IMAGE_INLINE_BYTES: usize = 512 * 1024;
+pub(crate) const IMAGE_PREVIEW_MAX_BYTES: u64 = 5 * 1024 * 1024;
+pub(crate) const READ_CHUNK_MAX_BYTES: u32 = 512 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,9 +50,38 @@ pub enum Operation {
         path: String,
         max_bytes: Option<u32>,
     },
+    Stat {
+        path: String,
+    },
+    ReadChunk {
+        path: String,
+        offset: u64,
+        limit: u32,
+    },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExplorerStatKind {
+    Directory,
+    File,
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerStat {
+    pub kind: ExplorerStatKind,
+    pub path: String,
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerFileChunk {
+    pub base64: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MachineErrorKind {
     InvalidInput,
@@ -117,15 +150,72 @@ impl Root {
     }
 }
 
-fn list(root: &Root, root_id: String, path: String) -> io::Result<ExplorerListResult> {
-    let dir = root.open(&path)?;
-    let relative: PathBuf = Path::new(&path)
+fn normalize_relative(path: &str) -> PathBuf {
+    Path::new(path)
         .components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn stat(root: &Root, path: String) -> io::Result<ExplorerStat> {
+    let file = root.open(&path)?;
+    let meta = file.metadata()?;
+    let kind = if meta.is_dir() {
+        ExplorerStatKind::Directory
+    } else if meta.is_file() {
+        ExplorerStatKind::File
+    } else {
+        return Err(invalid("Target must be a regular file or directory"));
+    };
+    Ok(ExplorerStat {
+        kind,
+        path: normalize_relative(&path).to_string_lossy().into_owned(),
+    })
+}
+
+fn read_chunk(root: &Root, path: String, offset: u64, limit: u32) -> io::Result<ExplorerFileChunk> {
+    let mut file = root.open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid("Only regular files can be previewed"));
+    }
+    let size_bytes = meta.len();
+    let capped = limit.min(READ_CHUNK_MAX_BYTES) as u64;
+    if capped == 0 || offset >= size_bytes {
+        return Ok(ExplorerFileChunk {
+            base64: String::new(),
+            size_bytes,
+        });
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::with_capacity(capped.min(size_bytes - offset) as usize);
+    file.take(capped).read_to_end(&mut bytes)?;
+    Ok(ExplorerFileChunk {
+        base64: STANDARD.encode(&bytes),
+        size_bytes,
+    })
+}
+
+fn list(root: &Root, root_id: String, path: String) -> io::Result<ExplorerListResult> {
+    let dir = root.open(&path)?;
+    let relative = normalize_relative(&path);
     if !dir.metadata()?.is_dir() {
         return Err(invalid("Target path is not a directory"));
     }
@@ -183,14 +273,78 @@ fn read_file(
     path: String,
     max_bytes: Option<u32>,
 ) -> io::Result<ExplorerFileContent> {
-    let file = root.open(&path)?;
+    let mut file = root.open(&path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(invalid("Only regular files can be previewed"));
     }
+    let mut header = Vec::with_capacity(12);
+    (&mut file).take(12).read_to_end(&mut header)?;
+    if let Some(mime) = detect_image_mime(&header) {
+        let size_bytes = meta.len();
+        if size_bytes > IMAGE_PREVIEW_MAX_BYTES {
+            return Ok(ExplorerFileContent {
+                root_id,
+                path,
+                size_bytes,
+                binary: true,
+                truncated: true,
+                content: String::new(),
+                image_mime: Some(mime.to_owned()),
+                image_base64: None,
+            });
+        }
+        if size_bytes > IMAGE_INLINE_BYTES as u64 {
+            return Ok(ExplorerFileContent {
+                root_id,
+                path,
+                size_bytes,
+                binary: true,
+                truncated: false,
+                content: String::new(),
+                image_mime: Some(mime.to_owned()),
+                image_base64: None,
+            });
+        }
+        let remaining = (IMAGE_INLINE_BYTES + 1).saturating_sub(header.len()) as u64;
+        (&mut file).take(remaining).read_to_end(&mut header)?;
+        if header.len() > IMAGE_INLINE_BYTES {
+            let current_size = file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(header.len() as u64)
+                .max(header.len() as u64);
+            return Ok(ExplorerFileContent {
+                root_id,
+                path,
+                size_bytes: current_size,
+                binary: true,
+                truncated: current_size > IMAGE_PREVIEW_MAX_BYTES,
+                content: String::new(),
+                image_mime: Some(mime.to_owned()),
+                image_base64: None,
+            });
+        }
+        return Ok(ExplorerFileContent {
+            root_id,
+            path,
+            size_bytes: header.len() as u64,
+            binary: true,
+            truncated: false,
+            content: String::new(),
+            image_mime: Some(mime.to_owned()),
+            image_base64: Some(STANDARD.encode(&header)),
+        });
+    }
     let limit = max_bytes.unwrap_or(PREVIEW_BYTES).min(512 * 1024) as usize;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let want = limit + 1;
+    let mut bytes = header;
+    if bytes.len() > want {
+        bytes.truncate(want);
+    } else if bytes.len() < want {
+        file.take((want - bytes.len()) as u64)
+            .read_to_end(&mut bytes)?;
+    }
     let truncated = bytes.len() > limit;
     let text = if bytes.contains(&0) {
         None
@@ -212,6 +366,8 @@ fn read_file(
         content: text
             .map(|text| text[..text.floor_char_boundary(limit.min(text.len()))].to_owned())
             .unwrap_or_default(),
+        image_mime: None,
+        image_base64: None,
     })
 }
 
@@ -342,18 +498,34 @@ impl Request {
             Operation::Search { mode, query, limit } => {
                 json!(search(&root, self.root_id, mode, query, limit)?)
             }
+            Operation::Stat { path } => json!(stat(&root, path)?),
+            Operation::ReadChunk {
+                path,
+                offset,
+                limit,
+            } => json!(read_chunk(&root, path, offset, limit)?),
         })
+    }
+}
+
+fn machine_error_kind(error: &io::Error) -> MachineErrorKind {
+    if matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    {
+        MachineErrorKind::InvalidInput
+    } else if error.kind() == ErrorKind::NotFound {
+        MachineErrorKind::NotFound
+    } else {
+        MachineErrorKind::Internal
     }
 }
 
 pub fn run(payload: &str) -> anyhow::Result<()> {
     let request: Request = serde_json::from_str(payload)?;
     let result = request.execute().map_err(|e| MachineError {
-        code: match e.kind() {
-            ErrorKind::InvalidInput | ErrorKind::NotADirectory => MachineErrorKind::InvalidInput,
-            ErrorKind::NotFound => MachineErrorKind::NotFound,
-            _ => MachineErrorKind::Internal,
-        },
+        code: machine_error_kind(&e),
         message: format!("Cannot access Explorer directory or file: {e}"),
     });
     println!("{}", serde_json::to_string(&result)?);
@@ -758,6 +930,240 @@ mod tests {
             read_file(&root, "project".into(), "internal-link".into(), None)?.content,
             "allowed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stat_classifies_files_directories_root_missing_and_escaping_symlinks() -> io::Result<()> {
+        let (_dir, root) = fixture()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("secret"), "outside")?;
+        fs::create_dir_all(root.path.join("nested/sub"))?;
+        fs::write(root.path.join("nested/doc.md"), "hello")?;
+        symlink(outside.path().join("secret"), root.path.join("escape-file"))?;
+        symlink(outside.path(), root.path.join("escape-dir"))?;
+        symlink("nested/doc.md", root.path.join("internal-link"))?;
+        symlink("cycle", root.path.join("cycle"))?;
+
+        for root_input in ["", ".", "./"] {
+            assert_eq!(
+                stat(&root, root_input.into())?,
+                ExplorerStat {
+                    kind: ExplorerStatKind::Directory,
+                    path: String::new(),
+                }
+            );
+        }
+        assert_eq!(
+            stat(&root, "./nested//sub/".into())?,
+            ExplorerStat {
+                kind: ExplorerStatKind::Directory,
+                path: "nested/sub".into(),
+            }
+        );
+        assert_eq!(
+            stat(&root, "./nested//doc.md".into())?,
+            ExplorerStat {
+                kind: ExplorerStatKind::File,
+                path: "nested/doc.md".into(),
+            }
+        );
+        assert_eq!(
+            stat(&root, "internal-link".into())?,
+            ExplorerStat {
+                kind: ExplorerStatKind::File,
+                path: "internal-link".into(),
+            }
+        );
+        assert_eq!(
+            stat(&root, "nested/absent.md".into()).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            machine_error_kind(&stat(&root, "cycle".into()).unwrap_err()),
+            MachineErrorKind::InvalidInput
+        );
+        for bad in [
+            "..",
+            "nested/../doc.md",
+            "/etc/hosts",
+            "a\0b",
+            "escape-file",
+            "escape-dir",
+            "escape-dir/secret",
+        ] {
+            assert_eq!(
+                stat(&root, bad.into()).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_chunk_clamps_limit_handles_boundaries_and_rejects_escapes() -> io::Result<()> {
+        let (_dir, root) = fixture()?;
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("secret"), "secret")?;
+        symlink(outside.path().join("secret"), root.path.join("escape"))?;
+        fs::create_dir(root.path.join("subdir"))?;
+
+        let total = READ_CHUNK_MAX_BYTES as usize + 1234;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        fs::write(root.path.join("blob.bin"), &payload)?;
+
+        let first = read_chunk(&root, "blob.bin".into(), 0, u32::MAX)?;
+        assert_eq!(first.size_bytes, total as u64);
+        let first_bytes = STANDARD.decode(&first.base64).unwrap();
+        assert_eq!(first_bytes.len(), READ_CHUNK_MAX_BYTES as usize);
+        assert_eq!(first_bytes, payload[..READ_CHUNK_MAX_BYTES as usize]);
+
+        let second = read_chunk(
+            &root,
+            "blob.bin".into(),
+            READ_CHUNK_MAX_BYTES as u64,
+            READ_CHUNK_MAX_BYTES,
+        )?;
+        assert_eq!(second.size_bytes, total as u64);
+        let second_bytes = STANDARD.decode(&second.base64).unwrap();
+        assert_eq!(second_bytes, payload[READ_CHUNK_MAX_BYTES as usize..]);
+
+        let past_eof = read_chunk(&root, "blob.bin".into(), total as u64, 1024)?;
+        assert!(past_eof.base64.is_empty());
+        assert_eq!(past_eof.size_bytes, total as u64);
+
+        let zero_limit = read_chunk(&root, "blob.bin".into(), 0, 0)?;
+        assert!(zero_limit.base64.is_empty());
+        assert_eq!(zero_limit.size_bytes, total as u64);
+
+        assert_eq!(
+            read_chunk(&root, "subdir".into(), 0, 16)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_chunk(&root, "escape".into(), 0, 16)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_chunk(&root, "../blob.bin".into(), 0, 16)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_chunk(&root, "missing.bin".into(), 0, 16)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_file_detects_raster_images_by_magic_and_preserves_svg_and_other_binaries()
+    -> io::Result<()> {
+        let (_dir, root) = fixture()?;
+        for (name, bytes, expected_mime) in [
+            (
+                "pic.png",
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".as_slice(),
+                "image/png",
+            ),
+            (
+                "pic.jpg",
+                b"\xff\xd8\xff\xe0\x00\x10JFIF".as_slice(),
+                "image/jpeg",
+            ),
+            (
+                "pic87.gif",
+                b"GIF87a\x01\x00\x01\x00".as_slice(),
+                "image/gif",
+            ),
+            (
+                "pic89.gif",
+                b"GIF89a\x01\x00\x01\x00".as_slice(),
+                "image/gif",
+            ),
+            (
+                "pic.webp",
+                b"RIFF\x10\x00\x00\x00WEBPVP8 ".as_slice(),
+                "image/webp",
+            ),
+        ] {
+            fs::write(root.path.join(name), bytes)?;
+            let preview = read_file(&root, "session".into(), name.into(), Some(4))?;
+            assert!(preview.binary, "{name}");
+            assert!(!preview.truncated, "{name}");
+            assert!(preview.content.is_empty(), "{name}");
+            assert_eq!(preview.size_bytes, bytes.len() as u64, "{name}");
+            assert_eq!(preview.image_mime.as_deref(), Some(expected_mime), "{name}");
+            assert_eq!(
+                STANDARD
+                    .decode(preview.image_base64.as_deref().unwrap())
+                    .unwrap(),
+                bytes,
+                "{name}"
+            );
+        }
+
+        let mut chunked_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunked_png.resize(IMAGE_INLINE_BYTES + 64, 0x42);
+        fs::write(root.path.join("medium.png"), &chunked_png)?;
+        let medium = read_file(&root, "session".into(), "medium.png".into(), None)?;
+        assert!(medium.binary);
+        assert!(!medium.truncated);
+        assert!(medium.content.is_empty());
+        assert_eq!(medium.size_bytes, chunked_png.len() as u64);
+        assert_eq!(medium.image_mime.as_deref(), Some("image/png"));
+        assert!(medium.image_base64.is_none());
+
+        let mut huge_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        huge_png.resize(IMAGE_PREVIEW_MAX_BYTES as usize + 1, 0x33);
+        fs::write(root.path.join("huge.png"), &huge_png)?;
+        let huge = read_file(&root, "session".into(), "huge.png".into(), None)?;
+        assert!(huge.binary);
+        assert!(huge.truncated);
+        assert!(huge.content.is_empty());
+        assert_eq!(huge.size_bytes, huge_png.len() as u64);
+        assert_eq!(huge.image_mime.as_deref(), Some("image/png"));
+        assert!(huge.image_base64.is_none());
+        let huge_wire = serde_json::to_value(&huge).unwrap();
+        assert_eq!(huge_wire["imageMime"], "image/png");
+        assert!(huge_wire.get("imageBase64").is_none());
+
+        fs::write(root.path.join("fake.png"), b"\x00\x01\x02not-a-png")?;
+        let fake = read_file(&root, "session".into(), "fake.png".into(), None)?;
+        assert!(fake.binary);
+        assert!(fake.image_mime.is_none());
+        assert!(fake.image_base64.is_none());
+        let fake_wire = serde_json::to_value(&fake).unwrap();
+        assert!(fake_wire.get("imageMime").is_none());
+        assert!(fake_wire.get("imageBase64").is_none());
+
+        fs::write(
+            root.path.join("audio.webp"),
+            b"RIFF\x10\x00\x00\x00WAVEfmt ",
+        )?;
+        let wave = read_file(&root, "session".into(), "audio.webp".into(), None)?;
+        assert!(wave.binary);
+        assert!(wave.image_mime.is_none());
+
+        let svg_body = "<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>";
+        fs::write(root.path.join("icon.svg"), svg_body)?;
+        let svg = read_file(&root, "session".into(), "icon.svg".into(), None)?;
+        assert!(!svg.binary);
+        assert!(!svg.truncated);
+        assert_eq!(svg.content, svg_body);
+        assert!(svg.image_mime.is_none());
+        assert!(svg.image_base64.is_none());
+        let svg_wire = serde_json::to_value(&svg).unwrap();
+        assert!(svg_wire.get("imageMime").is_none());
+        assert!(svg_wire.get("imageBase64").is_none());
         Ok(())
     }
 }

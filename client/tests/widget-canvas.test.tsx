@@ -134,14 +134,16 @@ test("the same menu can switch mode, refresh an approved collector and remove th
   assert.deepEqual(store.setPinned.mock.calls[0].arguments, [coverage.widgetId, false, 3]);
 });
 
-test("each health status has a distinct visible symbol beside its status dot and an accessible name", async t => {
+test("each health status renders a single distinct linear icon with an accessible name and drag grip", async t => {
   const statuses = ["ok", "warn", "error", "neutral"] as const;
   const layout = statuses.map((status, x) => ({ ...coverage, x, y: 0, w: 1, widgetId: status }));
   const { view } = await canvas(t, layout, { snapshots: Object.fromEntries(statuses.map(status => [status, { status }])) });
   const indicators = [...view.querySelectorAll('.widget-card header [role="img"]')];
   assert.deepEqual(indicators.map(el => el.getAttribute("aria-label")), ["Healthy", "Warning", "Unhealthy", "Neutral"]);
-  assert.ok(indicators.every(el => el.querySelector(".widget-status-dot") && el.querySelector("svg path")));
+  assert.equal(view.querySelectorAll(".widget-status-dot").length, 0);
+  assert.ok(indicators.every(el => el.querySelectorAll("svg").length === 1 && el.querySelector("svg path")));
   assert.equal(new Set(indicators.map(el => el.querySelector("path")?.getAttribute("d"))).size, 4);
+  assert.equal(view.querySelectorAll(".widget-card header .widget-grip svg path").length, 4);
   await act(() => view.querySelector<HTMLButtonElement>('[aria-label="Widget actions: ok"]')!.click());
   assert.ok(![...document.querySelectorAll('[role="menuitem"]')].some(action => action.textContent === "Refresh"));
 });

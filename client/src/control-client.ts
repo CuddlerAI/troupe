@@ -1,7 +1,7 @@
 import type { ControlDiagnosticKind } from "./control-profiles";
 import { compare, valid } from "semver";
 import { createStore } from "zustand/vanilla";
-import { CONTRACT_VERSION, type BoardEvent, type BoardItem, type ControlInfo, type EventRecord, type RpcMethods, type Session, type Worktree } from "./generated/contract";
+import { CONTRACT_VERSION, type BoardEvent, type BoardItem, type ControlInfo, type ConversationEntry, type EventRecord, type RpcMethods, type Session, type Worktree } from "./generated/contract";
 import {
   emptyBoardSummary,
   mergeBoardItems,
@@ -11,12 +11,14 @@ import {
   validateContiguousEvents,
   type BoardSessionDetail,
 } from "./board-sync";
+import { clearRewoundQuote, reconcileDraftQuote } from "./conversation-drafts";
 import { applyEvent, initialDomain } from "./domain-state";
 import { readBoard, readHistoryPage, resume, type DecodedBoardReadResult } from "./resume";
 import { RpcSession } from "./rpc-session";
 import type { OpenPipe, PowerEvent } from "./stdio";
 
 export type Status = "offline" | "connecting" | "connected";
+type CreatedResource = "project" | "team" | "manager" | "session";
 
 function initialConnection() {
   return {
@@ -36,7 +38,7 @@ export class ControlClient {
   scope: string;
   private editing = false;
   private session?: RpcSession;
-  private readonly pendingCreates = new Set<Set<string>>();
+  private readonly pendingCreates = new Set<{ resource: CreatedResource; deleted: Set<string> }>();
   private retry?: ReturnType<typeof setTimeout>;
   private boardEpoch = 0;
   private detailTokenSeq = 0;
@@ -56,20 +58,39 @@ export class ControlClient {
     return this.session.call(method, input);
   }
 
-  async createSession(input: RpcMethods["session.create"]["params"]["input"]) {
+  createProject(input: RpcMethods["project.create"]["params"]["input"]) {
+    return this.createEntity("project", input, "This project is no longer available.");
+  }
+
+  createTeam(input: RpcMethods["team.create"]["params"]["input"]) {
+    return this.createEntity("team", input, "This project team is no longer available.");
+  }
+
+  createManager(input: RpcMethods["manager.create"]["params"]["input"]) {
+    return this.createEntity("manager", input, "This Manager is no longer available.");
+  }
+
+  createSession(input: RpcMethods["session.create"]["params"]["input"]) {
+    return this.createEntity("session", input, "This task is no longer available.");
+  }
+
+  private async createEntity<R extends CreatedResource>(
+    resource: R, input: RpcMethods[`${R}.create`]["params"]["input"], unavailable: string,
+  ): Promise<RpcMethods[`${R}.create`]["result"]> {
     const rpc = this.session;
-    const deleted = new Set<string>();
-    this.pendingCreates.add(deleted);
+    const pending = { resource, deleted: new Set<string>() };
+    this.pendingCreates.add(pending);
     try {
-      const created = await this.call("session.create", input);
-      if (rpc !== this.session || deleted.has(created.id)) throw new Error("This task is no longer available.");
+      const created = await this.call(`${resource}.create`, input);
+      if (rpc !== this.session || pending.deleted.has(created.id)) throw new Error(unavailable);
       const { snapshot } = this.store.getState();
-      const current = snapshot.sessions.find(item => item.id === created.id);
+      const key = `${resource}s` as const;
+      const current = snapshot[key].find(item => item.id === created.id);
       if (current) return current;
-      this.store.setState({ snapshot: { ...snapshot, sessions: [...snapshot.sessions, created] } });
+      this.store.setState({ snapshot: { ...snapshot, [key]: [...snapshot[key], created] } });
       return created;
     } finally {
-      this.pendingCreates.delete(deleted);
+      this.pendingCreates.delete(pending);
     }
   }
 
@@ -83,7 +104,18 @@ export class ControlClient {
         if (this.session !== session) return;
         if (this.store.getState().status === "connecting") buffered.push(record);
         else {
-          this.store.setState(applyEvent(this.store.getState(), record));
+          const before = this.store.getState();
+          const next = applyEvent(before, record);
+          this.store.setState(next);
+          if (record.event.kind === "conversationRewound" && next !== before) {
+            const id = record.event.sessionId;
+            clearRewoundQuote(id, before.conversations[id] ?? [], record.event.beforeEntryId);
+            if (next.historyGenerations[id] !== before.historyGenerations[id]) {
+              void this.restoreHistory(session, id, next.historyGenerations[id]).catch(error => {
+                if (this.session === session) this.disconnect(String(error));
+              });
+            }
+          }
           this.handleLiveBoardRecord(record);
         }
       }, (reason, kind) => {
@@ -160,9 +192,14 @@ export class ControlClient {
 
   private handleLiveBoardRecord(record: EventRecord) {
     if (record.event.kind === "domainChanged") {
+      if (record.event.change.operation === "delete" && "id" in record.event.change.key) {
+        const { resource, id } = record.event.change.key;
+        for (const pending of this.pendingCreates) {
+          if (pending.resource === resource) pending.deleted.add(id);
+        }
+      }
       if (record.event.change.operation === "delete" && record.event.change.key.resource === "session") {
         const id = record.event.change.key.id;
-        for (const deleted of this.pendingCreates) deleted.add(id);
         this.summaryLoaded.delete(id);
         this.summaryInFlight.delete(id);
         this.detailTokens.delete(id);
@@ -642,10 +679,10 @@ export class ControlClient {
       return;
     }
     session.watchSubscription();
-    const prevSnapshotVersion = this.store.getState().snapshotVersion;
-    const restored = await resume(session, this.store.getState());
+    const previous = this.store.getState();
+    const restored = await resume(session, previous);
     if (this.session !== session) return;
-    if (restored.snapshotVersion !== prevSnapshotVersion) this.resetBoardTracking();
+    if (restored.snapshotVersion !== previous.snapshotVersion) this.resetBoardTracking();
     const next = buffered.reduce(applyEvent, restored);
     session.handshakeComplete(info, this.clientId, next.snapshot.machines.find(machine =>
       machine.address.kind === "desktop" && machine.address.clientId === this.clientId));
@@ -687,19 +724,32 @@ export class ControlClient {
         void this.catchUpBoard(sessionId);
       }
     }
-    for (const sessionId of Object.keys(next.historyCursors)) await this.restoreHistory(session, sessionId);
+    for (const [id, before] of Object.entries(previous.conversations)) {
+      const entries = next.conversations[id];
+      if (entries && entries !== before && next.historyCursors[id] === undefined) reconcileDraftQuote(id, entries, before);
+    }
+    for (const sessionId of Object.keys(next.historyCursors)) {
+      await this.restoreHistory(session, sessionId, next.historyGenerations[sessionId], previous.conversations[sessionId]);
+    }
   }
 
-  private async restoreHistory(session: RpcSession, sessionId: string) {
+  private async restoreHistory(session: RpcSession, sessionId: string, generation: string | undefined, previous: ConversationEntry[] = []) {
     const seen = new Set<string | null>();
-    while (this.session === session) {
+    const current = () => this.session === session && this.store.getState().historyGenerations[sessionId] === generation;
+    while (current()) {
       const cursor = this.store.getState().historyCursors[sessionId];
       if (cursor === undefined) return;
       if (seen.has(cursor)) throw Error("Duplicate history page cursor");
       seen.add(cursor);
-      const page = await readHistoryPage(session, sessionId, cursor);
+      let page;
+      try {
+        page = await readHistoryPage(session, sessionId, cursor);
+      } catch (error) {
+        if (!current() || this.store.getState().historyCursors[sessionId] !== cursor) return;
+        throw error;
+      }
       const state = this.store.getState();
-      if (this.session !== session || state.historyCursors[sessionId] !== cursor) return;
+      if (!current() || state.historyCursors[sessionId] !== cursor) return;
       const historyCursors = { ...state.historyCursors };
       if (page.nextCursor == null) delete historyCursors[sessionId];
       else historyCursors[sessionId] = page.nextCursor;
@@ -707,6 +757,7 @@ export class ControlClient {
       const entries = [...page.entries, ...(state.conversations[sessionId] ?? [])];
       const merged = [...new Map(entries.map(entry => [entry.id, entry])).values()];
       this.store.setState({ historyCursors, conversations: { ...state.conversations, [sessionId]: merged } });
+      if (page.nextCursor == null) reconcileDraftQuote(sessionId, merged, generation === undefined ? previous : undefined);
     }
   }
 

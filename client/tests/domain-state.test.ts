@@ -80,3 +80,31 @@ test("ProjectTerminal restarts replace one entry and closing removes it", () => 
   }
   assert.deepEqual(apply({ operation: "delete", key: { resource: "projectTerminal", id: first.id } }).projectTerminals, []);
 });
+
+test("conversationRewound removes the target and suffix before appending its replacement", () => {
+  const user = (id: string) => ({
+    id, sessionId: "s", turnId: id, createdAt: "2026-01-01T00:00:00Z",
+    content: { kind: "user" as const, text: id },
+  });
+  const entries = ["first", "target", "later"].map(user);
+  const previous = { ...initialDomain(), conversations: { s: entries, other: [user("other")] } };
+  const rewind = { sequence: "1", event: { kind: "conversationRewound" as const, sessionId: "s", beforeEntryId: "target" } };
+  const next = applyEvent(previous, rewind);
+  assert.deepEqual(next.conversations.s, [entries[0]]);
+  assert.equal(previous.conversations.s.length, 3);
+  assert.equal(next.conversations.other, previous.conversations.other);
+  const edited = applyEvent(next, { sequence: "2", event: { kind: "conversationAppended", entry: user("edited") } });
+  assert.equal(applyEvent(edited, rewind), edited);
+  assert.deepEqual(edited.conversations.s, [entries[0], user("edited")]);
+});
+
+test("conversationRewound discards a partial history and invalidates an in-flight page", () => {
+  const previous = { ...initialDomain(), historyCursors: { s: "obsolete", other: "keep" }, conversations: {
+    s: [{ id: "later", sessionId: "s", turnId: "t", createdAt: "", content: { kind: "user" as const, text: "later" } }],
+  } };
+  const next = applyEvent(previous, { sequence: "1", event: {
+    kind: "conversationRewound", sessionId: "s", beforeEntryId: "older",
+  } });
+  assert.deepEqual(next.conversations.s, []);
+  assert.deepEqual(next.historyCursors, { s: null, other: "keep" });
+});

@@ -919,6 +919,7 @@ fn seed_pane_quota_fixture(store: &mut crate::db::Store) {
         name: "w1".into(),
         primary_machine_id: MachineId("machine:curr".into()),
         frozen_team: FrozenTeam {
+            project_rules: None,
             team: Team {
                 id: TeamId("team:1".into()),
                 project_id: None,
@@ -1387,6 +1388,7 @@ fn proptest_multi_step_quota_escalation_and_hold_monotonicity() {
                     name: "w1".into(),
                     primary_machine_id: machine.clone(),
                     frozen_team: FrozenTeam {
+                        project_rules: None,
                         team: Team {
                             id: TeamId("team:1".into()),
                             project_id: None,
@@ -1863,6 +1865,7 @@ fn proptest_resume_due_handles_archive_freeze_window_expiry_and_rehold() {
                 name: "w1".into(),
                 primary_machine_id: machine.clone(),
                 frozen_team: FrozenTeam {
+                    project_rules: None,
                     team: Team {
                         id: TeamId("team:1".into()),
                         project_id: None,

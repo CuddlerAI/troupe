@@ -18,7 +18,12 @@ async function readTemplate(file: File): Promise<BoardTemplate> {
   return template;
 }
 
-export function WidgetTemplates({ board, store, saving }: { board: ProjectBoardState; store: ProjectBoardStore; saving: boolean }) {
+export function WidgetTemplates({ board, store, saving, onSaved }: {
+  board: ProjectBoardState;
+  store: ProjectBoardStore;
+  saving: boolean;
+  onSaved?(): void;
+}) {
   const picker = useRef<HTMLInputElement>(null);
   const transfer = useRequest();
   const [widgetId, setWidgetId] = useState("");
@@ -44,7 +49,10 @@ export function WidgetTemplates({ board, store, saving }: { board: ProjectBoardS
   async function apply(template: BoardTemplate, revision: number, conflictPolicy: TemplateConflict) {
     const saved = await store.importTemplate(template, revision, conflictPolicy);
     setPending(null);
-    if (saved) setNotice("Import complete.");
+    if (saved && picker.current?.isConnected) {
+      setNotice("Import complete.");
+      onSaved?.();
+    }
   }
 
   async function choose(file: File) {

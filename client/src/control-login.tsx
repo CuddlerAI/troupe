@@ -1,3 +1,4 @@
+import { themedTerminal } from "./terminal-theme";
 import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import type { ControlConnections } from "./connection-status";
@@ -8,7 +9,7 @@ function LoginTerminal({ api, target, onEnd }: { api: ControlApi; target: Contro
   const finish = useRef(onEnd);
   finish.current = onEnd;
   useEffect(() => {
-    const term = new Terminal({ cols: 64, rows: 8, fontSize: 12, convertEol: true, theme: { background: "#070707" } });
+    const term = themedTerminal(new Terminal({ cols: 64, rows: 8, fontSize: 12, convertEol: true }));
     let active = true;
     let proc: ReturnType<ControlApi["interactiveLogin"]> | undefined;
     try {

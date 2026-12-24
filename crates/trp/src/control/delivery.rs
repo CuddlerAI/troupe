@@ -428,7 +428,7 @@ async fn checked_out_branch(state: &Shared, checkout: &Checkout) -> Result<Optio
     Ok(output
         .trim_end_matches(['\r', '\n'])
         .strip_prefix("refs/heads/")
-        .filter(|name| !super::super::org_publish::invalid_branch_name(name))
+        .filter(|name| !crate::prepare::invalid_branch_name(name))
         .map(str::to_owned))
 }
 
@@ -477,7 +477,7 @@ async fn observe_branches(state: &Shared, bound: &mut [Bound], integration: &str
         for branch in b.known.drain(..) {
             if branch != integration
                 && branch != b.integration
-                && !super::super::org_publish::invalid_branch_name(&branch)
+                && !crate::prepare::invalid_branch_name(&branch)
                 && claimed.insert(branch.clone())
             {
                 b.branches.push(branch);

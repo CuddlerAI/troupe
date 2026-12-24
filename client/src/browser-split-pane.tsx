@@ -4,6 +4,7 @@ import { BoardItemLinks } from "./board-item-links";
 import type { ControlClient } from "./control-client";
 import { Icon } from "./icons";
 import type { BrowserApi, BrowserSnapshot, BrowserTabState } from "./browser-api";
+import { browserPreference } from "./browser-preference";
 import { normalizeBrowserInput, safeBrowserUrl } from "./browser-url";
 import { safeHttpsUrl } from "./external-link";
 import type { BoardItem, BoardLink } from "./generated/contract";
@@ -372,7 +373,11 @@ export function BrowserSplitPane({
       <div className="browser-actions" role="group" aria-label="Browser controls">
         {externalUrl && (!browser || !tabId)
           ? <a className="btn btn-ghost btn-xs" aria-label="Open in External Browser" title="Open in External Browser"
-              data-external-link={safeHttpsUrl(externalUrl) ? "true" : undefined} href={externalUrl} target="_blank" rel="noopener noreferrer">
+              data-external-link={safeHttpsUrl(externalUrl) ? "true" : undefined} href={externalUrl} target="_blank" rel="noopener noreferrer"
+              onClick={event => {
+                event.preventDefault();
+                void browserPreference.openExternal(externalUrl);
+              }}>
               <ActionIcon name="external" /></a>
           : <button className="btn btn-ghost btn-xs" type="button" aria-label="Open in External Browser" title="Open in External Browser"
               disabled={!externalUrl} onClick={() => run("openExternal")}><ActionIcon name="external" /></button>}

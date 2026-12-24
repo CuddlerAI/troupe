@@ -85,16 +85,58 @@ fn wait_ready(name: &str, data: &Path) -> Result<()> {
     );
 }
 
+const PROXY_ENV_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+fn quote_value(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "systemd values cannot contain control characters"
+    );
+    Ok(raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%"))
+}
+
 fn quoted(raw: &Path) -> Result<String> {
     let raw = raw.to_str().context("systemd requires UTF-8 paths")?;
     ensure!(
         raw.starts_with('/') && !raw.chars().any(char::is_control),
         "systemd requires an absolute path without control characters"
     );
-    Ok(raw
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%"))
+    quote_value(raw)
+}
+
+fn render_unit(
+    binary: &Path,
+    paths: &Paths,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut unit = format!(
+        "{MARKER}[Unit]\nDescription=Troupe control plane\n\n[Service]\nType=exec\nExecStart=\"{}\" control\nEnvironment=\"TROUPE_DATA_DIR={}\" \"TROUPE_CONFIG_DIR={}\"\n",
+        quoted(binary)?,
+        quoted(&paths.data)?,
+        quoted(&paths.config)?
+    );
+    for key in PROXY_ENV_VARS {
+        if let Some(value) = env_lookup(key)
+            && !value.is_empty()
+        {
+            let _ = writeln!(unit, "Environment=\"{key}={}\"", quote_value(&value)?);
+        }
+    }
+    unit.push_str("Restart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n");
+    Ok(unit)
 }
 
 fn existing(unit: &Path) -> Result<bool> {
@@ -140,13 +182,8 @@ pub fn install(paths: &Paths) -> Result<()> {
     let binary = paths.data.join("bin/trp");
     let staged = stage_current(&binary)?;
     let mut staged_unit = NamedTempFile::new_in(&paths.units)?;
-    write!(
-        staged_unit,
-        "{MARKER}[Unit]\nDescription=Troupe control plane\n\n[Service]\nType=exec\nExecStart=\"{}\" control\nEnvironment=\"TROUPE_DATA_DIR={}\" \"TROUPE_CONFIG_DIR={}\"\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n",
-        quoted(&binary)?,
-        quoted(&paths.data)?,
-        quoted(&paths.config)?
-    )?;
+    let contents = render_unit(&binary, paths, |key| env::var(key).ok())?;
+    staged_unit.write_all(contents.as_bytes())?;
     staged_unit.as_file().sync_all()?;
     if installed {
         ctl(&["stop", &name])?;
@@ -167,4 +204,90 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
     ctl(&["disable", "--now", &name])?;
     fs::remove_file(unit)?;
     ctl(&["daemon-reload"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_paths() -> Paths {
+        Paths {
+            data: PathBuf::from("/var/lib/troupe"),
+            config: PathBuf::from("/etc/troupe"),
+            units: PathBuf::from("/etc/systemd/user"),
+        }
+    }
+
+    #[test]
+    fn render_unit_without_proxy_matches_baseline_exactly() -> Result<()> {
+        let paths = sample_paths();
+        let binary = PathBuf::from("/var/lib/troupe/bin/trp");
+        let unit = render_unit(&binary, &paths, |_| None)?;
+        assert_eq!(
+            unit,
+            "# Managed by trp control install\n[Unit]\nDescription=Troupe control plane\n\n[Service]\nType=exec\nExecStart=\"/var/lib/troupe/bin/trp\" control\nEnvironment=\"TROUPE_DATA_DIR=/var/lib/troupe\" \"TROUPE_CONFIG_DIR=/etc/troupe\"\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_unit_preserves_and_escapes_proxy_env_vars() -> Result<()> {
+        let paths = sample_paths();
+        let binary = PathBuf::from("/var/lib/troupe/bin/trp");
+        let unit = render_unit(&binary, &paths, |key| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7890".into()),
+            "NO_PROXY" => Some("localhost,127.0.0.1,.internal".into()),
+            "http_proxy" => Some(r#"http://user%20name:p"w\1@proxy:8080"#.into()),
+            "ALL_PROXY" => Some(String::new()),
+            _ => None,
+        })?;
+        assert!(unit.contains("Environment=\"HTTPS_PROXY=http://127.0.0.1:7890\"\n"));
+        assert!(unit.contains("Environment=\"NO_PROXY=localhost,127.0.0.1,.internal\"\n"));
+        assert!(
+            unit.contains(
+                "Environment=\"http_proxy=http://user%%20name:p\\\"w\\\\1@proxy:8080\"\n"
+            )
+        );
+        assert!(!unit.contains("ALL_PROXY"));
+        assert!(!unit.contains("HTTP_PROXY="));
+        Ok(())
+    }
+
+    #[test]
+    fn render_unit_rejects_control_characters_in_proxy_env_vars() {
+        let paths = sample_paths();
+        let binary = PathBuf::from("/var/lib/troupe/bin/trp");
+        for bad in [
+            "http://proxy:8080\nExecStartPost=/bin/evil",
+            "http://proxy:8080\rExecStartPost=/bin/evil",
+            "http://proxy:8080\0evil",
+        ] {
+            let err = render_unit(&binary, &paths, |key| match key {
+                "HTTPS_PROXY" => Some(bad.into()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("control characters"),
+                "expected control character error for {bad:?}, got {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_unit_preserves_spaces_and_both_upper_and_lower_proxy_vars() -> Result<()> {
+        let paths = sample_paths();
+        let binary = PathBuf::from("/var/lib/troupe/bin/trp");
+        let unit = render_unit(&binary, &paths, |key| match key {
+            "HTTP_PROXY" => Some("http://upper.proxy:8080".into()),
+            "http_proxy" => Some("http://lower.proxy:8080".into()),
+            "NO_PROXY" => Some("localhost, 127.0.0.1, .corp.local".into()),
+            _ => None,
+        })?;
+        assert!(unit.contains("Environment=\"HTTP_PROXY=http://upper.proxy:8080\"\n"));
+        assert!(unit.contains("Environment=\"http_proxy=http://lower.proxy:8080\"\n"));
+        assert!(unit.contains("Environment=\"NO_PROXY=localhost, 127.0.0.1, .corp.local\"\n"));
+        Ok(())
+    }
 }

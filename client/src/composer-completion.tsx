@@ -5,6 +5,7 @@ import type { ControlClient } from "./control-client";
 import { editMessage } from "./conversation-drafts";
 import { useConversationSuggestions } from "./conversation-suggestion-data";
 import type { ConversationSuggestions, FileSuggestion } from "./generated/contract";
+import { Icon } from "./icons";
 import { detectComposerTrigger, insertSuggestion, insertionPrefix, orderedSuggestionGroups, type ComposerTrigger, type Suggestion } from "./composer-suggestions";
 
 const sourceLabels = { builtIn: "Built-in", project: "Project", pack: "Pack", user: "User" };
@@ -101,16 +102,30 @@ export function useComposerCompletion(client: ControlClient, sessionId: string, 
   function group(label: string, options: CompletionRow[]) {
     return <div key={label} role="group" aria-label={label}>
       <div className="suggestion-group-heading" aria-hidden="true">{label}</div>
-      {options.map(row => <div role="option" key={rowKey(row)} id={optionId(row)} title={"path" in row ? row.path : undefined}
-        aria-selected={row === active} onMouseMove={() => setSelected(rowKey(row))} onClick={() => choose(row)}>
-        {"path" in row ? <div className="suggestion-title">
-          <span className="suggestion-source">{row.kind === "directory" ? "Directory" : "File"}</span>
-          <strong dir="rtl"><bdi dir="ltr">{row.path}</bdi></strong>
-        </div> : <>
-          <div className="suggestion-title"><strong>{insertionPrefix(row.kind, suggestions.cli)}{row.name}</strong><span className="suggestion-source">{sourceLabels[row.source]}</span></div>
-          {row.description.trim() && <div className="suggestion-description">{row.description}</div>}
-        </>}
-      </div>)}
+      {options.map(row => {
+        const packName = !("path" in row) && row.source === "pack" ? row.packName?.trim() : "";
+        const token = "path" in row ? row.path : insertionPrefix(row.kind, suggestions.cli) + row.name;
+        return <div role="option" key={rowKey(row)} id={optionId(row)} title={"path" in row ? row.path : undefined}
+          aria-selected={row === active} onMouseMove={() => setSelected(rowKey(row))} onClick={() => choose(row)}>
+          {"path" in row ? <div className="suggestion-title">
+            <span className="suggestion-source">{row.kind === "directory" ? "Directory" : "File"}</span>
+            <strong dir="rtl"><bdi dir="ltr">{row.path}</bdi></strong>
+          </div> : <>
+            <div className="suggestion-title suggestion-title-command">
+              <strong title={token}>{token}</strong>
+              {packName ? (
+                <span className="suggestion-source-pack" title={`Skill Pack: ${packName}`}>
+                  <Icon name="package" size={14} />
+                  <span className="suggestion-source-pack-name">{packName}</span>
+                </span>
+              ) : (
+                <span className="suggestion-source">{sourceLabels[row.source]}</span>
+              )}
+            </div>
+            {row.description.trim() && <div className="suggestion-description">{row.description}</div>}
+          </>}
+        </div>;
+      })}
     </div>;
   }
   const status = filesOpen ? files.loading ? "Searching workspace files..." : files.failed ? "File search unavailable." : "No matching files or directories"

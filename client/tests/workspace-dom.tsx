@@ -6,13 +6,22 @@ import { createRoot } from "react-dom/client";
 import { ControlClient } from "../src/control-client";
 import type { WorkspaceStorage } from "../src/control-storage";
 import type { DesktopUpdaterApi } from "../src/desktop-updater-api";
+import type { DesktopFiles } from "../src/import-wizard";
+import type { MachineApi } from "../src/machine-api";
 import { SessionWorkspace } from "../src/session-workspace";
 import type { Terminals } from "../src/terminal-view";
 import type { WindowChrome } from "../src/window-chrome";
 import type { FakeControl } from "./fake-control";
 
 export async function openWorkspace(t: TestContext, control: FakeControl, terminals?: Terminals, selected?: string,
-  windowOptions: { projectTerminals?: Terminals; windowChrome?: WindowChrome; windowStorage?: WorkspaceStorage; storage?: WorkspaceStorage; updater?: DesktopUpdaterApi } = {}) {
+  windowOptions: {
+    projectTerminals?: Terminals;
+    windowChrome?: WindowChrome;
+    windowStorage?: WorkspaceStorage;
+    storage?: WorkspaceStorage;
+    updater?: DesktopUpdaterApi;
+    desktop?: { machines: MachineApi; files: DesktopFiles; loginTerminals: Terminals };
+  } = {}) {
   const client = new ControlClient(control.open, "desk", 120_000);
   const view = document.body.appendChild(document.createElement("div"));
   const root = createRoot(view);

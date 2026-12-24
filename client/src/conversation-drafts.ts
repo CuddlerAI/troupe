@@ -4,7 +4,7 @@ import { formatFileMention } from "./composer-suggestions";
 import { createStore } from "zustand/vanilla";
 import type { ControlClient } from "./control-client";
 import type { ControlStorage } from "./control-storage";
-import type { AttachmentId, ConversationQuote, ConversationSendMode } from "./generated/contract";
+import type { AttachmentId, ConversationEntry, ConversationQuote, ConversationSendMode } from "./generated/contract";
 import type { PreviewAttachment } from "./attachment-preview";
 
 export interface DraftAttachment extends PreviewAttachment {
@@ -113,6 +113,21 @@ export function setDraftQuote(sessionId: string, quote?: ConversationQuote) {
   if (!draft(sessionId).sending) change(sessionId, { quote: readConversationQuote(quote) });
 }
 
+export function clearRewoundQuote(sessionId: string, entries: ConversationEntry[], beforeEntryId: string) {
+  const source = draft(sessionId).quote?.entryId;
+  if (!source) return;
+  const target = entries.findIndex(entry => entry.id === beforeEntryId);
+  if (source === beforeEntryId || (target >= 0 && entries.findIndex(entry => entry.id === source) >= target)) {
+    setDraftQuote(sessionId);
+  }
+}
+
+export function reconcileDraftQuote(sessionId: string, completeHistory: ConversationEntry[], previous?: ConversationEntry[]) {
+  const source = draft(sessionId).quote?.entryId;
+  if (!source || (previous && !previous.some(entry => entry.id === source))) return;
+  if (!completeHistory.some(entry => entry.id === source)) setDraftQuote(sessionId);
+}
+
 export function dismissDraftError(sessionId: string) {
   change(sessionId, { error: "" });
 }
@@ -138,16 +153,22 @@ export async function sendMessage(client: ControlClient, sessionId: string, mode
   }
   change(sessionId, { sending: true, error: "" });
   const pending = draft(sessionId);
+  const before = client.store.getState().conversations[sessionId];
   try {
     await client.call("conversation.send", { sessionId, mode, text: current.text, ...(current.quote && { quote: current.quote }), ...(attachmentIds.length ? { attachmentIds } : {}) });
     if (draft(sessionId) === pending) unsentMessages.setState({ [sessionId]: blankDraft });
   } catch (error) {
     if (draft(sessionId) !== pending) return;
-    change(sessionId, { sending: false, error: client.store.getState().status !== "connected"
+    const state = client.store.getState();
+    change(sessionId, { sending: false, error: state.status !== "connected"
       ? "Connection interrupted — this message may have reached Manager and appear later. Verify before resending."
       : mode === "queue" ? "Could not queue the message. Check the queue before retrying."
       : mode === "steer" ? "Could not send the message now. Check the conversation before retrying."
       : error instanceof Error ? error.message : String(error) });
+    const entries = state.conversations[sessionId];
+    if (before && entries && entries !== before && state.historyCursors[sessionId] === undefined) {
+      reconcileDraftQuote(sessionId, entries, before);
+    }
   }
 }
 

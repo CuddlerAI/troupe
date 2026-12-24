@@ -144,3 +144,69 @@ test("The first visible group supplies the strongest default completion, with Co
   catalog.skills.push({ name: "review", description: "Review notes", source: "user" });
   assert.deepEqual(groupedNames("review"), [["Commands", "review"], ["Skills", "review", "tdd-workflow"]]);
 });
+
+test("packName matching ranks after name matches, before description matches, and orders exact/prefix/word/substring/subsequence", () => {
+  const catalog: ConversationSuggestions = {
+    commands: [],
+    skills: [
+      { name: "desc-hit", description: "Uses matt helpers for reviews.", source: "user" },
+      { name: "subseq-pack", description: "Other", source: "pack", packName: "my-audit-team-tools" },
+      { name: "infix-pack", description: "Other", source: "pack", packName: "formatted-skills" },
+      { name: "word-pack", description: "Other", source: "pack", packName: "team-matt-tools" },
+      { name: "prefix-pack", description: "Other", source: "pack", packName: "matt-pocock" },
+      { name: "exact-pack", description: "Other", source: "pack", packName: "Matt" },
+      { name: "name-infix", description: "Other", source: "pack", packName: "unrelated" },
+      { name: "formattool", description: "Other", source: "user" },
+    ],
+  };
+  const slashTrigger = detectComposerTrigger("/MATT", 5, 5)!;
+  assert.equal(slashTrigger.kind, "slash");
+  assert.deepEqual(
+    orderedSuggestionGroups(slashTrigger, catalog)[0].rows.map(item => item.name),
+    ["formattool", "exact-pack", "prefix-pack", "word-pack", "infix-pack", "desc-hit", "subseq-pack"],
+  );
+  const dollarTrigger = detectComposerTrigger("run $matt", 9, 9)!;
+  assert.equal(dollarTrigger.kind, "skill");
+  assert.deepEqual(
+    orderedSuggestionGroups(dollarTrigger, catalog)[0].rows.map(item => item.name),
+    ["formattool", "exact-pack", "prefix-pack", "word-pack", "infix-pack", "desc-hit", "subseq-pack"],
+  );
+  const subseqCatalog: ConversationSuggestions = {
+    commands: [],
+    skills: [
+      { name: "desc-subseq", description: "makes pretty kits", source: "user" },
+      { name: "pack-subseq", description: "unrelated", source: "pack", packName: "matt-pocock" },
+      { name: "map-kit", description: "unrelated", source: "user" },
+    ],
+  };
+  const fuzzy = detectComposerTrigger("/mpk", 4, 4)!;
+  assert.equal(fuzzy.kind, "slash");
+  assert.deepEqual(
+    orderedSuggestionGroups(fuzzy, subseqCatalog)[0].rows.map(item => item.name),
+    ["map-kit", "pack-subseq", "desc-subseq"],
+  );
+});
+
+test("orderedSuggestionGroups keeps packName only for pack skills so non-pack items cannot match hidden packName", () => {
+  const catalog: ConversationSuggestions = {
+    commands: [],
+    skills: [
+      { name: "pack-tool", description: "Shared helper", source: "pack", packName: "  ops-pack  " },
+      { name: "user-tool", description: "Personal helper", source: "user", packName: "ops-pack" },
+      { name: "project-tool", description: "Repo helper", source: "project", packName: "ops-pack" },
+    ],
+  };
+  const allTrigger = detectComposerTrigger("/", 1, 1)!;
+  assert.equal(allTrigger.kind, "slash");
+  const allRows = orderedSuggestionGroups(allTrigger, catalog)[0].rows;
+  assert.deepEqual(
+    allRows.map(row => [row.name, row.packName]),
+    [["pack-tool", "ops-pack"], ["user-tool", undefined], ["project-tool", undefined]],
+  );
+  const queryTrigger = detectComposerTrigger("/ops-pack", 9, 9)!;
+  assert.equal(queryTrigger.kind, "slash");
+  assert.deepEqual(
+    orderedSuggestionGroups(queryTrigger, catalog)[0].rows.map(row => row.name),
+    ["pack-tool"],
+  );
+});

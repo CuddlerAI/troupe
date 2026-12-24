@@ -6,6 +6,7 @@ import {
   type BoardItem,
   type BoardReadResult,
   type BoardSummary,
+  type BuiltInGuide,
   type ConversationContent,
   type ConversationPage,
   type Event,
@@ -47,6 +48,7 @@ export class FakeControl {
   importLinksProblem?: string;
   controlMachineId?: string;
   controlHostName?: string | null;
+  builtInGuides?: BuiltInGuide[];
   pageBytes = 3 * 1024 * 1024;
   readonly managerInput: { terminal: string; text: string }[] = [];
   readonly terminalFaults = new Map<string, "ended" | "unconfirmed">();
@@ -56,6 +58,7 @@ export class FakeControl {
   private peers = new Set<{ ended(reason: string): void; push(record: EventRecord): void }>();
   private handlers = new Map<Method, (input: never) => unknown>();
   private held = new Map<Method, (() => void)[]>();
+  private heldOnce = new Map<Method, { release?: () => void }>();
   private sentTexts = new Map<string, { text: string; turnId: string }[]>();
   private turns = new Map<string, string>();
   private toolTurns = new Map<string, string | undefined>();
@@ -108,6 +111,15 @@ export class FakeControl {
     };
   }
 
+  holdOnce(method: Method) {
+    const slot: { release?: () => void } = {};
+    this.heldOnce.set(method, slot);
+    return () => {
+      this.heldOnce.delete(method);
+      slot.release?.();
+    };
+  }
+
   emit(event: Event) {
     const sequence = String(BigInt(this.domain.sequence ?? "0") + 1n);
     const record = { sequence, event };
@@ -145,7 +157,10 @@ export class FakeControl {
     if (cursor != null && BigInt(cursor) >= floor && BigInt(cursor) <= BigInt(latest))
       return { mode: "delta", events: this.history.filter(e => BigInt(e.sequence) > BigInt(cursor)), latest, importLinksProblem: this.importLinksProblem,
         controlMachineId: this.controlMachineId };
-    return { mode: "snapshot", snapshot: this.domain.snapshot, latest, importLinksProblem: this.importLinksProblem, controlMachineId: this.controlMachineId };
+    const snapshot = this.builtInGuides
+      ? { ...this.domain.snapshot, builtInGuides: this.builtInGuides }
+      : this.domain.snapshot;
+    return { mode: "snapshot", snapshot, latest, importLinksProblem: this.importLinksProblem, controlMachineId: this.controlMachineId };
   }
 
   private download(result: ResumeData | ConversationPage | BoardReadResult, id: number, pages: Map<string, ResumePage>) {
@@ -187,6 +202,12 @@ export class FakeControl {
       this.requests.push(incoming);
       const response = (result: unknown) => ({ jsonrpc: "2.0", id: incoming.id, result });
       const deliver = (frame: object) => {
+        const once = this.heldOnce.get(incoming.method);
+        if (once) {
+          this.heldOnce.delete(incoming.method);
+          once.release = () => frames.send(frame);
+          return;
+        }
         const replies = this.held.get(incoming.method);
         if (replies) replies.push(() => frames.send(frame));
         else frames.send(frame);
@@ -256,6 +277,10 @@ export class FakeControl {
         }
         case "explorer.readFile":
           return reject(-32004, "File not found");
+        case "explorer.resolvePath": {
+          const { target } = incoming.params.input;
+          return reply({ status: "missing", rootId: null, path: target, displayPath: target });
+        }
         case "board.read": {
           const input = incoming.params.input;
           if (!this.domain.snapshot.sessions.some(s => s.id === input.sessionId)) {

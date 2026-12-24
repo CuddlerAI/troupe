@@ -21,7 +21,6 @@ id!(CliProfileId, "^cli-profile:.+$");
 id!(SkillPackId, "^skill-pack:.+$");
 id!(MachineProfileId, "^machine-profile:.+$");
 id!(PluginId, "^plugin:.+$");
-id!(OrgRegistryId, "^org-registry:.+$");
 id!(DispatchId, "^dispatch:.+$");
 id!(ShortId, "^[a-z2-7]{1,8}$");
 id!(Sequence, "^(0|[1-9][0-9]*)$");

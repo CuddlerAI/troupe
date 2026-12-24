@@ -1341,6 +1341,9 @@ impl Watch {
         disconnected(registered, machine_contact, last_terminal_contact)
     }
     fn current(&self, state: &Shared) -> Result<Option<Value>> {
+        if state.borrow().rewinds.contains(&self.short) {
+            return Ok(None);
+        }
         let (resource, t, _) = self.owner.resource();
         let raw = state
             .borrow()

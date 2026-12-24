@@ -3,12 +3,13 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ControlClient } from "../src/control-client";
 import { ConfigEditor, ProjectInputs } from "../src/config-editor";
+import { emptySnapshot } from "../src/domain-state";
 import { FakeControl } from "./fake-control";
 
 test("the Team editor identifies a missing Role while retaining its stable ID", async t => {
   const control = new FakeControl();
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
-    resource: "team", value: { id: "team:a", config: { name: "Delivery", roles: [
+    resource: "team", value: { id: "team:a", projectId: "project:a", config: { name: "Delivery", roles: [
       { roleId: "role:removed", count: 1, cliOrder: ["cli-profile:a"], skills: [], overrides: "" },
     ] } },
   } } });
@@ -19,6 +20,20 @@ test("the Team editor identifies a missing Role while retaining its stable ID", 
   const view = renderToStaticMarkup(<ConfigEditor client={client} snapshot={client.store.getState().snapshot} />);
   assert.match(view, /Delivery/);
   assert.match(view, /Deleted \(role:removed\)/);
+});
+
+test("ConfigEditor requires a Project and limits the default Team to that Project", () => {
+  const client = new ControlClient(new FakeControl().open, "editor");
+  const snapshot = emptySnapshot();
+  snapshot.teams = ["project:a", "project:b", null].map((projectId, index) => ({
+    id: "team:" + index, projectId, config: { name: "Delivery " + index, roles: [] },
+  }));
+  const teams = renderToStaticMarkup(<ConfigEditor client={client} snapshot={snapshot} initialTarget={{ kind: "team", id: "" }} />);
+  assert.match(teams, /name="projectId"[^>]*required/);
+  assert.doesNotMatch(teams, /Delivery 2|Global/);
+  const manager = renderToStaticMarkup(<ConfigEditor client={client} snapshot={snapshot} initialTarget={{ kind: "manager", projectId: "project:a" }} />);
+  assert.match(manager, /Delivery 0/);
+  assert.doesNotMatch(manager, /Delivery [12]/);
 });
 
 test("Tracker URL guidance is available in Project settings and prefixed import forms", () => {
@@ -43,7 +58,7 @@ test("ConfigEditor Order options append launch flags on custom-named profiles an
     resource: "cliProfile", value: { id: "cli-profile:custom", config: { ...base, name: "custom · max", flags: ["-p", "custom"] } },
   } } });
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
-    resource: "team", value: { id: "team:a", config: { name: "Delivery", roles: [
+    resource: "team", value: { id: "team:a", projectId: "project:a", config: { name: "Delivery", roles: [
       { roleId: "role:rd", count: 1, cliOrder: ["cli-profile:default", "cli-profile:work"], skills: [], overrides: "" },
     ] } },
   } } });

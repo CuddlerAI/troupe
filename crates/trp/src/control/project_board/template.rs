@@ -154,7 +154,7 @@ pub(super) fn export_template(
     Ok(template)
 }
 
-fn check_credentials(template: &BoardTemplate) -> Result<(), Fault> {
+pub(super) fn check_credentials(template: &BoardTemplate) -> Result<(), Fault> {
     if crate::board::contains_sensitive_value(&json!(template)) {
         return Err(field_error(
             "template",

@@ -61,6 +61,9 @@ pub enum Event {
     UnrecognizedTerminalsChanged {
         terminals: Vec<UnknownTerminal>,
     },
+    SkillPackImportsChanged {
+        imports: Vec<SkillPackImport>,
+    },
     DomainChanged {
         change: Change,
     },
@@ -71,6 +74,11 @@ pub enum Event {
     },
     ConversationAppended {
         entry: ConversationEntry,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConversationRewound {
+        session_id: SessionId,
+        before_entry_id: String,
     },
     #[serde(rename_all = "camelCase")]
     Notification {

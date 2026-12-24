@@ -5,10 +5,10 @@ import { act } from "react";
 import { unsentMessages } from "../src/conversation-drafts";
 import type { ProjectBoardState } from "../src/generated/contract";
 import { FakeRpcError } from "./fake-control";
-import { fill } from "./org-dom";
+import { fill } from "./dom";
 import { creationScenario } from "./board-creation";
 import { sessionScenario, startingManager } from "./session-scenario";
-import { openWorkspace, press } from "./workspace-dom";
+import { button, openWorkspace, press } from "./workspace-dom";
 
 async function stage(t: TestContext) {
   const scenario = sessionScenario(creationScenario());
@@ -78,20 +78,27 @@ for (const fromLibrary of [false, true]) {
   test(`New Widget Task opens a prefilled draft from the ${fromLibrary ? "library for the selected" : "home for the first"} Manager`, async t => {
     const { client, control, managerId, second, view, session } = await stage(t);
     if (fromLibrary) {
-      await press(view, "Edit team");
-      const selector = view.querySelector<HTMLSelectElement>(".home-team-panel select")!;
+      await press(view, "Edit roles");
+      const selector = view.querySelector<HTMLSelectElement>("dialog.home-team-dialog select")!;
       await act(async () => {
         selector.value = second.id;
         selector.dispatchEvent(new window.Event("change", { bubbles: true }));
       });
-      await press(view, "Cancel");
-      await press(view, "+ Add Widget");
+      await press(view, "Close");
+      await press(view, "Add widget");
     }
     control.handle("session.create", ({ name, managerId }) => ({ ...session, ...startingManager, id: "session:widget", name, managerId }));
-    const entry = fromLibrary ? view.querySelector("dialog")! : view;
-    await press(entry, "+ New Widget Task");
+    if (fromLibrary) {
+      await press(view.querySelector("dialog")!, "+ New Widget Task");
+    } else {
+      await press(view, "More widget actions");
+      const taskItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(el => el.textContent === "New Widget Task");
+      assert.ok(taskItem);
+      await act(async () => taskItem.click());
+    }
     const created = client.store.getState().snapshot.sessions.find(item => item.id === "session:widget");
     assert.equal(created?.managerId, fromLibrary ? second.id : managerId, "Open the returned Widget task before events.push arrives.");
+    assert.equal(button(view, "Toggle Widget task team").getAttribute("aria-expanded"), "false");
     assert.equal(view.querySelector(".manager-status")?.textContent, "Starting Manager...");
     assert.equal(created.phase, "draft");
     assert.equal(created.worktreeId, undefined);
@@ -106,7 +113,7 @@ test("closing the Widget library prevents late Widget task navigation", async t 
   const id = "session:closed-library";
   control.handle("session.create", ({ name, managerId }) => ({ ...session, ...startingManager, id, name, managerId }));
   const release = control.hold("session.create");
-  await press(view, "+ Add Widget");
+  await press(view, "Add widget");
   await press(view.querySelector("dialog")!, "+ New Widget Task");
   await press(view, "Close widget library");
   await act(async () => release());
@@ -166,7 +173,7 @@ async function chooseTemplate(drawer: Element, content: string) {
 
 test("the widget library reports an invalid JSON template without changing the board", async t => {
   const { control, view } = await stage(t);
-  await press(view, "+ Add Widget");
+  await press(view, "Add widget");
   const drawer = view.querySelector("dialog")!;
   await chooseTemplate(drawer, "{");
   assert.match(drawer.querySelector('[role="alert"]')?.textContent ?? "", /valid.*JSON/i);
@@ -179,7 +186,7 @@ for (const [label, policy] of [["Skip", "skip"], ["Overwrite", "overwrite"], ["I
     const existing = { id: "custom:coverage", title: "Coverage", modes: ["kpi" as const] };
     board.widgets.push(existing);
     await act(async () => control.emit({ kind: "projectBoardChanged", projectId, revision: board.revision }));
-    await press(view, "+ Add Widget");
+    await press(view, "Add widget");
     const drawer = view.querySelector("dialog")!;
     const template = { schemaVersion: 1, widgets: [{ ...existing, title: "New coverage" }] };
     await chooseTemplate(drawer, JSON.stringify(template));
@@ -198,7 +205,7 @@ for (const [label, policy] of [["Skip", "skip"], ["Overwrite", "overwrite"], ["I
 
 test("the widget library shows a revision conflict after reloading the board", async t => {
   const { control, board, view } = await stage(t);
-  await press(view, "+ Add Widget");
+  await press(view, "Add widget");
   const release = control.hold("projectBoard.get");
   control.handle("projectBoard.importTemplate", () => { throw new FakeRpcError("Revision conflict", 1008, { currentRevision: 4 }); });
   control.handle("projectBoard.get", () => ({ ...board, revision: 4 }));

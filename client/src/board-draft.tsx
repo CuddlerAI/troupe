@@ -5,7 +5,8 @@ import type { Health } from "./generated/contract";
 import { findMachine, machineLabel, useControlMachineId } from "./machine-label";
 import { MachineSleepWarning } from "./machine-sleep-warning";
 import type { TaskBoardViewProps } from "./task-board-view";
-import { isGitProject, resolveSessionTeam } from "./workspace-sidebar";
+import { resolveSessionTeam } from "./project-sessions";
+import { isGitProject } from "./workspace-sidebar";
 
 const hostingLabels: Record<Health, string> = {
   ready: "Hosting authorized", loginRequired: "Hosting sign-in required", missing: "Hosting CLI missing",

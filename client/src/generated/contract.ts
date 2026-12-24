@@ -12,6 +12,11 @@ export type RpcApplicationError =
       data: DeliveryRejected;
     }
   | {
+      code: 1007;
+      message: string;
+      data: DuplicateSkillPackSource;
+    }
+  | {
       code: 1004;
       message: string;
       data: NameConflict;
@@ -20,11 +25,6 @@ export type RpcApplicationError =
       code: 1003;
       message: string;
       data: NeedsConfirmation;
-    }
-  | {
-      code: 1007;
-      message: string;
-      data: PublishBlocked;
     }
   | {
       code: 1008;
@@ -43,6 +43,7 @@ export type RpcApplicationError =
     };
 export type MachineId = string;
 export type WorktreeId = string;
+export type SkillPackId = string;
 export type EntityKey =
   | {
       resource: "archive";
@@ -99,10 +100,6 @@ export type EntityKey =
   | {
       id: PluginId;
       resource: "plugin";
-    }
-  | {
-      id: OrgRegistryId;
-      resource: "orgRegistry";
     };
 export type SessionId = string;
 export type ProjectId = string;
@@ -112,10 +109,8 @@ export type PaneId = string;
 export type TeamId = string;
 export type RoleId = string;
 export type CliProfileId = string;
-export type SkillPackId = string;
 export type MachineProfileId = string;
 export type PluginId = string;
-export type OrgRegistryId = string;
 export type MachineCommands =
   | {
       kind: "reusePrimary";
@@ -125,15 +120,21 @@ export type MachineCommands =
       kind: "override";
       prepareCommand?: string | null;
     };
+export type ProjectCommandKind = "prepare" | "cleanup";
+export type ProjectCommandStatus = "pending" | "approved" | "rejected";
 export type DirectoryKind = "git" | "plain";
 export type Health = "ready" | "outdated" | "missing" | "loginRequired" | "unknown" | "unsupported" | "failed";
+export type RepoConfigMode = "local" | "repo";
+export type RepoRoleResolutionStatus = "matched" | "bound" | "projectOnly" | "unresolved";
 export type LinkStatus = "intact" | "broken" | "replaced";
 export type ProjectTerminalRootKind = "project" | "worktree";
 export type ApprovalStatus = "PendingApproval" | "Approved" | "Rejected";
 export type WorkingMode = "L0" | "L1" | "L2";
 export type WidgetMode = "kpi" | "progress" | "line" | "bar" | "table" | "heatmap";
 export type CollectorFailure = "timeout" | "non_zero_exit" | "invalid_json" | "schema_mismatch" | "credential_blocked";
+export type BoardChangeKind = "layout" | "branch" | "team";
 export type HealthStatus = "ok" | "warn" | "error" | "neutral";
+export type ResolveRepoRoleAction = "createGlobal" | "bindExisting" | "projectOnly";
 export type TemplateWidget = CustomWidget | BoardWidget;
 export type TemplateConflict = "skip" | "overwrite" | "copy";
 export type Cli = "claude" | "codex" | "agy";
@@ -309,30 +310,7 @@ export type SkillSource =
       kind: "directory";
       path: string;
     };
-export type SkillSync = "synced" | "outdated" | "missing" | "conflict";
-export type OrgSource = {
-  branch?: string | null;
-  kind: "git";
-  url: string;
-};
-export type OrgRoleResolution =
-  | {
-      kind: "reuseExisting";
-      roleId: RoleId;
-      roleSlug: string;
-    }
-  | {
-      kind: "createCopy";
-      newName: string;
-      roleSlug: string;
-    }
-  | {
-      kind: "overwriteExisting";
-      roleId: RoleId;
-      roleSlug: string;
-    };
-export type OrgPublishFileStatus = "new" | "modified" | "unchanged";
-export type HostingToolStatus = "ready" | "loginRequired" | "missing" | "unsupported";
+export type SkillSync = "synced" | "syncedGlobal" | "usingLocal" | "outdated" | "missing" | "conflict";
 export type PluginAuth =
   | {
       kind: "none";
@@ -419,6 +397,10 @@ export type Event =
       terminals: UnknownTerminal[];
     }
   | {
+      imports: SkillPackImport[];
+      kind: "skillPackImportsChanged";
+    }
+  | {
       change: Change;
       kind: "domainChanged";
     }
@@ -430,6 +412,11 @@ export type Event =
   | {
       entry: ConversationEntry;
       kind: "conversationAppended";
+    }
+  | {
+      beforeEntryId: string;
+      kind: "conversationRewound";
+      sessionId: SessionId;
     }
   | {
       kind: "notification";
@@ -474,6 +461,7 @@ export type BoardEventKind =
   | "delivered"
   | "archived"
   | "abandoned";
+export type SkillPackImportStage = "fetching" | "scanning" | "failed";
 export type Change =
   | {
       entity: Entity;
@@ -539,10 +527,6 @@ export type Entity =
   | {
       resource: "plugin";
       value: Plugin;
-    }
-  | {
-      resource: "orgRegistry";
-      value: OrgRegistry;
     };
 export type BoardRoleState = "idle" | "working" | "done" | "blocked" | "unknown" | "switching" | "closed";
 export type ArchiveOutcome = "merged" | "conclusionsOnly" | "abandoned";
@@ -761,9 +745,52 @@ export type ConversationDownload = {
 };
 export type SkillSuggestionSource = "pack" | "user" | "project";
 export type FileSuggestionKind = "file" | "directory";
-export type ExplorerRootKind = "project" | "agent";
+export type ExplorerRootKind = "project" | "agent" | "session";
 export type ExplorerEntryKind = "directory" | "file" | "symlink";
 export type ExplorerSearchMode = "names" | "contents";
+export type ExplorerResolvedPath =
+  | {
+      displayPath: string;
+      machineId?: MachineId | null;
+      path: string;
+      rootId: string;
+      status: "file";
+    }
+  | {
+      displayPath: string;
+      machineId?: MachineId | null;
+      path: string;
+      rootId: string;
+      status: "directory";
+    }
+  | {
+      fileId: string;
+      path: string;
+      sizeBytes: number;
+      status: "archiveFile";
+    }
+  | {
+      path: string;
+      reason: string;
+      status: "archivedUnavailable";
+    }
+  | {
+      displayPath: string;
+      machineId?: MachineId | null;
+      path: string;
+      rootId: string;
+      status: "offline";
+    }
+  | {
+      displayPath: string;
+      path: string;
+      rootId?: string | null;
+      status: "missing";
+    }
+  | {
+      path: string;
+      status: "outsideRoots";
+    };
 export type ConversationSendMode = "auto" | "queue" | "steer";
 export type SeenTarget =
   | {
@@ -775,6 +802,15 @@ export type SeenTarget =
       worktreeId: WorktreeId;
     };
 export type TerminalDecision = "keep" | "end";
+export type EffectiveSkillDeliveryMode =
+  "addDirCopy" | "promptIndex" | "nativeGlobal" | "nativeProject" | "onDemandCli";
+export type EffectiveSkillResolution =
+  "active" | "activeUserWins" | "renamedToTroupePrefix" | "overridesUser" | "coexistsWithUser" | "outdated" | "missing";
+export type EffectiveSkillSource = "pack" | "user" | "project" | "builtInGuide";
+export type SkillConflictDiffKind = "identical" | "changed" | "missingLocal" | "unreadable";
+export type SkillConflictDiffLineKind = "meta" | "context" | "add" | "del";
+export type SkillConflictPathKind = "dir" | "file" | "symlink";
+export type SkillConflictResolution = "syncGlobal" | "troupeOnly" | "keepLocal" | "removeFromProfile";
 export type ImportTarget =
   | {
       kind: "role";
@@ -800,24 +836,17 @@ export interface DeliveryRejected {
   reason: string;
   worktreeId: WorktreeId;
 }
+export interface DuplicateSkillPackSource {
+  canonicalSource: string;
+  existingImportId?: string | null;
+  existingPackId?: SkillPackId | null;
+}
 export interface NameConflict {
   names: string[];
 }
 export interface NeedsConfirmation {
   reason: string;
   target: EntityKey;
-}
-export interface PublishBlocked {
-  absolutePaths: PublishFinding[];
-  credentials: PublishFinding[];
-  reasons: string[];
-}
-export interface PublishFinding {
-  field: string;
-  kind: string;
-  line?: number | null;
-  object: string;
-  summary: string;
 }
 export interface RevisionConflict {
   currentRevision: number;
@@ -832,7 +861,7 @@ export interface VariableDenied {
 export interface RpcMethods {
   "project.create": {
     params: {
-      input: ProjectConfig;
+      input: NewProject;
     };
     result: Project;
   };
@@ -850,7 +879,7 @@ export interface RpcMethods {
   };
   "project.update": {
     params: {
-      input: UpdateFor_ProjectIdAnd_ProjectConfig;
+      input: RepoConfigUpdateFor_ProjectIdAnd_ProjectConfig;
     };
     result: Project;
   };
@@ -913,6 +942,42 @@ export interface RpcMethods {
       input: ProjectBoardRefresh;
     };
     result: null;
+  };
+  "project.decideCommandApproval": {
+    params: {
+      input: DecideCommandApproval;
+    };
+    result: Project;
+  };
+  "project.reloadRepoConfig": {
+    params: {
+      input: ReloadRepoConfig;
+    };
+    result: Project;
+  };
+  "project.attachRepoConfig": {
+    params: {
+      input: RepoConfigTarget;
+    };
+    result: Project;
+  };
+  "project.detachRepoConfig": {
+    params: {
+      input: RepoConfigTarget;
+    };
+    result: Project;
+  };
+  "project.initRepoConfig": {
+    params: {
+      input: InitRepoConfig;
+    };
+    result: Project;
+  };
+  "project.resolveRepoRole": {
+    params: {
+      input: ResolveRepoRole;
+    };
+    result: Project;
   };
   "project.updateIntegrationBranch": {
     params: {
@@ -1018,7 +1083,7 @@ export interface RpcMethods {
   };
   "manager.update": {
     params: {
-      input: UpdateFor_ManagerIdAnd_ManagerConfig;
+      input: RepoConfigUpdateFor_ManagerIdAnd_ManagerConfig;
     };
     result: Manager;
   };
@@ -1180,7 +1245,7 @@ export interface RpcMethods {
   };
   "team.update": {
     params: {
-      input: UpdateFor_TeamIdAnd_TeamConfig;
+      input: RepoConfigUpdateFor_TeamIdAnd_TeamConfig;
     };
     result: Team;
   };
@@ -1279,66 +1344,6 @@ export interface RpcMethods {
       input: ByIdFor_SkillPackId;
     };
     result: null;
-  };
-  "orgRegistry.create": {
-    params: {
-      input: OrgRegistryConfig;
-    };
-    result: OrgRegistry;
-  };
-  "orgRegistry.get": {
-    params: {
-      input: ByIdFor_OrgRegistryId;
-    };
-    result: OrgRegistry;
-  };
-  "orgRegistry.list": {
-    params: {
-      input: Empty;
-    };
-    result: OrgRegistry[];
-  };
-  "orgRegistry.update": {
-    params: {
-      input: UpdateFor_OrgRegistryIdAnd_OrgRegistryConfig;
-    };
-    result: OrgRegistry;
-  };
-  "orgRegistry.delete": {
-    params: {
-      input: ByIdFor_OrgRegistryId;
-    };
-    result: null;
-  };
-  "orgRegistry.sync": {
-    params: {
-      input: ByIdFor_OrgRegistryId;
-    };
-    result: OrgRegistry;
-  };
-  "orgRegistry.pin": {
-    params: {
-      input: PinOrgRegistry;
-    };
-    result: OrgRegistry;
-  };
-  "orgRegistry.importTeam": {
-    params: {
-      input: OrgImportTeam;
-    };
-    result: OrgImportResult;
-  };
-  "orgRegistry.previewPublish": {
-    params: {
-      input: OrgPreviewPublish;
-    };
-    result: OrgPublishPreview;
-  };
-  "orgRegistry.publishTeam": {
-    params: {
-      input: OrgPublishTeam;
-    };
-    result: OrgPublishResult;
   };
   "machineProfile.create": {
     params: {
@@ -1562,6 +1567,12 @@ export interface RpcMethods {
     };
     result: ExplorerFileContent;
   };
+  "explorer.resolvePath": {
+    params: {
+      input: ExplorerResolvePath;
+    };
+    result: ExplorerResolvedPath;
+  };
   "conversation.queueUpdate": {
     params: {
       input: ConversationQueueUpdate;
@@ -1597,6 +1608,12 @@ export interface RpcMethods {
       input: ConversationSend;
     };
     result: null;
+  };
+  "conversation.editAndResend": {
+    params: {
+      input: ConversationEditAndResend;
+    };
+    result: ConversationEntry;
   };
   "session.resume": {
     params: {
@@ -1736,12 +1753,6 @@ export interface RpcMethods {
     };
     result: string;
   };
-  "team.copy": {
-    params: {
-      input: CloneTeam;
-    };
-    result: Team;
-  };
   "machine.install": {
     params: {
       input: Install;
@@ -1790,11 +1801,59 @@ export interface RpcMethods {
     };
     result: SkillPackPreview;
   };
+  "skillPack.previewUpdate": {
+    params: {
+      input: PreviewPackUpdate;
+    };
+    result: SkillPackUpdatePreview;
+  };
   "skillPack.pin": {
     params: {
       input: PinPack;
     };
     result: SkillPack;
+  };
+  "skillPack.startImport": {
+    params: {
+      input: StartSkillPackImport;
+    };
+    result: SkillPackImport;
+  };
+  "skillPack.cancelImport": {
+    params: {
+      input: CancelSkillPackImport;
+    };
+    result: null;
+  };
+  "skillPack.checkUpdates": {
+    params: {
+      input: CheckPackUpdates;
+    };
+    result: SkillPack;
+  };
+  "skills.effective": {
+    params: {
+      input: EffectiveSkillsParams;
+    };
+    result: EffectiveSkillsResult;
+  };
+  "skillConflict.inspect": {
+    params: {
+      input: InspectSkillConflicts;
+    };
+    result: SkillConflictInspectResult;
+  };
+  "skillConflict.resolve": {
+    params: {
+      input: ResolveSkillConflicts;
+    };
+    result: SkillConflictResolveResult;
+  };
+  "skillConflict.restoreBackup": {
+    params: {
+      input: RestoreSkillConflictBackup;
+    };
+    result: SkillConflictRestoreResult;
   };
   "plugin.check": {
     params: {
@@ -1851,6 +1910,48 @@ export interface RpcMethods {
     result: null;
   };
 }
+export interface NewProject {
+  cleanupCommand?: string | null;
+  hostingUrl?: string;
+  integrationBranch?: string;
+  machineCommands?: {
+    [k: string]: MachineCommands;
+  };
+  name: string;
+  prepareCommand?: string | null;
+  primaryMachineId: MachineId;
+  repositories: RepoLocation[];
+  repository?: string;
+  rules?: string;
+  trackerUrl?: string | null;
+  useRepoConfig?: boolean;
+  worktreeRoot?: string;
+}
+export interface RepoLocation {
+  machineId: MachineId;
+  path: string;
+}
+export interface Project {
+  closed?: boolean;
+  commandApprovals?: ProjectCommandApproval[];
+  config: ProjectConfig;
+  directoryKind?: DirectoryKind | null;
+  hostingAccess: Health;
+  id: ProjectId;
+  repoConfigBranchMismatch?: boolean;
+  repoConfigFingerprint?: string | null;
+  repoConfigMode?: RepoConfigMode;
+  repoConfigWarnings?: string[];
+  repoRoles?: RepoRoleStatus[];
+  rulesLink?: ImportLink | null;
+}
+export interface ProjectCommandApproval {
+  commandPreview: string;
+  fingerprint: string;
+  kind: ProjectCommandKind;
+  status: ProjectCommandStatus;
+  updatedAt: string;
+}
 export interface ProjectConfig {
   cleanupCommand?: string | null;
   hostingUrl?: string;
@@ -1867,17 +1968,12 @@ export interface ProjectConfig {
   trackerUrl?: string | null;
   worktreeRoot?: string;
 }
-export interface RepoLocation {
-  machineId: MachineId;
-  path: string;
-}
-export interface Project {
-  closed?: boolean;
-  config: ProjectConfig;
-  directoryKind?: DirectoryKind | null;
-  hostingAccess: Health;
-  id: ProjectId;
-  rulesLink?: ImportLink | null;
+export interface RepoRoleStatus {
+  name?: string | null;
+  role: string;
+  roleId?: RoleId | null;
+  status: RepoRoleResolutionStatus;
+  writesCode: boolean;
 }
 export interface ImportLink {
   originalPath: string;
@@ -1887,8 +1983,10 @@ export interface ByIdFor_ProjectId {
   id: ProjectId;
 }
 export interface Empty {}
-export interface UpdateFor_ProjectIdAnd_ProjectConfig {
+export interface RepoConfigUpdateFor_ProjectIdAnd_ProjectConfig {
   config: ProjectConfig;
+  confirmRepoConfigPaths?: boolean;
+  expectedRepoConfigFingerprint?: string | null;
   id: ProjectId;
 }
 export interface ProjectTerminalRootsParams {
@@ -1947,6 +2045,7 @@ export interface ProjectBoardState {
   diagnostics: {
     [k: string]: CollectorDiagnostic;
   };
+  history?: BoardHistoryEntry[];
   integrationBranch: string;
   layout: BoardPlacement[];
   managers: Manager[];
@@ -1985,6 +2084,12 @@ export interface CollectorDiagnostic {
   missingFields: string[];
   stderrTail: string;
   truncated: boolean;
+}
+export interface BoardHistoryEntry {
+  createdAt?: number | null;
+  kind: BoardChangeKind;
+  label: string;
+  revision: number;
 }
 export interface BoardPlacement {
   h: number;
@@ -2030,6 +2135,10 @@ export interface HeatmapRow {
 }
 export interface WidgetKpi {
   headline: string;
+  label?: string | null;
+  secondaryHeadline?: string | null;
+  secondaryLabel?: string | null;
+  secondarySub?: string | null;
   sub?: string | null;
 }
 export interface WidgetProgress {
@@ -2043,9 +2152,13 @@ export interface WidgetProgressItem {
 }
 export interface WidgetSeries {
   points: WidgetPoint[];
+  stackLabel?: string | null;
   unit?: string | null;
 }
 export interface WidgetPoint {
+  detail?: string | null;
+  stack?: number | null;
+  tone?: HealthStatus | null;
   x: string;
   y: number;
 }
@@ -2088,12 +2201,35 @@ export interface ProjectBoardClose {
 export interface ProjectBoardRefresh {
   projectId: ProjectId;
 }
+export interface DecideCommandApproval {
+  approve: boolean;
+  fingerprint: string;
+  kind: ProjectCommandKind;
+  projectId: ProjectId;
+}
+export interface ReloadRepoConfig {
+  projectId: ProjectId;
+}
+export interface RepoConfigTarget {
+  projectId: ProjectId;
+}
+export interface InitRepoConfig {
+  confirmRepoConfigPaths?: boolean;
+  projectId: ProjectId;
+}
+export interface ResolveRepoRole {
+  action: ResolveRepoRoleAction;
+  projectId: ProjectId;
+  role: string;
+  roleId?: RoleId | null;
+}
 export interface UpdateIntegrationBranch {
   expectedRevision: number;
   integrationBranch: string;
   projectId: ProjectId;
 }
 export interface UpdateProjectTeam {
+  confirmRepoConfigPaths?: boolean | null;
   expectedRevision: number;
   managerId: ManagerId;
   projectId: ProjectId;
@@ -2109,6 +2245,7 @@ export interface BoardTemplate {
   widgets: TemplateWidget[];
 }
 export interface ImportBoardTemplate {
+  confirmRepoConfigPaths?: boolean | null;
   conflictPolicy?: TemplateConflict;
   expectedRevision: number;
   projectId: ProjectId;
@@ -2120,6 +2257,7 @@ export interface SetBoardLayout {
   projectId: ProjectId;
 }
 export interface UpsertWidget {
+  confirmRepoConfigPaths?: boolean | null;
   expectedRevision: number;
   pin?: boolean;
   projectId: ProjectId;
@@ -2148,8 +2286,10 @@ export interface SetWidgetPinned {
   widgetId: string;
 }
 export interface ProjectBoardUndo {
+  confirmRepoConfigPaths?: boolean | null;
   expectedRevision: number;
   projectId: ProjectId;
+  steps?: number | null;
 }
 export interface ProbeDirectoryParams {
   machineId: MachineId;
@@ -2157,12 +2297,34 @@ export interface ProbeDirectoryParams {
 }
 export interface DirectoryProbeResult {
   branch?: string | null;
+  dotTroupe?: DotTroupeSummary | null;
   exists: boolean;
+  hasDotTroupe?: boolean;
   kind?: DirectoryKind | null;
+}
+export interface DotTroupeSummary {
+  error?: string | null;
+  hasDashboard: boolean;
+  hasManager: boolean;
+  hasRules: boolean;
+  integrationBranch?: string | null;
+  name?: string | null;
+  pendingCommandsCount: number;
+  roleCount: number;
+  roles: DotTroupeRoleSummary[];
+  trackerUrl?: string | null;
+}
+export interface DotTroupeRoleSummary {
+  hasGlobalRole: boolean;
+  matchedRoleId?: RoleId | null;
+  name?: string | null;
+  role: string;
+  writesCode: boolean;
 }
 export interface ListDirectoriesParams {
   machineId: MachineId;
   path?: string | null;
+  query?: string | null;
 }
 export interface DirectoryListResult {
   entries: DirectoryEntry[];
@@ -2194,8 +2356,10 @@ export interface NewManager {
 export interface ByIdFor_ManagerId {
   id: ManagerId;
 }
-export interface UpdateFor_ManagerIdAnd_ManagerConfig {
+export interface RepoConfigUpdateFor_ManagerIdAnd_ManagerConfig {
   config: ManagerConfig;
+  confirmRepoConfigPaths?: boolean;
+  expectedRepoConfigFingerprint?: string | null;
   id: ManagerId;
 }
 export interface NewSession {
@@ -2353,6 +2517,7 @@ export interface DeliveryBranch {
 }
 export interface FrozenTeam {
   cliProfiles: CliProfile[];
+  projectRules?: string | null;
   roles: Role[];
   team: Team;
 }
@@ -2503,13 +2668,15 @@ export interface MachineDeleteResult {
 }
 export interface NewTeam {
   config: TeamConfig;
-  projectId?: ProjectId | null;
+  projectId: ProjectId;
 }
 export interface ByIdFor_TeamId {
   id: TeamId;
 }
-export interface UpdateFor_TeamIdAnd_TeamConfig {
+export interface RepoConfigUpdateFor_TeamIdAnd_TeamConfig {
   config: TeamConfig;
+  confirmRepoConfigPaths?: boolean;
+  expectedRepoConfigFingerprint?: string | null;
   id: TeamId;
 }
 export interface ByIdFor_RoleId {
@@ -2548,9 +2715,16 @@ export interface SkillInstallation {
 }
 export interface PackSkill {
   conflict?: string | null;
+  description: string;
   enabled: boolean;
+  executablePaths: string[];
+  externalRefs: string[];
+  fileCount: number;
+  manualOnly: boolean;
   name: string;
   path: string;
+  scriptPaths: string[];
+  totalBytes: number;
 }
 export interface ByIdFor_SkillPackId {
   id: SkillPackId;
@@ -2558,145 +2732,6 @@ export interface ByIdFor_SkillPackId {
 export interface UpdateFor_SkillPackIdAnd_SkillPackConfig {
   config: SkillPackConfig;
   id: SkillPackId;
-}
-export interface OrgRegistryConfig {
-  lockedCommit?: string | null;
-  name: string;
-  source: OrgSource;
-}
-export interface OrgRegistry {
-  availableCommit?: string | null;
-  config: OrgRegistryConfig;
-  description?: string | null;
-  docs: OrgDoc[];
-  id: OrgRegistryId;
-  lastSyncedAt?: string | null;
-  orgName: string;
-  syncError?: string | null;
-  teams: PortableTeamTemplate[];
-}
-export interface OrgDoc {
-  content: string;
-  slug: string;
-  title: string;
-}
-export interface PortableTeamTemplate {
-  description?: string | null;
-  docs: string[];
-  name: string;
-  roleDefinitions: PortableRole[];
-  roles: PortableTeamRole[];
-  schemaVersion: number;
-  slug: string;
-}
-export interface PortableRole {
-  instructions: string;
-  name: string;
-  slug: string;
-  writesCode: boolean;
-}
-export interface PortableTeamRole {
-  count: number;
-  /**
-   * @minItems 1
-   * @maxItems 5
-   */
-  modelPreferences: [ModelPreference, ...ModelPreference[]];
-  overrides: string;
-  roleSlug: string;
-  skills: PortableSkillRef[];
-}
-export interface ModelPreference {
-  cli: Cli;
-  model: string;
-  reasoning?: string | null;
-}
-export interface PortableSkillRef {
-  lockedCommit?: string | null;
-  skill: string;
-  sourceUrl: string;
-}
-export interface ByIdFor_OrgRegistryId {
-  id: OrgRegistryId;
-}
-export interface UpdateFor_OrgRegistryIdAnd_OrgRegistryConfig {
-  config: OrgRegistryConfig;
-  id: OrgRegistryId;
-}
-export interface PinOrgRegistry {
-  commit: string;
-  id: OrgRegistryId;
-}
-export interface OrgImportTeam {
-  modelBindings: OrgModelBinding[];
-  projectId?: ProjectId | null;
-  registryId: OrgRegistryId;
-  roleResolutions: OrgRoleResolution[];
-  skillBindings: OrgSkillBinding[];
-  targetTeamName?: string | null;
-  teamSlug: string;
-}
-export interface OrgModelBinding {
-  /**
-   * @minItems 1
-   * @maxItems 5
-   */
-  cliOrder: [CliProfileId, ...CliProfileId[]];
-  roleSlug: string;
-}
-export interface OrgSkillBinding {
-  packId?: SkillPackId | null;
-  roleSlug: string;
-  skill: string;
-  sourceUrl: string;
-}
-export interface OrgImportResult {
-  createdRoles: Role[];
-  missingSkills: PortableSkillRef[];
-  reusedRoleIds: RoleId[];
-  team: Team;
-  updatedRoles: Role[];
-}
-export interface OrgPreviewPublish {
-  description?: string | null;
-  pathReplacements: {
-    [k: string]: string;
-  };
-  registryId: OrgRegistryId;
-  teamId: TeamId;
-  teamSlug?: string | null;
-}
-export interface OrgPublishPreview {
-  absolutePathFindings: PublishFinding[];
-  credentialFindings: PublishFinding[];
-  droppedLocalSkills: string[];
-  files: OrgPublishFileChange[];
-  hostingToolStatus: HostingToolStatus;
-  portable: PortableTeamTemplate;
-  rulesValid: boolean;
-}
-export interface OrgPublishFileChange {
-  path: string;
-  status: OrgPublishFileStatus;
-}
-export interface OrgPublishTeam {
-  allowRemainingPaths: boolean;
-  branchName?: string | null;
-  description?: string | null;
-  pathReplacements: {
-    [k: string]: string;
-  };
-  prBody?: string | null;
-  prTitle?: string | null;
-  registryId: OrgRegistryId;
-  teamId: TeamId;
-  teamSlug: string;
-}
-export interface OrgPublishResult {
-  branch: string;
-  commit: string;
-  fallbackHint?: string | null;
-  prUrl?: string | null;
 }
 export interface MachineProfileConfig {
   name: string;
@@ -2804,6 +2839,14 @@ export interface UnknownTerminal {
   label: string;
   terminal: Terminal;
 }
+export interface SkillPackImport {
+  error?: string | null;
+  id: string;
+  name: string;
+  source: SkillSource;
+  stage: SkillPackImportStage;
+  startedAt: string;
+}
 export interface ArchiveRecord {
   archivedAt?: string | null;
   boardSummary?: BoardArchiveSummary | null;
@@ -2860,21 +2903,38 @@ export interface UnavailableSkill {
 }
 export interface Snapshot {
   archives: ArchiveRecord[];
+  builtInGuides?: BuiltInGuide[];
   cliProfiles: CliProfile[];
   machineProfiles: MachineProfile[];
   machines: Machine[];
   managers: Manager[];
-  orgRegistries: OrgRegistry[];
   panes: Pane[];
   plugins: Plugin[];
   projectTerminals?: ProjectTerminal[];
   projects: Project[];
   roles: Role[];
   sessions: Session[];
+  skillPackImports?: SkillPackImport[];
   skillPacks: SkillPack[];
   teams: Team[];
   unrecognizedTerminals: UnknownTerminal[];
   worktrees: Worktree[];
+}
+export interface BuiltInGuide {
+  fullTokens: number;
+  references: BuiltInGuideReference[];
+  stubContent: string;
+  stubLines: number;
+  stubTokens: number;
+  summary: string;
+  title: string;
+  topic: string;
+}
+export interface BuiltInGuideReference {
+  content: string;
+  name: string;
+  title: string;
+  tokens: number;
 }
 export interface ResumeCursor {
   cursor: string;
@@ -3009,6 +3069,7 @@ export interface SlashCommandSuggestion {
 export interface SkillSuggestion {
   description: string;
   name: string;
+  packName?: string | null;
   source: SkillSuggestionSource;
 }
 export interface ConversationSearchFiles {
@@ -3088,10 +3149,18 @@ export interface ExplorerReadFile {
 export interface ExplorerFileContent {
   binary: boolean;
   content: string;
+  imageBase64?: string | null;
+  imageMime?: string | null;
   path: string;
   rootId: string;
   sizeBytes: number;
   truncated: boolean;
+}
+export interface ExplorerResolvePath {
+  basePath?: string | null;
+  baseRootId?: string | null;
+  sessionId: SessionId;
+  target: string;
 }
 export interface ConversationQueueUpdate {
   messageId: string;
@@ -3115,6 +3184,15 @@ export interface ConversationSend {
   attachmentIds?: AttachmentId[];
   mode?: ConversationSendMode;
   quote?: ConversationQuote | null;
+  sessionId: SessionId;
+  text: string;
+}
+export interface ConversationEditAndResend {
+  /**
+   * @maxItems 5
+   */
+  attachmentIds?: AttachmentId[];
+  entryId: string;
   sessionId: SessionId;
   text: string;
 }
@@ -3182,10 +3260,6 @@ export interface ResolveTeamRole {
   roleId: RoleId;
   teamId: TeamId;
 }
-export interface CloneTeam {
-  projectId: ProjectId;
-  teamId: TeamId;
-}
 export interface Install {
   machineId: MachineId;
   tools: Tool[];
@@ -3208,9 +3282,178 @@ export interface SkillPackPreview {
   commit: string;
   skills: PackSkill[];
 }
+export interface PreviewPackUpdate {
+  commit?: string | null;
+  packId: SkillPackId;
+}
+export interface SkillPackUpdatePreview {
+  added: PackSkill[];
+  conflicts: SkillPackUpdateConflict[];
+  currentCommit: string;
+  impactedProfiles: ImpactedMachineProfile[];
+  impactedTeams: ImpactedTeamRole[];
+  modified: SkillPackModifiedSkill[];
+  newExecutables: SkillPackScriptSummary[];
+  newScripts: SkillPackScriptSummary[];
+  packId: SkillPackId;
+  removed: PackSkill[];
+  targetCommit: string;
+  unchangedCount: number;
+}
+export interface SkillPackUpdateConflict {
+  conflict: string;
+  path: string;
+  skill: string;
+}
+export interface ImpactedMachineProfile {
+  id: MachineProfileId;
+  name: string;
+  removedSkills: string[];
+}
+export interface ImpactedTeamRole {
+  projectId?: ProjectId | null;
+  projectName?: string | null;
+  removedSkills: string[];
+  roleId: RoleId;
+  roleName: string;
+  teamId: TeamId;
+  teamName: string;
+}
+export interface SkillPackModifiedSkill {
+  addedExecutables: string[];
+  addedExternalRefs: string[];
+  addedScripts: string[];
+  modifiedScripts: string[];
+  previousDescription: string;
+  removedScripts: string[];
+  skill: PackSkill;
+}
+export interface SkillPackScriptSummary {
+  paths: string[];
+  skill: string;
+}
 export interface PinPack {
   commit: string;
   packId: SkillPackId;
+}
+export interface StartSkillPackImport {
+  name?: string | null;
+  source: SkillSource;
+}
+export interface CancelSkillPackImport {
+  id: string;
+}
+export interface CheckPackUpdates {
+  packId: SkillPackId;
+}
+export interface EffectiveSkillsParams {
+  cli: Cli;
+  machineId: MachineId;
+  projectId?: ProjectId | null;
+  refresh?: boolean | null;
+  roleId?: RoleId | null;
+  sessionId?: SessionId | null;
+  teamId?: TeamId | null;
+}
+export interface EffectiveSkillsResult {
+  cachedAt: string;
+  cli: Cli;
+  codexIndex?: CodexSkillsIndexPreview | null;
+  frozen: boolean;
+  items: EffectiveSkillItem[];
+  machineId: MachineId;
+  projectId?: ProjectId | null;
+  roleId?: RoleId | null;
+  scanWarning?: string | null;
+  teamId?: TeamId | null;
+}
+export interface CodexSkillsIndexPreview {
+  autoCount: number;
+  budgetChars: number;
+  manualCount: number;
+  previewText: string;
+  truncatedCount: number;
+  usedChars: number;
+}
+export interface EffectiveSkillItem {
+  conflictsWith?: string | null;
+  deliveryMode: EffectiveSkillDeliveryMode;
+  description?: string;
+  executablePaths?: string[];
+  externalRefs?: string[];
+  manualOnly?: boolean;
+  name: string;
+  note?: string | null;
+  packId?: SkillPackId | null;
+  resolution: EffectiveSkillResolution;
+  scriptPaths?: string[];
+  source: EffectiveSkillSource;
+  sourceDetail: string;
+}
+export interface InspectSkillConflicts {
+  machineId: MachineId;
+  skills?: string[] | null;
+}
+export interface SkillConflictInspectResult {
+  items: SkillConflictItem[];
+  machineId: MachineId;
+  manualCommand: string;
+  profileId?: MachineProfileId | null;
+  profileName?: string | null;
+  profileSharedMachines: number;
+}
+export interface SkillConflictItem {
+  clis: Cli[];
+  currentStatus: SkillSync;
+  diffKind: SkillConflictDiffKind;
+  diffLines: SkillConflictDiffLine[];
+  diffSummary: string;
+  diffTruncated: boolean;
+  packCommit?: string | null;
+  packId: SkillPackId;
+  packName: string;
+  paths: SkillConflictPath[];
+  recommended: SkillConflictResolution;
+  skill: string;
+}
+export interface SkillConflictDiffLine {
+  kind: SkillConflictDiffLineKind;
+  text: string;
+}
+export interface SkillConflictPath {
+  cli: Cli;
+  kind: SkillConflictPathKind;
+  managedByTroupe: boolean;
+  modifiedAt?: string | null;
+  path: string;
+  symlinkTarget?: string | null;
+}
+export interface ResolveSkillConflicts {
+  decisions: SkillConflictDecision[];
+  machineId: MachineId;
+}
+export interface SkillConflictDecision {
+  resolution: SkillConflictResolution;
+  skill: string;
+}
+export interface SkillConflictResolveResult {
+  backupId?: string | null;
+  backupPath?: string | null;
+  keptLocal: string[];
+  machineId: MachineId;
+  removedFromProfile: string[];
+  syncedGlobal: string[];
+  troupeOnly: string[];
+}
+export interface RestoreSkillConflictBackup {
+  backupId: string;
+  machineId: MachineId;
+}
+export interface SkillConflictRestoreResult {
+  backupId: string;
+  machineId: MachineId;
+  restoredPaths: string[];
+  restoredSkills: string[];
 }
 export interface AccessPlugin {
   cli: Cli;
@@ -3267,4 +3510,4 @@ export interface RpcNotifications {
   };
 }
 
-export const CONTRACT_VERSION = "sha256:811eaf665fbffd28" as const;
+export const CONTRACT_VERSION = "sha256:069d11a66d66ffb3" as const;

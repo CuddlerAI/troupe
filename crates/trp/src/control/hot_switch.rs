@@ -1245,6 +1245,7 @@ pub(crate) mod tests {
             name: "w1".into(),
             primary_machine_id: MachineId("machine:m".into()),
             frozen_team: FrozenTeam {
+                project_rules: None,
                 team: Team {
                     id: TeamId("team:1".into()),
                     project_id: None,
@@ -1611,6 +1612,7 @@ pub(crate) mod tests {
             name: "w".into(),
             primary_machine_id: MachineId("machine:local".into()),
             frozen_team: FrozenTeam {
+                project_rules: None,
                 team: Team {
                     id: TeamId("team:1".into()),
                     project_id: None,

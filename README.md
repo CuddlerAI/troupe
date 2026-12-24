@@ -61,6 +61,8 @@
 3. The Manager starts a **Worktree** to track the task file, working directories (such as a `git worktree` or review directory), and delivery branches. Each Role gets a **Pane** attached to a **Terminal** managed by [herdr-core](protocol/hc-doc.md) on the target Machine (defaulting to the Project's primary Machine, or another Machine bound by its CLI Profile).
 4. Follow the conversation, inspect live Role terminals or the Task Board, and review deliverables before **Archiving** the Session.
 
+Choose **Light**, **Dark** or **Auto** in **Settings → Interface → Appearance** or by searching for **Theme** with `⌘K` / `Ctrl+K`. Auto follows the OS by default. Terminals and the PCB circuit stay dark in Light mode until you choose **Match theme**. Both preferences are saved on this desktop.
+
 The macOS desktop app connects over SSH stdio to `trp`, the **control plane**, which stores authoritative Project, Session, and Worktree state in SQLite while teams keep running even after you close your laptop. Live terminal streams route through `herdr-core` on the control plane Machine by default, and switch to a direct local `hc` connection automatically when your Mac already has a connected route to the target Machine.
 
 ## Requirements
@@ -141,8 +143,7 @@ Set these environment variables in the control plane process to override the def
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `TROUPE_SKILL_PACK_CHECK_SECS` | 600 | Check Skill Pack sources for updates. |
-| `TROUPE_ORG_REGISTRY_CHECK_SECS` | 600 | Check Organization registries for new commits. |
-| `TROUPE_GIT_TIMEOUT_SECS` | 300 | Limit each Skill Pack Git command. |
+| `TROUPE_GIT_TIMEOUT_SECS` | 180 | Limit each Skill Pack Git command. |
 | `TROUPE_DELIVERY_CHECK_SECS` | 60 | Refresh code hosting access and delivery pull requests. |
 | `TROUPE_ARCHIVE_WAIT_SECS` | 120 | Wait for the Manager to finish the current turn during archive. |
 | `TROUPE_HANDOFF_READY_SECS` | 30 | Wait for the new CLI to signal readiness during a Handoff. |
@@ -157,7 +158,7 @@ After `make install`, run `npx playwright-core install chromium-headless-shell`.
 
 | Command | Browser scenarios |
 | --- | --- |
-| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Organization templates](client/tests/layout/org-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [Catch-up](client/tests/layout/catch-up-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
+| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Roles and Project creation](client/tests/layout/roles-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [Settings shell](client/tests/layout/settings-layout.ts), [Light and Dark appearance](client/tests/layout/appearance-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
 
 To reproduce a single scenario after the build, run `node` from the repository root with one of these entry points.
 
@@ -168,10 +169,9 @@ client/dist/tests/layout/pane-layout.js
 client/dist/tests/layout/project-home-layout.js
 client/dist/tests/layout/attachment-layout.js
 client/dist/tests/layout/board-nav-layout.js
-client/dist/tests/layout/org-layout.js
+client/dist/tests/layout/roles-layout.js
 client/dist/tests/layout/sidebar-rail-layout.js
 client/dist/tests/layout/efficiency-layout.js
-client/dist/tests/layout/catch-up-layout.js
 client/dist/tests/layout/form-validation-layout.js
 client/dist/tests/layout/right-split-browser-layout.js
 client/dist/tests/layout/board-pcb-layout.js
@@ -180,6 +180,8 @@ client/dist/tests/layout/right-sidebar-explorer-layout.js
 client/dist/tests/layout/offline-layout.js
 client/dist/tests/layout/skill-layout.js
 client/dist/tests/layout/plugin-layout.js
+client/dist/tests/layout/settings-layout.js
+client/dist/tests/layout/appearance-layout.js
 client/dist/tests/layout/ui-baseline-layout.js
 ```
 

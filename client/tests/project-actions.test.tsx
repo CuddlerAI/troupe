@@ -2,9 +2,11 @@ import "./dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { act } from "react";
-import type { Entity, Project } from "../src/generated/contract";
+import { controlStorage } from "../src/control-storage";
+import type { Entity, Event, Project } from "../src/generated/contract";
+import { creationScenario } from "./board-creation";
 import { FakeRpcError } from "./fake-control";
-import { fill } from "./org-dom";
+import { fill } from "./dom";
 import { sessionScenario, startingManager } from "./session-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
 
@@ -46,6 +48,102 @@ async function expandClosed(view: Element) {
   await act(async () => group.querySelector<HTMLButtonElement>(".closed-project-row")!.click());
   return group;
 }
+
+function assertPaletteTargets(view: Element, expected: string[]) {
+  const palette = view.querySelector(".palette-results")!;
+  const targets = palette.querySelectorAll('[role="group"]:not([aria-label="Quick actions"]) [role="option"]');
+  assert.deepEqual([...targets].map(item => item.textContent), expected);
+  assert.ok(palette.querySelector('[aria-label="Quick actions"] [title="Browser: Troupe split pane"]'),
+    "Closing the Troupe Project must keep the global Browser command available");
+  return palette;
+}
+
+async function submitProject(view: Element, name = "notes") {
+  const form = view.querySelector("dialog[open]")!;
+  await fill(form.querySelector("#project-folder-input")!, "/workspace/" + name);
+  await press(form, "Create & Start Chat");
+}
+
+for (const existing of [false, true]) {
+  test(`creating the ${existing ? "second" : "first"} Project keeps Main thread when domainChanged follows session.create`, async t => {
+    const control = creationScenario();
+    const storage = controlStorage(window.localStorage, "late-project-" + existing);
+    const { view, client } = await openWorkspace(t, control, undefined, undefined, { storage });
+    if (existing) {
+      await submitProject(view, "previous");
+      assert.equal(view.querySelector(".tree-project-name")?.textContent, "previous");
+      await press(view, "New project");
+    }
+    const emit = control.emit.bind(control);
+    const delayed: Event[] = [];
+    control.emit = event => { delayed.push(event); };
+    await submitProject(view);
+    control.emit = emit;
+    assert.deepEqual(delayed.map(event => event.kind === "domainChanged" && event.change.operation === "upsert"
+      && event.change.entity.resource), ["project", "team", "manager", "session"]);
+    const selection = () => ({
+      project: view.querySelector(".tree-project-name")?.textContent,
+      breadcrumb: view.querySelector(".topbar-project")?.getAttribute("title"),
+      task: view.querySelector(".topbar-task")?.textContent,
+      empty: !!view.querySelector(".empty-workspace"),
+    });
+    const before = selection();
+    const selectedBefore = storage.getItem("troupe.selectedSession");
+    const snapshot = client.store.getState().snapshot;
+    await act(async () => delayed.forEach(emit));
+    const expected = { project: "notes", breadcrumb: "notes", task: "Main thread", empty: false };
+    assert.deepEqual([before, selection()], [expected, expected],
+      "When Project domainChanged follows the session.create reply, keep the new Session selected instead of showing an empty workspace or falling back.");
+    const project = snapshot.projects.find(item => item.config.name === "notes");
+    const manager = snapshot.managers.find(item => item.projectId === project?.id);
+    const session = snapshot.sessions.find(item => item.managerId === manager?.id);
+    assert.ok(project && manager && session, "Merge the Project, Manager and Session replies before opening Main thread");
+    assert.ok(snapshot.teams.some(item => item.id === session.teamId && item.projectId === manager.projectId));
+    assert.equal(selectedBefore, session.id);
+    assert.equal(storage.getItem("troupe.selectedSession"), session.id);
+    assert.deepEqual(JSON.parse(storage.getItem("troupe.lastSessionByProject")!)[manager.projectId], [session.id]);
+    for (const key of ["projects", "teams", "managers", "sessions"] as const) {
+      assert.equal(client.store.getState().snapshot[key].length, snapshot[key].length, "Late pushes must not duplicate " + key);
+    }
+  });
+}
+
+for (const resource of ["project", "team", "manager"] as const) {
+  test(`a delayed ${resource}.create reply cannot revive a deleted entity or start Main thread`, async t => {
+    const control = creationScenario();
+    const { view, client } = await openWorkspace(t, control);
+    const release = control.hold(`${resource}.create`);
+    await submitProject(view);
+    const rows = () => client.store.getState().snapshot[`${resource}s`];
+    const { id } = rows()[0];
+    await act(async () => {
+      control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource, id } } });
+      release();
+    });
+    assert.equal(rows().length, 0, "Do not reinsert a deleted " + resource + " from its create reply");
+    assert.equal(control.requests.some(request => request.method === "session.create"), false, "Stop creating the task when its " + resource + " is deleted");
+  });
+}
+
+test("a selected Session survives a delayed Manager and Project without falling back or saving a dangling visit", async t => {
+  const { control, publish, update, project } = setup();
+  const task = { ...update({ name: "Original" }), id: "session:future", managerId: "manager:future", name: "Pending owner" };
+  publish({ resource: "session", value: task });
+  const storage = controlStorage(window.localStorage, "pending-owner");
+  const { view } = await openWorkspace(t, control, undefined, task.id, { storage });
+  const owner = { ...project, id: "project:future", config: { ...project.config, name: "Future" } };
+  await act(async () => publish({ resource: "manager", value: { id: task.managerId, projectId: owner.id,
+    config: { name: "Manager", handbook: "", scope: "", cliOrder: ["cli-profile:dev"], defaultTeamId: task.teamId } } }));
+  assert.equal(storage.getItem("troupe.lastSessionByProject"), null);
+  await act(async () => publish({ resource: "project", value: owner }));
+  assert.equal(view.querySelector(".topbar-task")?.textContent, task.name);
+  assert.equal(view.querySelector(".tree-project-name")?.textContent, owner.config.name);
+  assert.deepEqual(JSON.parse(storage.getItem("troupe.lastSessionByProject")!), { [owner.id]: [task.id] });
+  await action(view, "Delete draft...", "Task actions: " + task.name);
+  await press(document.querySelector(".confirm-dialog")!, "Delete draft");
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(view.querySelector(".tree-project-name")?.textContent, owner.config.name);
+});
 
 test("close and remove list every unfinished task across Managers and jump out of settings to the chosen task", async t => {
   const { control, projectId, update, publish, requests } = setup();
@@ -92,8 +190,9 @@ test("closing Project home releases the subscription without a last refresh and 
   assert.match(closed.textContent!, /1 archived/);
   await press(closed, "Reopen project: Troupe");
   assert.deepEqual(requests("project.reopen"), [{ id: projectId }]);
-  assert.ok(!view.querySelector(".closed-projects, .project-home"));
+  assert.ok(!view.querySelector(".closed-projects, .project-home, .session-detail"), RESET_PROJECT_TARGETS);
   await press(view, "Focus project: Troupe");
+  assert.ok(view.querySelector(".project-home"));
   assert.equal(view.querySelector(".tree-project-name")?.textContent, "Troupe");
   assert.equal(view.querySelector(".archived-sessions .tree-task-name")?.textContent, "Previous");
   assert.equal(client.store.getState().snapshot.projects[0].config.integrationBranch, "release");
@@ -116,10 +215,44 @@ test("reopening Alpha leaves Beta active after closing Alpha from a selected arc
   await press(view, "All projects overview");
   await expandClosed(view);
   await press(view, "Reopen project: Alpha");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Beta Active", RESET_PROJECT_TARGETS);
+  assert.equal(button(view, "All projects overview").getAttribute("aria-current"), "true");
   await press(view, "Focus project: Alpha");
   assert.ok(view.querySelector('[aria-label="New task in Alpha"]'));
-  assert.equal(view.querySelector(".topbar-task")?.textContent, "Beta Active", RESET_PROJECT_TARGETS);
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(view.querySelector(".topbar-task"), null, RESET_PROJECT_TARGETS);
 });
+
+for (const operation of ["close", "delete"]) {
+  test(`${operation} of the selected archive uses the first open Project's remembered task`, async t => {
+    const { project, control, update, publish, setClosed, remove } = setup("Alpha");
+    setClosed(false);
+    const archived = update({ name: "Alpha Archived", phase: "archived" });
+    for (const name of ["Beta", "Gamma"]) {
+      const projectId = "project:" + name;
+      publish({ resource: "project", value: { ...project, id: projectId, config: { ...project.config, name } } });
+      publish({ resource: "manager", value: { id: "manager:" + name, projectId,
+        config: { name, scope: "", handbook: "", defaultTeamId: "", cliOrder: ["cli-profile:dev"] } } });
+    }
+    for (const [id, manager] of [["gamma", "Gamma"], ["beta", "Beta"], ["recent", "Beta"]]) {
+      publish({ resource: "session", value: { ...archived, id: "session:" + id, managerId: "manager:" + manager,
+        name: manager + " " + id, phase: "draft", teamId: "" } });
+    }
+    const storage = controlStorage(window.localStorage, operation);
+    storage.setItem("troupe.lastSessionByProject", JSON.stringify({ "project:Beta": ["session:recent"] }));
+    const { view } = await openWorkspace(t, control, undefined, archived.id, { storage });
+    assert.equal(view.querySelector(".topbar-task")?.textContent, "Alpha Archived");
+    if (operation === "close") {
+      await act(async () => { setClosed(true); });
+    } else {
+      await act(async () => control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "session", id: archived.id } } }));
+      await act(async () => { remove(); });
+    }
+    assert.equal(view.querySelector(".tree-project-name")?.textContent, "Beta");
+    assert.equal(view.querySelector(".topbar-task")?.textContent, "Beta recent");
+    assert.equal(storage.getItem("troupe.selectedSession"), "session:recent");
+  });
+}
 
 test("external close and reopen cannot restore a discarded New task dialog", async t => {
   const { control, setClosed, update } = setup("Alpha");
@@ -152,13 +285,16 @@ for (const first of ["reply", "ready", "queued", "deleted"]) {
       }
       return created;
     });
-    const { view, client } = await openWorkspace(t, control);
+    const storage = controlStorage(window.localStorage, "create-" + first);
+    const { view, client } = await openWorkspace(t, control, undefined, previous.id, { storage });
     const original = globalThis.FormData;
     t.after(() => { globalThis.FormData = original; });
     globalThis.FormData = window.FormData;
     await press(view, "New task in Troupe");
     await fill(view.querySelector("#new-task-name")!, created.name);
     await press(view, "Create task");
+    assert.deepEqual(JSON.parse(storage.getItem("troupe.lastSessionByProject") ?? "{}")["project:troupe"],
+      first === "deleted" ? [previous.id] : [created.id, previous.id]);
     if (first === "deleted") {
       assert.equal(client.store.getState().snapshot.sessions.some(session => session.id === created.id), false, "Never revive a deleted task from a late create reply.");
       assert.equal(view.querySelector(".topbar-task")?.textContent, previous.name);
@@ -221,7 +357,8 @@ test("a closed archive needs explicit selection and still offers conversation, f
   await press(record, "View board replay");
   assert.match(view.querySelector(".session-detail")!.textContent!, /Frozen milestone/);
   await press(view, "Search workspace");
-  assert.doesNotMatch(view.querySelector(".palette-results")!.textContent!, /Troupe|Earlier release|New task/);
+  const palette = assertPaletteTargets(view, []);
+  assert.doesNotMatch(palette.textContent!, /New task/);
   await press(view, "Close command palette");
   assert.deepEqual(requests("projectBoard.get"), []);
   await action(view, "Delete archived task...", "Task actions: Earlier release");
@@ -358,14 +495,14 @@ test("external closure and deletion exit Project home and New task targets only 
     publish({ resource: "manager", value: { id: "manager:next", projectId: "project:next",
       config: { name: "Next Manager", scope: "", handbook: "", defaultTeamId: "team:other", cliOrder: ["cli-profile:dev"] } } });
   });
-  assert.ok(!view.querySelector(".session-detail, .project-home"));
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(view.querySelector(".session-detail"), null);
   assert.equal(view.querySelector(".tree-project-name")?.textContent, "Next");
   await press(view, "All projects overview");
   await expandClosed(view);
   await press(view, /WorkspaceNo date/);
   await press(view, "Search workspace");
-  const palette = view.querySelector(".palette-results")!;
-  assert.doesNotMatch(palette.textContent!, /Troupe|Workspace/);
+  const palette = assertPaletteTargets(view, ["Next"]);
   const next = [...palette.querySelectorAll<HTMLElement>('[role="option"]')].find(item => item.textContent === "New task")!;
   await act(async () => next.click());
   assert.ok(view.querySelector('[aria-label="New task for Next Manager"]'));
@@ -378,6 +515,9 @@ test("external closure and deletion exit Project home and New task targets only 
   await act(async () => [...view.querySelectorAll<HTMLButtonElement>(".tree-project-row")].find(row => row.textContent!.includes("Troupe"))!.click());
   assert.ok(view.querySelector(".project-home"));
   await act(async () => remove());
-  assert.ok(!view.querySelector(".project-home"));
-  assert.equal(requests("projectBoard.close").length, 2);
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(view.querySelector('.tree-project-row[aria-current="page"]')?.textContent, "Next");
+  assert.deepEqual(requests("projectBoard.close"), [
+    { projectId: project.id }, { projectId: "project:next" }, { projectId: "project:next" }, { projectId: project.id },
+  ]);
 });

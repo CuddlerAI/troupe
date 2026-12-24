@@ -1,15 +1,16 @@
-import { app, BrowserWindow, dialog, powerMonitor, session, shell, WebContentsView } from "electron";
+import { app, BrowserWindow, dialog, nativeTheme, powerMonitor, session, shell, systemPreferences, WebContentsView } from "electron";
 import { monitorPower } from "./power-monitor";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { prepareAppearance } from "./appearance-main";
 import { applyAppIcon } from "./app-icon-main";
 import { registerBrowser, registerSplitShortcuts } from "./browser-main";
 import { readDesktopMarkdown, type PickKind } from "./desktop-import";
 import { DesktopUpdater } from "./desktop-updater";
 import { registerDesktopUpdater } from "./desktop-updater-main";
 import type { ControlDiagnosticKind } from "./control-profiles";
-import { externalLink, safeHttpsUrl } from "./external-link";
+import { browserDirectories, prepareBrowserPreference } from "./browser-preference-main";
 import { ControlProfiles } from "./control-profiles-main";
 import { profileIpc } from "./control-profile-ipc";
 import { registerLogin } from "./login-ipc";
@@ -35,6 +36,7 @@ type ControlPhase =
   | { phase: "bound"; info: ControlInfo };
 
 function openWindow(iconOptions: { icon?: string }) {
+  const appearance = prepareAppearance(app.getPath("userData"), nativeTheme, process.platform === "darwin" ? systemPreferences : undefined);
   const window = new BrowserWindow({
     ...windowChromeOptions(process.platform),
     ...iconOptions,
@@ -43,16 +45,25 @@ function openWindow(iconOptions: { icon?: string }) {
     height: 840,
     minWidth: 800,
     minHeight: 600,
-    backgroundColor: "#111111",
+    backgroundColor: appearance.backgroundColor,
     webPreferences: {
       contextIsolation: true, sandbox: true, nodeIntegration: false,
       preload: join(__dirname, "../preload.js"),
     },
   });
+  appearance.register(window);
   registerWindowChrome(window);
   const profiles = new ControlProfiles(app.getPath("userData"));
+  const links = prepareBrowserPreference(app.getPath("userData"), {
+    platform: process.platform,
+    directories: browserDirectories(process.platform, homedir(), process.env.PATH ?? ""),
+    openSystem: url => shell.openExternal(url),
+    systemName: async () => process.platform === "darwin" ? (await app.getApplicationInfoForProtocol("https://example.com")).name : undefined,
+    pick: options => dialog.showOpenDialog(window, options),
+  });
+  links.register(window.webContents);
   const browser = registerBrowser(window, () => profiles.getState().scope, {
-    app, WebContentsView, session, shell,
+    app, WebContentsView, session, shell: { openExternal: links.openExternalUrl },
   });
   const target = () => profiles.getState().target ?? undefined;
   let active: {
@@ -99,14 +110,6 @@ function openWindow(iconOptions: { icon?: string }) {
     diagnostic = undefined;
     panes.stop();
   }
-  view.ipc.on("markdown:openExternal", (event, value: unknown) => {
-    const url = externalLink(value);
-    if (event.senderFrame === view.mainFrame && url) void shell.openExternal(url).catch(() => {});
-  });
-  view.ipc.on("board:openExternal", (event, value: unknown) => {
-    const url = safeHttpsUrl(value);
-    if (event.senderFrame === view.mainFrame && url) void shell.openExternal(url).catch(() => {});
-  });
   view.setWindowOpenHandler(() => ({ action: "deny" }));
   view.on("will-navigate", event => event.preventDefault());
   view.on("did-start-navigation", (details) => {

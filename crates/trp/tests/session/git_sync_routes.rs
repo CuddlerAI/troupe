@@ -119,7 +119,7 @@ exec '{TRP}' "$@"
         "project.update",
         json!({"id":manager["projectId"],"config":config}),
     );
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let session = c.call(
         "session.create",
         json!({"managerId":manager["id"],"name":"sync","teamId":team["id"]}),

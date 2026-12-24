@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Locator, Page } from "playwright-core";
 import type { CliProfile, Machine, Session } from "../../src/generated/contract";
+import { RESIZE_KEY_LARGE_STEP } from "../../src/pane-resize";
 import { FakeControl, FakeRpcError, type TranscriptRecord } from "../fake-control";
 import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
@@ -40,6 +41,7 @@ async function checkComboboxNotClipped(page: Page, trigger: Locator, whenOpen?: 
         visibleLeft = Math.max(visibleLeft, pr.left);
         visibleRight = Math.min(visibleRight, pr.right);
       }
+      if (parent.matches("dialog[open]")) break;
     }
     const visibleHeight = Math.max(0, visibleBottom - visibleTop);
     const visibleWidth = Math.max(0, visibleRight - visibleLeft);
@@ -127,7 +129,11 @@ async function checkComposerPicker(page: Page, model: Locator, scenario: ReturnT
   const width = await model.evaluate(el => el.getBoundingClientRect().width);
   const colors = () => model.evaluate(el => [getComputedStyle(el).backgroundColor, getComputedStyle(el).borderColor]);
   const transparent = "rgba(0, 0, 0, 0)";
-  const hover = "rgba(255, 255, 255, 0.07)";
+  const hover = await model.evaluate(() => {
+    const style = document.createElement("span").style;
+    style.backgroundColor = getComputedStyle(document.documentElement).getPropertyValue("--hover-soft");
+    return style.backgroundColor;
+  });
   assert.deepEqual(await colors(), [transparent, transparent], "Remove visible fill and border from the resting composer picker.");
   assert.ok(await usesColorToken(model.locator(".model-id"), "color", "--foreground"));
   assert.ok(await usesColorToken(model.locator(".tier-chip"), "color", "--muted-foreground"));
@@ -623,11 +629,11 @@ async function checkOnboarding(page: Page, size: string, control: FakeControl) {
   await dialog.getByText("2 of 2", { exact: true }).waitFor();
   await dialog.getByRole("heading", { name: "Create Project & Team", exact: true }).waitFor();
   assert.equal(await dialog.locator(".field-error").count(), 0, "Continue must open the Project form without submitting it.");
-  assert.equal(await dialog.getByRole("switch").getAttribute("aria-checked"), "false");
+  assert.equal(await dialog.getByRole("group", { name: "Pick roles" }).getByRole("button", { pressed: true }).count(), 0);
   for (const legacy of ["Integration branch", "Worktree root", "Hosting URL", "Prepare command", "Cleanup command"])
     assert.equal((await dialog.textContent())!.includes(legacy), false);
   await checkComboboxNotClipped(page, dialog.getByRole("button", { name: "Manager model", exact: true }));
-  await dialog.getByRole("switch").click();
+  await dialog.getByRole("button", { name: "RD", exact: true }).click();
   await checkComboboxNotClipped(page, dialog.getByRole("button", { name: "RD model", exact: true }), async menu => {
     const groups = menu.getByRole("group");
     assert.deepEqual(await groups.evaluateAll(items => items.map(el => el.getAttribute("aria-label"))), ["dev-box (Source)", "Travel laptop"]);
@@ -640,7 +646,17 @@ async function checkOnboarding(page: Page, size: string, control: FakeControl) {
     }
   });
   assert.equal(await dialog.count(), 1, "Escape inside ModelCombobox closed Onboarding");
-  await dialog.getByRole("switch").click();
+  const startup = dialog.getByRole("button", { name: "RD startup", exact: true });
+  assert.equal(await startup.count(), 1);
+  await startup.press("Enter");
+  await dialog.getByRole("listbox", { name: "RD startup" }).waitFor();
+  await checkUiBaseline(page, size + " Onboarding Step 2 Startup");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Space");
+  assert.equal(await startup.innerText(), "Pre-start ×1");
+  assert.ok(await startup.evaluate(el => el === document.activeElement));
+  await page.screenshot({ path: join(out, "onboarding-step2-roles-" + size + ".png") });
+  await dialog.getByRole("button", { name: "RD", exact: true }).click();
   assert.ok(await dialog.evaluate(el => {
     const box = el.getBoundingClientRect();
     return box.top >= -1 && box.left >= -1 && box.bottom <= innerHeight + 1 && box.right <= innerWidth + 1
@@ -658,7 +674,8 @@ async function checkOnboarding(page: Page, size: string, control: FakeControl) {
   await page.locator(".settings-trigger").click();
   const settingsNav = page.getByLabel("Settings navigation");
   await settingsNav.waitFor();
-  assert.equal(await settingsNav.locator(".settings-nav-item").count(), 4);
+  assert.equal(await settingsNav.locator(".settings-nav-item").count(), 8);
+  await settingsNav.getByRole("button", { name: /Machines & Models/ }).click();
   await checkModelTierRow(page.getByLabel("Settings: Machines & Models"));
   console.log(size + " passed six responsive model tiers, verification and Retest in Onboarding and Settings");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Settings view overflows horizontally");
@@ -682,15 +699,15 @@ async function checkOnboarding(page: Page, size: string, control: FakeControl) {
   await page.screenshot({ path: join(out, "add-machine-" + size + ".png") });
   await add.getByRole("button", { name: "Close", exact: true }).click();
   console.log(size + " passed four single-line Add machine tabs");
-  await settingsNav.getByRole("button", { name: /Templates/ }).click();
+  await settingsNav.getByRole("button", { name: /^Roles/ }).click();
   const modelName = { name: "Default model for RD", exact: true };
-  await checkComboboxNotClipped(page, page.getByRole("button", modelName));
-  await page.getByRole("button", { name: "View role RD", exact: true }).click();
-  const role = page.getByRole("dialog", { name: "RD", exact: true });
+  await page.getByRole("button", { name: "Edit role RD", exact: true }).click();
+  const role = page.getByRole("dialog", { name: "Global Roles", exact: true });
+  assert.equal(await role.locator("#tpl-role-name").inputValue(), "RD");
   await checkComboboxNotClipped(page, role.getByRole("button", modelName), async menu => {
     await menu.getByRole("option", { name: /opus/ }).click({ trial: true });
   });
-  assert.ok(await role.isVisible(), "Escape must close only the model menu inside the Role drawer.");
+  assert.ok(await role.isVisible(), "Escape must close only the model menu inside the Global Roles modal.");
   await page.keyboard.press("Escape");
   await role.waitFor({ state: "hidden" });
   assert.equal(await settingsNav.count(), 1, "Escape inside Settings ModelCombobox exited Settings");
@@ -779,13 +796,497 @@ async function checkProjectActions(page: Page, size: string, { control, projectI
   console.log(size + " passed unarchived task scrolling, closed project actions, closed archive breadcrumb, settings danger zone and removal confirmation");
 }
 
+async function checkMarkdownTables(
+  page: Page,
+  flow: Locator,
+  size: string,
+  scenario: ReturnType<typeof sessionScenario>,
+  shot: (name: string) => Promise<Buffer>,
+) {
+  const { control } = scenario;
+  const regularTable = [
+    "| Task | Status | Progress | Notes |",
+    "| :--- | :---: | ---: | --- |",
+    "| Spec sign-off | Done | 100% | Synced with team |",
+    "| Style review | Active | 60% | Check contrast |",
+  ].join("\n");
+  const wideTable = [
+    "| Module | Key changes | File | Time | Check |",
+    "| :--- | --- | --- | ---: | :---: |",
+    "| Table card | Rounded borderless container with [`tabular-nums`](https://example.com/spec) and row hover | [`style.css`](client/src/style.css:1635) | 1.2s | Pass |",
+    "| Header parser | Keep `:---` and `---:` alignment inside `.markdown-table-scroll` | [markdown.tsx](client/src/markdown.tsx:213) | 0.4s | Pass |",
+    "| Contrast gate | Run `make check-ui-ux-guardrails` across all three viewports | [ui-baseline.ts](client/tests/layout/ui-baseline.ts:88) | 14.8s | Pass |",
+  ].join("\n");
+  const cardTable = [
+    "| Viewport | Min contrast | Overflow | Result |",
+    "| :--- | ---: | :---: | --- |",
+    "| `800x600` | 7.68:1 | 0px | Scroll inside table without page overflow |",
+    "| `1280x800` | 7.68:1 | 0px | Full width table layout matches baseline |",
+  ].join("\n");
+  const expandedTable = [
+    "| Component | Detailed verification note | Reference | Owner | Status |",
+    "| :--- | --- | --- | --- | :---: |",
+    "| Table modal | Expand wide table in a centered dialog with sticky header | [`markdown.tsx`](client/src/markdown.tsx:430) | @rd2 | Pass |",
+    ...Array.from({ length: 23 }, (_, index) =>
+      `| Row ${index + 2} | Long scrollable description verifying vertical sticky header at row ${index + 2} | \`step-${index + 2}.ts\` | @rd | Pass |`
+    ),
+  ].join("\n");
+
+  scenario.transcribe({
+    kind: "manager",
+    text: ["Markdown table layout overview:", "", regularTable, "", wideTable, "", expandedTable].join("\n"),
+    options: [],
+  });
+  control.emit({
+    kind: "conversationAppended",
+    entry: {
+      id: "entry:markdown-table-card",
+      turnId: "turn:markdown-table-card",
+      sessionId: "session:demo",
+      createdAt: new Date().toISOString(),
+      content: { kind: "roleReport", paneId: "pane:rd2", text: "Visual QA table summary:\n\n" + cardTable, fileIds: [] },
+    },
+  });
+
+  const managerContent = flow.locator(".manager-reply .markdown-content").filter({ hasText: "Markdown table layout overview:" });
+  const cardContent = flow.locator(".conversation-card .markdown-content").filter({ hasText: "Visual QA table summary:" });
+  await managerContent.locator(".markdown-table-wrap").nth(2).waitFor();
+  await cardContent.locator(".markdown-table-wrap").waitFor();
+  assert.equal(await flow.locator(".markdown-table-toolbar").count(), 0,
+    "Remove permanent .markdown-table-toolbar rows; reveal the icon-only copy pill only from .markdown-table-copy-zone.");
+  const managerBlocks = managerContent.locator(".markdown-table-block");
+  const cardBlock = cardContent.locator(".markdown-table-block");
+  assert.equal(await managerBlocks.count(), 3, "Wrap each Chat Markdown table in .markdown-table-block.");
+  assert.equal(await cardBlock.count(), 1, "Wrap nested card Markdown tables in .markdown-table-block.");
+  assert.equal(await managerBlocks.first().locator(":scope > .markdown-table-copy-zone > .markdown-table-actions > button.markdown-table-expand").count(), 1,
+    "Render Copy and Expand buttons inside unified .markdown-table-actions pill.");
+  await flow.evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await page.waitForTimeout(200);
+
+  const regularBlock = managerBlocks.nth(0);
+  const wideBlock = managerBlocks.nth(1);
+  const tallBlock = managerBlocks.nth(2);
+  const regularWrap = regularBlock.locator(":scope > .markdown-table-wrap");
+  const wideWrap = wideBlock.locator(":scope > .markdown-table-wrap");
+  const cardWrap = cardBlock.locator(":scope > .markdown-table-wrap");
+  assert.ok(await usesColorToken(regularWrap, "backgroundColor", "--card"), "Use --card background on Chat table containers.");
+  assert.ok(await usesColorToken(cardWrap, "backgroundColor", "--background"), "Use recessed --background on nested card tables.");
+  assert.ok(await usesColorToken(cardWrap.locator("thead th").first(), "backgroundColor", "--card"), "Use --card header background on nested card tables.");
+
+  const waitOpacity = async (locator: Locator, visible: boolean) => {
+    const handle = await locator.elementHandle();
+    assert.ok(handle, "Expected element handle for opacity check.");
+    await page.waitForFunction(
+      ([el, want]) => {
+        if (!el) return false;
+        const opacity = Number(getComputedStyle(el).opacity);
+        return want ? opacity >= 0.99 : opacity <= 0.01;
+      },
+      [handle, visible] as const,
+    );
+  };
+
+  const assertCopyHidden = async (block: Locator, message: string) => {
+    const state = await block.evaluate(el => {
+      const actions = el.querySelector<HTMLElement>(":scope > .markdown-table-copy-zone > .markdown-table-actions");
+      const status = el.querySelector<HTMLElement>(':scope > .markdown-table-copy-zone > [role="status"]');
+      if (!actions || !status) return null;
+      return {
+        actionsOpacity: getComputedStyle(actions).opacity,
+        actionsPointerEvents: getComputedStyle(actions).pointerEvents,
+        statusOpacity: getComputedStyle(status).opacity,
+        statusText: status.textContent ?? "",
+      };
+    });
+    assert.deepEqual(state, { actionsOpacity: "0", actionsPointerEvents: "none", statusOpacity: "0", statusText: "" }, message);
+  };
+
+  const assertCopyVisibleAndClear = async (block: Locator, expectStatus: boolean) => {
+    const result = await block.evaluate((el, withStatus) => {
+      const zone = el.querySelector<HTMLElement>(":scope > .markdown-table-copy-zone");
+      const actions = zone?.querySelector<HTMLElement>(":scope > .markdown-table-actions");
+      const copy = actions?.querySelector<HTMLElement>(":scope > button.markdown-table-copy");
+      const expand = actions?.querySelector<HTMLElement>(":scope > button.markdown-table-expand");
+      const status = zone?.querySelector<HTMLElement>(':scope > [role="status"]');
+      const wrap = el.querySelector<HTMLElement>(":scope > .markdown-table-wrap");
+      if (!zone || !actions || !copy || !expand || !status || !wrap) return { ok: false, reason: "missing-elements" };
+      const actionsStyle = getComputedStyle(actions);
+      const statusStyle = getComputedStyle(status);
+      if (Number(actionsStyle.opacity) < 0.99 || actionsStyle.pointerEvents === "none") {
+        return { ok: false, reason: `actions-not-visible:${actionsStyle.opacity}/${actionsStyle.pointerEvents}` };
+      }
+      if (withStatus && Number(statusStyle.opacity) < 0.99) {
+        return { ok: false, reason: `status-not-visible:${statusStyle.opacity}` };
+      }
+      const actionsRect = actions.getBoundingClientRect();
+      const copyRect = copy.getBoundingClientRect();
+      const expandRect = expand.getBoundingClientRect();
+      if (Math.abs(copyRect.width - copyRect.height) > 1 || copyRect.width < 22 || copyRect.width > 26) {
+        return { ok: false, reason: `copy-not-circular:${copyRect.width}x${copyRect.height}` };
+      }
+      if (Math.abs(expandRect.width - expandRect.height) > 1 || expandRect.width < 22 || expandRect.width > 26) {
+        return { ok: false, reason: `expand-not-circular:${expandRect.width}x${expandRect.height}` };
+      }
+      if (copyRect.right > expandRect.left + 1) {
+        return { ok: false, reason: `actions-order:${copyRect.right}>${expandRect.left}` };
+      }
+      const controls: DOMRect[] = [actionsRect];
+      if (withStatus) controls.push(status.getBoundingClientRect());
+      for (const rect of controls) {
+        if (rect.left < -0.5 || rect.right > innerWidth + 0.5 || rect.top < -0.5 || rect.bottom > innerHeight + 0.5) {
+          return { ok: false, reason: `clipped-viewport:${rect.left},${rect.top},${rect.right},${rect.bottom}` };
+        }
+      }
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        const ps = getComputedStyle(parent);
+        const clipsX = ps.overflowX !== "visible";
+        const clipsY = ps.overflowY !== "visible";
+        if (!clipsX && !clipsY) continue;
+        const clip = parent.getBoundingClientRect();
+        for (const rect of controls) {
+          if (clipsX && (rect.left < clip.left - 0.5 || rect.right > clip.right + 0.5)) {
+            return { ok: false, reason: `clipped-ancestor-x:${parent.className}` };
+          }
+          if (clipsY && (rect.top < clip.top - 0.5 || rect.bottom > clip.bottom + 0.5)) {
+            return { ok: false, reason: `clipped-ancestor-y:${parent.className}` };
+          }
+        }
+      }
+      const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5
+        && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+      const range = document.createRange();
+      const cells = [...wrap.querySelectorAll("thead th, tbody tr:first-child td")];
+      for (const cell of cells) {
+        range.selectNodeContents(cell);
+        for (const textRect of range.getClientRects()) {
+          if (controls.some(controlRect => overlaps(textRect, controlRect))) {
+            return { ok: false, reason: `overlaps-cell-text:${cell.textContent}` };
+          }
+        }
+      }
+      return { ok: true, reason: "" };
+    }, expectStatus);
+    assert.equal(result.ok, true, `Table action pill must remain unclipped and clear of table header text (${result.reason}).`);
+  };
+
+  const inspectStructure = await regularBlock.evaluate(el => {
+    const zone = el.querySelector(":scope > .markdown-table-copy-zone");
+    const wrap = el.querySelector(":scope > .markdown-table-wrap");
+    const scroll = wrap?.querySelector(":scope > .markdown-table-scroll");
+    const table = scroll?.querySelector(":scope > table");
+    const th = table?.querySelector("thead th");
+    const lastTd = table?.querySelector("tbody tr:last-child td");
+    const wrapStyle = wrap ? getComputedStyle(wrap) : null;
+    return {
+      hasZoneBeforeWrap: !!zone && zone.nextElementSibling === wrap && !!scroll && !!table,
+      radius: wrapStyle?.borderRadius ?? "",
+      overflow: wrapStyle?.overflow ?? "",
+      wideCount: el.querySelectorAll("thead th.markdown-table-wide-col").length,
+      thWhiteSpace: th ? getComputedStyle(th).whiteSpace : "",
+      thBorderRight: th ? getComputedStyle(th).borderRightWidth : "",
+      tableCollapse: table ? getComputedStyle(table).borderCollapse : "",
+      tabular: table ? getComputedStyle(table).fontVariantNumeric : "",
+      lastRowBottomBorder: lastTd ? getComputedStyle(lastTd).borderBottomWidth : "",
+    };
+  });
+  assert.equal(inspectStructure.hasZoneBeforeWrap, true);
+  assert.equal(inspectStructure.radius, "8px");
+  assert.equal(inspectStructure.overflow, "hidden");
+  assert.equal(inspectStructure.wideCount, 0);
+  assert.equal(inspectStructure.thWhiteSpace, "nowrap");
+  assert.equal(inspectStructure.thBorderRight, "0px");
+  assert.equal(inspectStructure.tableCollapse, "separate");
+  assert.equal(inspectStructure.tabular, "tabular-nums");
+  assert.equal(inspectStructure.lastRowBottomBorder, "0px");
+
+  const inspectWide = await wideWrap.evaluate(el => {
+    const headers = [...el.querySelectorAll("thead th")];
+    const scroll = el.querySelector(":scope > .markdown-table-scroll")!;
+    const fileLinks = [...el.querySelectorAll("td .markdown-file-link")];
+    const fileLinkCode = el.querySelector("td .markdown-file-link code");
+    const extLinkCode = el.querySelector("td a code");
+    const codes = [...el.querySelectorAll("td code")].filter(node => !node.closest("a, .markdown-file-link"));
+    const panel = el.closest(".conversation-scroll")!;
+    const codeStyle = (node: Element | null) => {
+      if (!node) return null;
+      const s = getComputedStyle(node);
+      return { bg: s.backgroundColor, pad: s.paddingLeft, radius: s.borderRadius, color: s.color };
+    };
+    return {
+      wideFlags: headers.map(th => th.classList.contains("markdown-table-wide-col")),
+      wideMinWidth: parseFloat(getComputedStyle(headers[1]).minWidth),
+      fileLinkCount: fileLinks.length,
+      fileLinkDisplays: fileLinks.map(link => getComputedStyle(link).display),
+      fileLinkPads: fileLinks.map(link => getComputedStyle(link).paddingLeft),
+      fileLinkCode: codeStyle(fileLinkCode),
+      extLinkCode: codeStyle(extLinkCode),
+      codeCount: codes.length,
+      codeFontSizes: codes.map(code => getComputedStyle(code).fontSize),
+      codePads: codes.map(code => getComputedStyle(code).paddingLeft),
+      scrollsInternally: scroll.scrollWidth > scroll.clientWidth,
+      panelOverflow: panel.scrollWidth > panel.clientWidth + 1,
+      pageOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+    };
+  });
+  assert.deepEqual(inspectWide.wideFlags, [false, true, false, false, false]);
+  assert.ok(inspectWide.wideMinWidth >= 150, `Expected wide column min-width >= 150px, got ${inspectWide.wideMinWidth}px`);
+  assert.equal(inspectWide.fileLinkCount, 3);
+  assert.deepEqual(inspectWide.fileLinkDisplays, ["inline", "inline", "inline"]);
+  assert.deepEqual(inspectWide.fileLinkPads, ["0px", "0px", "0px"]);
+  assert.ok(await usesColorToken(wideWrap.locator("td .markdown-file-link").first(), "color", "--blue"),
+    "Preserve blue inline link color for file links inside tables.");
+  assert.ok(await usesColorToken(wideWrap.locator("td .markdown-file-link code").first(), "color", "--blue"),
+    "Inherit link color on backtick code inside table file links.");
+  assert.ok(await usesColorToken(wideWrap.locator("td a code").first(), "color", "--blue"),
+    "Inherit link color on backtick code inside table external links.");
+  assert.equal(inspectWide.fileLinkCode?.bg, "rgba(0, 0, 0, 0)", "Keep .markdown-file-link code transparent inside table cells.");
+  assert.equal(inspectWide.fileLinkCode?.pad, "0px", "Keep .markdown-file-link code padding zero inside table cells.");
+  assert.equal(inspectWide.fileLinkCode?.radius, "0px", "Keep .markdown-file-link code border-radius zero inside table cells.");
+  assert.equal(inspectWide.extLinkCode?.bg, "rgba(0, 0, 0, 0)", "Keep external link code transparent inside table cells.");
+  assert.equal(inspectWide.extLinkCode?.pad, "0px", "Keep external link code padding zero inside table cells.");
+  assert.equal(inspectWide.extLinkCode?.radius, "0px", "Keep external link code border-radius zero inside table cells.");
+  assert.equal(inspectWide.codeCount, 4);
+  assert.deepEqual(inspectWide.codeFontSizes, ["11px", "11px", "11px", "11px"]);
+  assert.deepEqual(inspectWide.codePads, ["5px", "5px", "5px", "5px"]);
+  assert.ok(await usesColorToken(wideWrap.locator("td > code").first(), "backgroundColor", "--secondary"),
+    "Keep regular inline code pills styled with --secondary inside table cells.");
+  assert.equal(inspectWide.panelOverflow, false);
+  assert.equal(inspectWide.pageOverflow, false);
+  if (size === "800x600") {
+    assert.equal(inspectWide.scrollsInternally, true, "Scroll multi-column wide table inside .markdown-table-scroll at 800x600.");
+    const resize = page.getByRole("separator", { name: "Resize sidebar", exact: true });
+    await resize.press("Home");
+    assert.equal(await page.locator("aside.sidebar").evaluate(el => el.getBoundingClientRect().width), 200);
+    assert.ok(await wideWrap.evaluate(el => {
+      const panel = el.closest(".conversation-scroll")!;
+      return panel.scrollWidth <= panel.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1;
+    }), "Keep zero page or panel horizontal overflow at 800x600 with 200px sidebar.");
+    await resize.press("Enter");
+  }
+
+  await page.evaluate(() => {
+    const body = document.body;
+    body.dataset.tableCopyFail = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          if (body.dataset.tableCopyFail === "1") throw new Error("Denied");
+          body.dataset.tableCopied = text;
+        },
+      },
+    });
+  });
+
+  await page.mouse.move(0, 0);
+  await regularBlock.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await wideBlock.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await assertCopyHidden(regularBlock, "Hide regular table copy pill at rest.");
+  await assertCopyHidden(wideBlock, "Hide wide table copy pill at rest.");
+  await assertCopyHidden(cardBlock, "Hide nested card table copy pill at rest.");
+  await checkUiBaseline(page, size + " markdown table rest");
+  await shot("markdown-tables-rest");
+
+  await wideBlock.locator("tbody tr").nth(1).locator("td").nth(1).hover();
+  await page.waitForTimeout(200);
+  await assertCopyHidden(wideBlock, "Keep table copy pill hidden when hovering middle table body cells.");
+
+  const regularActions = regularBlock.locator(":scope > .markdown-table-copy-zone > .markdown-table-actions");
+  const regularCopy = regularActions.locator(":scope > button.markdown-table-copy");
+  const wideZone = wideBlock.locator(":scope > .markdown-table-copy-zone");
+  const wideActions = wideZone.locator(":scope > .markdown-table-actions");
+  const wideCopy = wideActions.locator(":scope > button.markdown-table-copy");
+  const wideStatus = wideZone.locator(':scope > [role="status"]');
+
+  await wideZone.hover();
+  await waitOpacity(wideActions, true);
+  await assertCopyVisibleAndClear(wideBlock, false);
+  const zoneHoverBox = (await wideCopy.boundingBox())!;
+  await wideCopy.hover();
+  const hoverBox = (await wideCopy.boundingBox())!;
+  assert.ok(Math.abs(hoverBox.width - zoneHoverBox.width) <= 1, "Keep Copy button width stable across Copy, Copied, and Copy failed states.");
+  await checkUiBaseline(page, size + " markdown table hover");
+  await shot("markdown-tables");
+
+  await wideCopy.click();
+  await wideStatus.filter({ hasText: "Copied" }).waitFor();
+  await waitOpacity(wideStatus, true);
+  assert.equal(await page.locator("body").getAttribute("data-table-copied"), wideTable);
+  const copiedBox = (await wideCopy.boundingBox())!;
+  assert.ok(Math.abs(copiedBox.width - hoverBox.width) <= 1, "Keep Copy button width stable across Copy, Copied, and Copy failed states.");
+  await assertCopyVisibleAndClear(wideBlock, true);
+  await checkUiBaseline(page, size + " markdown table copied");
+  await page.mouse.move(0, 0);
+  await wideCopy.blur();
+  await assertCopyVisibleAndClear(wideBlock, true);
+  await wideZone.hover();
+
+  await page.evaluate(() => { document.body.dataset.tableCopyFail = "1"; });
+  await wideCopy.click();
+  await wideStatus.filter({ hasText: "Copy failed" }).waitFor();
+  await waitOpacity(wideStatus, true);
+  const failedBox = (await wideCopy.boundingBox())!;
+  assert.ok(Math.abs(failedBox.width - hoverBox.width) <= 1, "Keep Copy button width stable across Copy, Copied, and Copy failed states.");
+  await assertCopyVisibleAndClear(wideBlock, true);
+  await checkUiBaseline(page, size + " markdown table copy failed");
+
+  await page.mouse.move(0, 0);
+  await regularBlock.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await regularCopy.focus();
+  await waitOpacity(regularActions, true);
+  await assertCopyVisibleAndClear(regularBlock, false);
+  await regularCopy.blur();
+  await waitOpacity(regularActions, false);
+
+  await page.evaluate(() => { document.body.dataset.tableCopyFail = ""; });
+  await tallBlock.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const tallZone = tallBlock.locator(":scope > .markdown-table-copy-zone");
+  const tallActions = tallZone.locator(":scope > .markdown-table-actions");
+  const tallExpand = tallActions.locator(":scope > button.markdown-table-expand");
+  await tallZone.hover();
+  await waitOpacity(tallActions, true);
+  await assertCopyVisibleAndClear(tallBlock, false);
+  await tallExpand.click();
+
+  const dialog = page.locator('dialog.markdown-table-dialog[aria-label="Expanded table"]');
+  await dialog.waitFor();
+  assert.equal(await dialog.locator(".markdown-table-copy-zone, button.markdown-table-expand").count(), 0,
+    "Omit recursive copy zone and expand buttons inside the expanded table modal.");
+  assert.equal(await dialog.locator(".markdown-table-dialog-title strong").innerText(), "Table");
+  assert.equal(await dialog.locator(".markdown-table-dialog-title span").innerText(), "24 rows \u00b7 5 cols");
+  assert.ok(await usesColorToken(dialog.locator(".markdown-table-wrap"), "backgroundColor", "--background"),
+    "Use recessed --background on the table container inside the expanded modal.");
+  assert.ok(await usesColorToken(dialog.locator("thead th").first(), "backgroundColor", "--card"),
+    "Use opaque --card on sticky table headers inside the expanded modal.");
+  assert.ok(await dialog.evaluate(el => document.documentElement.scrollWidth <= innerWidth + 1 && el.getBoundingClientRect().top >= 20),
+    "Keep expanded table modal centered with zero page overflow.");
+  if (size !== "800x600") {
+    assert.ok(await dialog.locator(".markdown-table-scroll").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+      `Expand wide 5-column table without horizontal scroll at ${size}.`);
+  }
+  const stickyMetrics = await dialog.locator(".markdown-table-scroll").evaluate(el => {
+    const canScrollY = el.scrollHeight > el.clientHeight + 20;
+    el.scrollTop = 180;
+    const scrollRect = el.getBoundingClientRect();
+    const th = el.querySelector<HTMLElement>("thead th")!;
+    const thRect = th.getBoundingClientRect();
+    const result = {
+      canScrollY,
+      scrolledTop: el.scrollTop,
+      position: getComputedStyle(th).position,
+      delta: Math.abs(thRect.top - scrollRect.top),
+    };
+    el.scrollTop = 0;
+    return result;
+  });
+  assert.equal(stickyMetrics.canScrollY, true, `Expect tall expanded table to scroll vertically at ${size}.`);
+  assert.ok(stickyMetrics.scrolledTop > 0);
+  assert.equal(stickyMetrics.position, "sticky");
+  assert.ok(stickyMetrics.delta <= 1.5, `Keep sticky header pinned to top of scroll box, delta=${stickyMetrics.delta}px.`);
+  await checkUiBaseline(page, size + " markdown table expanded");
+  await shot("markdown-tables-expanded");
+
+  const dialogCopy = dialog.locator("button.markdown-table-dialog-copy");
+  const dialogStatus = dialog.locator('.modal-head [role="status"]');
+  const dialogRestBox = (await dialogCopy.boundingBox())!;
+  await dialogCopy.click();
+  await dialogStatus.filter({ hasText: "Copied" }).waitFor();
+  assert.equal(await page.locator("body").getAttribute("data-table-copied"), expandedTable);
+  const dialogCopiedBox = (await dialogCopy.boundingBox())!;
+  assert.ok(Math.abs(dialogCopiedBox.width - dialogRestBox.width) <= 1, "Keep modal Copy button width stable across states.");
+  await checkUiBaseline(page, size + " markdown table expanded copied");
+
+  await page.evaluate(() => { document.body.dataset.tableCopyFail = "1"; });
+  await dialogCopy.click();
+  await dialogStatus.filter({ hasText: "Copy failed" }).waitFor();
+  const dialogFailedBox = (await dialogCopy.boundingBox())!;
+  assert.ok(Math.abs(dialogFailedBox.width - dialogRestBox.width) <= 1, "Keep modal Copy button width stable across states.");
+  await checkUiBaseline(page, size + " markdown table expanded copy failed");
+
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await tallExpand.evaluate(el => document.activeElement === el), true,
+    "Restore focus to the Expand button after closing expanded table modal with Escape.");
+
+  await tallExpand.click();
+  await dialog.waitFor();
+  await dialog.locator("td .inline-mention", { hasText: "@rd2" }).first().click();
+  await dialog.waitFor({ state: "detached" });
+  await page.getByRole("region", { name: "Pane rd2", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Hide right sidebar", exact: true }).click();
+  await page.getByRole("region", { name: "Pane rd2", exact: true }).waitFor({ state: "detached" });
+
+  await page.evaluate(() => { document.body.dataset.tableCopyFail = ""; });
+  await cardBlock.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const cardZone = cardBlock.locator(":scope > .markdown-table-copy-zone");
+  const cardActions = cardZone.locator(":scope > .markdown-table-actions");
+  const cardCopy = cardActions.locator(":scope > button.markdown-table-copy");
+  const cardStatus = cardZone.locator(':scope > [role="status"]');
+  await assertCopyHidden(cardBlock, "Hide nested card table copy pill before hover.");
+  await cardZone.hover();
+  await waitOpacity(cardActions, true);
+  await assertCopyVisibleAndClear(cardBlock, false);
+  const cardRestBox = (await cardCopy.boundingBox())!;
+  await cardCopy.click();
+  await cardStatus.filter({ hasText: "Copied" }).waitFor();
+  await waitOpacity(cardStatus, true);
+  const cardCopiedBox = (await cardCopy.boundingBox())!;
+  assert.ok(Math.abs(cardCopiedBox.width - cardRestBox.width) <= 1, "Keep Copy button width stable across Copy, Copied, and Copy failed states.");
+  await assertCopyVisibleAndClear(cardBlock, true);
+  await checkUiBaseline(page, size + " markdown card table copied");
+  await shot("markdown-tables-card");
+
+  await page.evaluate(() => { document.body.dataset.tableCopyFail = "1"; });
+  await cardCopy.click();
+  await cardStatus.filter({ hasText: "Copy failed" }).waitFor();
+  await waitOpacity(cardStatus, true);
+  const cardFailedBox = (await cardCopy.boundingBox())!;
+  assert.ok(Math.abs(cardFailedBox.width - cardRestBox.width) <= 1, "Keep Copy button width stable across Copy, Copied, and Copy failed states.");
+  await assertCopyVisibleAndClear(cardBlock, true);
+  await checkUiBaseline(page, size + " markdown card table copy failed");
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const reduced = await wideBlock.evaluate(el => ({
+    td: getComputedStyle(el.querySelector("tbody td")!).transitionDuration,
+    actions: getComputedStyle(el.querySelector(".markdown-table-actions")!).transitionDuration,
+    copy: getComputedStyle(el.querySelector(".markdown-table-copy")!).transitionDuration,
+    expand: getComputedStyle(el.querySelector(".markdown-table-expand")!).transitionDuration,
+    status: getComputedStyle(el.querySelector(".markdown-table-copy-status")!).transitionDuration,
+  }));
+  assert.deepEqual(reduced, { td: "0s", actions: "0s", copy: "0s", expand: "0s", status: "0s" },
+    "Disable table cell, action pill, copy, expand, and status transitions under prefers-reduced-motion.");
+  await page.emulateMedia({ reducedMotion: null });
+
+  await page.evaluate(() => {
+    delete document.body.dataset.tableCopied;
+    delete document.body.dataset.tableCopyFail;
+    Reflect.deleteProperty(navigator, "clipboard");
+  });
+  await page.mouse.move(0, 0);
+}
+
 async function check(page: Page, size: string, scenario: ReturnType<typeof sessionScenario>, panes: { attached: unknown[]; typed: string[] }) {
   const { control } = scenario;
   publishComposerProfile(control);
   control.handle("conversation.suggestions", () => ({
     cli: "codex", commands: [{ name: "compact", description: "Summarize this conversation." }],
     skills: [
-      { name: "build-review", description: "Review changes to the build pipeline.", source: "pack" },
+      { name: "build-review", description: "Review changes to the build pipeline.", source: "pack", packName: "matt-pocock" },
+      {
+        name: "diagnose-distributed-tracing-and-latency-regressions-across-services",
+        description: "Inspect service traces and pinpoint latency bottlenecks.",
+        source: "pack",
+        packName: "ops-tools",
+      },
+      {
+        name: "improve-cross-service-observability-and-architecture-report",
+        description: "Scan a codebase for deep architecture improvements and produce an HTML report.",
+        source: "pack",
+        packName: "enterprise-platform-observability-and-deployment-pack",
+      },
+      { name: "implement-spec", description: "Implement the result of /to-spec and /to-tickets in code.", source: "pack", packName: "matt-pocock" },
+      { name: "sql-runner", description: "Run SQL against the warehouse.", source: "pack", packName: "ops-tools" },
+      { name: "legacy-pack-skill", description: "Pack skill without a custom name.", source: "pack" },
       { name: "release-check", description: "Check release readiness before publishing.", source: "user" },
       ...["artifacts", "assets", "bundles", "coverage", "dependencies", "licenses", "migrations", "snapshots", "types"].map(target => ({
         name: "audit-" + target, description: "Audit " + target + " in the current project.", source: "project" as const,
@@ -856,7 +1357,7 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   const model = foot.getByRole("button", { name: "Manager model" });
   const send = foot.getByRole("button", { name: "Send", exact: true });
   assert.ok(await send.isDisabled() && await usesColorToken(send, "color", "--dim-foreground") && await usesColorToken(send, "borderTopColor", "--border"));
-  assert.ok(await send.evaluate(el => getComputedStyle(el).opacity === "1" && getComputedStyle(el).backgroundColor === "rgba(255, 255, 255, 0.06)"),
+  assert.ok(await send.evaluate(el => getComputedStyle(el).opacity === "1") && await usesColorToken(send, "backgroundColor", "--hover-subtle"),
     "Use a subtle gray background at full opacity for disabled Send.");
   await page.locator(".composer-shell").screenshot({ path: join(out, "composer-focused-" + size + ".png"), caret: "initial" });
   const restingContrast = await checkComposerContrast(composer);
@@ -873,7 +1374,96 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   const skills = suggestions.getByRole("group", { name: "Skills" });
   await skills.getByRole("option", { name: /build-review/ }).waitFor();
   await checkSuggestionBounds(suggestions);
+  const packDiag = await suggestions.evaluate(menu => {
+    const packNames = Array.from(menu.querySelectorAll<HTMLElement>(".suggestion-source-pack-name"));
+    const nonFlexEllipsis = packNames.length >= 3 && packNames.every(node => {
+      const style = getComputedStyle(node);
+      return style.display !== "flex"
+        && style.display !== "inline-flex"
+        && style.textOverflow === "ellipsis"
+        && style.overflowX === "hidden";
+    });
+    const longOption = Array.from(menu.querySelectorAll<HTMLElement>('[role="option"]')).find(opt =>
+      opt.querySelector("strong")?.textContent?.includes("improve-cross-service-observability"),
+    );
+    const strong = longOption?.querySelector<HTMLElement>("strong");
+    const pill = longOption?.querySelector<HTMLElement>(".suggestion-source-pack");
+    const pillText = longOption?.querySelector<HTMLElement>(".suggestion-source-pack-name");
+    const longRect = longOption?.getBoundingClientRect();
+    const strongRect = strong?.getBoundingClientRect();
+    const pillRect = pill?.getBoundingClientRect();
+    const longShortOption = Array.from(menu.querySelectorAll<HTMLElement>('[role="option"]')).find(opt =>
+      opt.querySelector("strong")?.textContent?.includes("diagnose-distributed-tracing-and-latency-regressions"),
+    );
+    const longShortStrong = longShortOption?.querySelector<HTMLElement>("strong");
+    const longShortPill = longShortOption?.querySelector<HTMLElement>(".suggestion-source-pack");
+    const longShortPillText = longShortOption?.querySelector<HTMLElement>(".suggestion-source-pack-name");
+    const longShortRect = longShortOption?.getBoundingClientRect();
+    const longShortStrongRect = longShortStrong?.getBoundingClientRect();
+    const longShortPillRect = longShortPill?.getBoundingClientRect();
+    const fallbackOption = Array.from(menu.querySelectorAll<HTMLElement>('[role="option"]')).find(opt =>
+      opt.querySelector("strong")?.textContent?.includes("legacy-pack-skill"),
+    );
+    return {
+      nonFlexEllipsis,
+      menuOverflow: menu.scrollWidth > menu.clientWidth + 1,
+      strongWidth: strongRect?.width ?? 0,
+      gapOk: !!strongRect && !!pillRect && pillRect.left >= strongRect.right + 8,
+      pillFits: !!longRect && !!pillRect && pillRect.right <= longRect.right + 1,
+      packEllipsized: !!pillText && pillText.scrollWidth > pillText.clientWidth,
+      longShortFound: !!longShortOption && !!longShortPillText,
+      longShortStrongWidth: longShortStrongRect?.width ?? 0,
+      longShortGapOk: !!longShortStrongRect && !!longShortPillRect && longShortPillRect.left >= longShortStrongRect.right + 8,
+      longShortPillFits: !!longShortRect && !!longShortPillRect && longShortPillRect.right <= longShortRect.right + 1,
+      longShortPackTruncated: !longShortPillText || longShortPillText.scrollWidth > longShortPillText.clientWidth + 1,
+      fallbackLabel: fallbackOption?.querySelector(".suggestion-source")?.textContent ?? "",
+    };
+  });
+  assert.ok(
+    packDiag.nonFlexEllipsis
+      && !packDiag.menuOverflow
+      && packDiag.strongWidth >= 100
+      && packDiag.gapOk
+      && packDiag.pillFits
+      && packDiag.packEllipsized
+      && packDiag.fallbackLabel === "Pack",
+    `${size} Composer slash skill pack badge layout check failed: ${JSON.stringify(packDiag)}`,
+  );
+  assert.ok(
+    packDiag.longShortFound
+      && !packDiag.menuOverflow
+      && !packDiag.longShortPackTruncated
+      && packDiag.longShortStrongWidth >= 100
+      && packDiag.longShortGapOk
+      && packDiag.longShortPillFits,
+    `${size} Short packName pill must not truncate next to a long skill name: ${JSON.stringify(packDiag)}`,
+  );
+  const prevTheme = await page.evaluate(() => (document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark") as "dark" | "light");
+  const setTheme = (mode: "dark" | "light") => page.evaluate(next => {
+    document.documentElement.setAttribute("data-theme", next);
+    document.documentElement.style.colorScheme = next;
+    document.documentElement.classList.toggle("dark", next === "dark");
+  }, mode);
+  await setTheme("dark");
+  await checkUiBaseline(page, size + " Composer slash skill pack suggestions (dark)");
+  await shot("composer-slash-dark");
+  await setTheme("light");
+  await checkUiBaseline(page, size + " Composer slash skill pack suggestions (light)");
+  await shot("composer-slash-light");
+  await box.press("ArrowDown");
+  await checkUiBaseline(page, size + " Composer slash selected pack skill row (light)");
+  await setTheme("dark");
+  await checkUiBaseline(page, size + " Composer slash selected pack skill row (dark)");
+  await box.press("ArrowUp");
+  await setTheme(prevTheme);
   if (size === "800x600") await shot("composer-slash");
+  await page.keyboard.type("matt-pocock");
+  assert.deepEqual(
+    await skills.getByRole("option").locator("strong").allTextContents(),
+    ["$build-review", "$implement-spec"],
+    "Typing /matt-pocock must filter skills by packName",
+  );
+  for (let i = 0; i < 11; i++) await page.keyboard.press("Backspace");
   await commands.getByRole("option", { name: /compact/i }).click();
   await page.keyboard.type("inspect ");
   assert.equal(await box.inputValue(), "/compact inspect working tree", "Insert the command at the caret, keep the suffix, and restore typing focus.");
@@ -1061,7 +1651,7 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   assert.ok(await stop.locator("svg rect[rx][fill=currentColor]").isVisible(), "Use a solid rounded square for Stop generation.");
   const key = composer.locator(".composer-queue-hint kbd").first();
   assert.ok(await usesColorToken(key, "color", "--muted-foreground"));
-  assert.equal(await key.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(255, 255, 255, 0.06)");
+  assert.ok(await usesColorToken(key, "backgroundColor", "--hover-subtle"));
   const replyingContrast = await checkComposerContrast(composer);
   step(`Composer contrast at rest and while replying, minimum ${Math.min(restingContrast, replyingContrast).toFixed(2)}:1`);
   const stopBox = await stop.boundingBox();
@@ -1127,7 +1717,10 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   const blocked = { ...role("pane:rd2", "rd2", "spare/t4"), machineId: other, terminal: { machineId: other, hcTerminalId: "spare/t4" } };
   scenario.arrange([role("pane:rd", "rd", "primary/t3"), blocked],
     { kind: "split", direction: "horizontal", ratio: 0.5, first: { kind: "leaf", paneId: "pane:rd" }, second: { kind: "leaf", paneId: "pane:rd2" } });
-  await page.getByRole("button", { name: /^rd2 \(/ }).waitFor();
+  const task = page.locator(".sidebar-task:has(.tree-task-row.active)");
+  await task.locator(".mini-role-dots .dot").nth(1).waitFor();
+  assert.equal(await task.locator(".tree-caret-btn").getAttribute("aria-expanded"), "false",
+    "Starting Role instances must keep a new task folded");
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "pane", value: {
     ...blocked, state: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Please confirm", actions: ["openTerminal"] } },
   } } } });
@@ -1143,6 +1736,8 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   const split = page.locator("section.right-split");
   await split.waitFor();
   assert.equal(await split.getAttribute("aria-label"), "Pane rd2");
+  assert.equal(await task.locator(".tree-caret-btn").getAttribute("aria-expanded"), "true");
+  await task.locator(".role-summary-pill[aria-current]:visible, .instance-pill[aria-current]:visible").waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "Split view overflows horizontally");
   const checkSplitStatuses = async (saveScreenshot: boolean) => {
     await checkComposerRow(composer);
@@ -1177,9 +1772,10 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   }
   if (size === "1280x800") {
     const divider = page.getByRole("separator", { name: "Resize right panel" });
+    const before = await foot.evaluate(el => el.getBoundingClientRect().width);
     for (let i = 0; i < 3; i++) await divider.press("Shift+ArrowLeft");
-    await divider.press("ArrowLeft");
     const width = await foot.evaluate(el => el.getBoundingClientRect().width);
+    assert.equal(before - width, 3 * RESIZE_KEY_LARGE_STEP, "Allow three full resize steps before reaching the right panel limit");
     assert.ok(width >= 325 && width <= 380, `Resize the right panel to exercise a 325–380px composer content width (measured ${width}px).`);
     await checkSplitStatuses(true);
     await divider.press("Enter");
@@ -1207,7 +1803,14 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
     }), "Wide Markdown code and tables must scroll inside the chat or Handoff panel");
   }
   await shot("markdown-handoff");
-  await split.locator(".markdown-content .inline-mention").click();
+  const handoffMention = split.locator(".markdown-content .inline-mention");
+  assert.deepEqual(await handoffMention.evaluate(el => ({
+    text: el.textContent,
+    prefix: el.querySelector(".inline-mention-prefix")?.textContent ?? null,
+    hasAt: el.dataset.hasAt ?? null,
+    before: getComputedStyle(el, "::before").content,
+  })), { text: "@rd", prefix: "@", hasAt: "true", before: "none" });
+  await handoffMention.click();
   await page.getByRole("region", { name: "Pane rd", exact: true }).getByRole("tab", { name: "Terminal", selected: true }).waitFor();
   step("Markdown in chat and Handoff contains code and table overflow and opens the mentioned Pane");
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "pane", value: blocked } } });
@@ -1217,6 +1820,9 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   await page.getByRole("button", { name: "Hide right sidebar", exact: true }).click();
   await split.waitFor({ state: "detached" });
   step("Waiting badge jumps to blocked pane in Right Split and closes back to full-width chat");
+
+  await checkMarkdownTables(page, flow, size, scenario, shot);
+  step("Markdown tables render card hierarchy, wide column scrolling, hover Copy states and reduced motion");
 
   await toEnd();
   const prompt = "Bash: rm -rf build/" + "long-segment-".repeat(25) + "\n  1. Yes\n  2. No";
@@ -1242,12 +1848,11 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   step("Manager answered opens target role terminal in Right Split without overflow");
 
   scenario.update({ phase: "delivered" });
-  const archiveAction = page.locator(".closure-strip, .topbar-right").getByRole("button", { name: "Archive", exact: true });
+  const archiveAction = page.locator(".closure-strip").getByRole("button", { name: "Archive", exact: true });
   for (const view of ["chat", "board"]) {
     if (view === "board") await page.locator(".chat-exec-card-main").click();
     await page.locator(`.stage-split[data-active-view="${view}"]`).waitFor();
-    await archiveAction.waitFor();
-    assert.equal(await archiveAction.evaluate(el => !!el.closest(".closure-strip")), view === "chat");
+    assert.equal(await page.locator(".topbar-right .badge, .topbar-right .btn-primary").count(), 0);
     assert.equal(await page.locator(".archive-progress").count(), 0);
     assert.ok(await inWindow(archiveAction), `Keep Archive visible in ${view}.`);
     await archiveAction.click();

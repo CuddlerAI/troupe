@@ -1,44 +1,52 @@
 mod agent;
 mod approvals;
 pub(super) use agent::manager_command;
+pub(super) use approvals::approve_widgets;
 mod grid;
 mod template;
 use template::export_template;
 
-use super::{Fault, State, params, project_board_recovery};
+use super::{
+    Fault, State, params, project_board_recovery,
+    repo_config::{self, Save, Shared},
+};
 use crate::project_collect::hosting::{CADENCE, CI, FIRST_PASS, ISSUES, ReviewRules};
 use crate::{
     config::{Catalog, Kind, write_bytes},
     db::Store,
 };
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use troupe_contract::{
     config::TeamRole,
-    domain::{DirectoryKind, Health, Manager, Project, Team},
+    domain::{DirectoryKind, Health, Manager, Project},
     errors::RevisionConflict,
     events::Event,
     ids::{ManagerId, ProjectId, SessionId, TeamId},
     project_board::{
-        ApprovalStatus, BoardPlacement, BoardTemplate, CustomWidget, DeleteWidget, ProjectBoardGet,
-        ProjectBoardState, ProjectBoardUndo, SetBoardLayout, SetWidgetPinned, TemplateConflict,
-        UpdateIntegrationBranch, UpdateProjectTeam, UpsertWidget,
+        ApprovalStatus, BoardChangeKind, BoardHistoryEntry, BoardPlacement, BoardTemplate,
+        BoardWidget, CustomWidget, DeleteWidget, ProjectBoardGet, ProjectBoardState,
+        ProjectBoardUndo, SetBoardLayout, SetWidgetPinned, TemplateConflict,
+        UpdateIntegrationBranch, UpdateProjectTeam, UpsertWidget, WidgetMode,
     },
 };
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BoardFile {
     revision: u64,
     #[serde(default)]
     config_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_dashboard: Option<String>,
     #[serde(default)]
     custom_widgets: Vec<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -69,6 +77,46 @@ impl BoardFile {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn sync_repo(&mut self, catalog: &Catalog, id: &str) -> Result<bool, Fault> {
+        let Some(files) = catalog.repo_files(id) else {
+            return Ok(false);
+        };
+        let raw = files.get("dashboard.json");
+        let fingerprint = Some(troupe_contract::openrpc::canonical_sha256(&json!(raw)));
+        if self.repo_dashboard == fingerprint {
+            return Ok(false);
+        }
+        let template: BoardTemplate = match raw {
+            Some(s) => serde_json::from_str(s).context("Invalid dashboard.json")?,
+            None => BoardTemplate {
+                schema_version: 1,
+                widgets: vec![],
+                layout: None,
+            },
+        };
+        template::check_credentials(&template)?;
+        let mut ids = BTreeSet::new();
+        for widget in &template.widgets {
+            if widget.id().trim().is_empty()
+                || widget.id().starts_with("builtin:")
+                || !ids.insert(widget.id())
+            {
+                return Err(field_error(
+                    "dashboard.json",
+                    "Invalid or duplicate Widget ID",
+                ));
+            }
+        }
+        self.custom_widgets = template.widgets.iter().map(|w| json!(w)).collect();
+        self.layout_initialized = template.layout.is_some();
+        self.layout = template.layout.unwrap_or_default();
+        self.repo_dashboard = fingerprint;
+        let widgets = grid::known_widgets(self)?;
+        approvals::widgets(self)?;
+        grid::validate(&widgets, &self.layout)?;
+        Ok(true)
     }
 
     fn fingerprint(&self, project_fingerprint: &str) -> String {
@@ -130,6 +178,15 @@ impl BoardFile {
             .unwrap_or_default())
     }
 
+    fn widget_active(&self, project: &Project, id: &str) -> bool {
+        match id {
+            ISSUES => hosted(project) && include_issues(project),
+            CI | FIRST_PASS | CADENCE => hosted(project),
+            id if grid::is_optional_builtin(id) => self.detected_builtins.contains(id),
+            _ => true,
+        }
+    }
+
     fn populate(
         &self,
         result: &mut ProjectBoardState,
@@ -141,11 +198,7 @@ impl BoardFile {
         result.layout = self
             .layout
             .iter()
-            .filter(|item| match item.widget_id.as_str() {
-                ISSUES => hosted(project) && include_issues(project),
-                CI | FIRST_PASS | CADENCE => hosted(project),
-                _ => true,
-            })
+            .filter(|item| self.widget_active(project, &item.widget_id))
             .cloned()
             .collect();
         grid::validate(&result.widgets, &result.layout)?;
@@ -222,6 +275,12 @@ impl BoardFile {
 struct UndoSnapshot<B> {
     board: B,
     change: PreviousConfig,
+    #[serde(default)]
+    post_revision: Option<u64>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    created_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,6 +298,24 @@ enum PreviousConfig {
     },
 }
 
+impl PreviousConfig {
+    fn kind(&self) -> BoardChangeKind {
+        match self {
+            Self::Layout => BoardChangeKind::Layout,
+            Self::Branch(_) => BoardChangeKind::Branch,
+            Self::Roles { .. } | Self::SharedTeam { .. } => BoardChangeKind::Team,
+        }
+    }
+
+    fn fallback_label(&self) -> &'static str {
+        match self {
+            Self::Layout => "Updated board layout",
+            Self::Branch(_) => "Updated integration branch",
+            Self::Roles { .. } | Self::SharedTeam { .. } => "Updated Team",
+        }
+    }
+}
+
 enum Edit {
     Branch(String),
     Team(ManagerId, Vec<TeamRole>),
@@ -247,10 +324,108 @@ enum Edit {
     Upsert(CustomWidget, Option<grid::Placement>, Option<SessionId>),
     Delete(String),
     Import(BoardTemplate, TemplateConflict, Option<SessionId>),
-    Undo,
+    Undo(u8),
 }
 
-pub(super) fn request(state: &mut State, method: &str, req: &Value) -> Result<Value, Fault> {
+fn now_millis() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+}
+
+fn widget_title<'a>(widgets: &'a [BoardWidget], id: &'a str) -> &'a str {
+    widgets
+        .iter()
+        .find(|widget| widget.id == id)
+        .map(|widget| widget.title.as_str())
+        .unwrap_or(id)
+}
+
+fn widget_mode_label(mode: WidgetMode) -> &'static str {
+    match mode {
+        WidgetMode::Kpi => "kpi",
+        WidgetMode::Progress => "progress",
+        WidgetMode::Line => "line",
+        WidgetMode::Bar => "bar",
+        WidgetMode::Table => "table",
+        WidgetMode::Heatmap => "heatmap",
+    }
+}
+
+fn describe_layout_change(
+    previous: &[BoardPlacement],
+    next: &[BoardPlacement],
+    widgets: &[BoardWidget],
+) -> String {
+    let old_by_id: BTreeMap<&str, &BoardPlacement> = previous
+        .iter()
+        .map(|tile| (tile.widget_id.as_str(), tile))
+        .collect();
+    let new_by_id: BTreeMap<&str, &BoardPlacement> = next
+        .iter()
+        .map(|tile| (tile.widget_id.as_str(), tile))
+        .collect();
+    if old_by_id.len() != new_by_id.len() || !new_by_id.keys().all(|id| old_by_id.contains_key(id))
+    {
+        return "Updated Widget layout".to_owned();
+    }
+    let mut changed: Vec<(&BoardPlacement, &BoardPlacement)> = new_by_id
+        .iter()
+        .filter_map(|(id, after)| {
+            let before = old_by_id[id];
+            (before != *after).then_some((before, *after))
+        })
+        .collect();
+    changed.sort_by_key(|(before, _)| (before.y, before.x, before.widget_id.as_str()));
+    match changed.as_slice() {
+        [(before, after)] => {
+            let title = widget_title(widgets, &after.widget_id);
+            let size_changed = before.w != after.w || before.h != after.h;
+            let pos_changed = before.x != after.x || before.y != after.y;
+            let mode_changed = before.mode != after.mode;
+            if mode_changed && !size_changed && !pos_changed {
+                format!(
+                    "Changed \"{title}\" view to {}",
+                    widget_mode_label(after.mode)
+                )
+            } else if size_changed {
+                format!("Resized \"{title}\" to {}×{}", after.w, after.h)
+            } else if pos_changed {
+                format!("Moved \"{title}\"")
+            } else {
+                "Updated Widget layout".to_owned()
+            }
+        }
+        [(before_a, after_a), (before_b, after_b)] => {
+            let same_shape_a =
+                before_a.w == after_a.w && before_a.h == after_a.h && before_a.mode == after_a.mode;
+            let same_shape_b =
+                before_b.w == after_b.w && before_b.h == after_b.h && before_b.mode == after_b.mode;
+            let moved_a = before_a.x != after_a.x || before_a.y != after_a.y;
+            let moved_b = before_b.x != after_b.x || before_b.y != after_b.y;
+            let order_swapped = (before_a.y, before_a.x) < (before_b.y, before_b.x)
+                && (after_a.y, after_a.x) > (after_b.y, after_b.x);
+            let exact_swap = before_a.x == after_b.x
+                && before_a.y == after_b.y
+                && before_b.x == after_a.x
+                && before_b.y == after_a.y;
+            if same_shape_a && same_shape_b && moved_a && moved_b && (exact_swap || order_swapped) {
+                format!(
+                    "Reordered \"{}\" and \"{}\"",
+                    widget_title(widgets, &before_a.widget_id),
+                    widget_title(widgets, &before_b.widget_id)
+                )
+            } else {
+                "Updated Widget layout".to_owned()
+            }
+        }
+        _ => "Updated Widget layout".to_owned(),
+    }
+}
+
+pub(super) async fn request(state: &Shared, method: &str, req: &Value) -> Result<Value, Fault> {
+    let mut confirm_paths = false;
     let (project_id, expected_revision, edit) = match method {
         "project.updateIntegrationBranch" => {
             let input: UpdateIntegrationBranch = params(req)?;
@@ -262,6 +437,7 @@ pub(super) fn request(state: &mut State, method: &str, req: &Value) -> Result<Va
         }
         "project.updateTeam" => {
             let input: UpdateProjectTeam = params(req)?;
+            confirm_paths = input.confirm_repo_config_paths.unwrap_or(false);
             (
                 input.project_id,
                 input.expected_revision,
@@ -286,6 +462,7 @@ pub(super) fn request(state: &mut State, method: &str, req: &Value) -> Result<Va
         }
         "projectBoard.upsertWidget" => {
             let input: UpsertWidget = params(req)?;
+            confirm_paths = input.confirm_repo_config_paths.unwrap_or(false);
             (
                 input.project_id,
                 input.expected_revision,
@@ -295,13 +472,14 @@ pub(super) fn request(state: &mut State, method: &str, req: &Value) -> Result<Va
         "projectBoard.exportTemplate" => {
             let input: troupe_contract::project_board::ExportBoardTemplate = params(req)?;
             return Ok(json!(export_template(
-                state,
+                &mut state.borrow_mut(),
                 &input.project_id,
                 input.widget_id.as_deref()
             )?));
         }
         "projectBoard.importTemplate" => {
             let input: troupe_contract::project_board::ImportBoardTemplate = params(req)?;
+            confirm_paths = input.confirm_repo_config_paths.unwrap_or(false);
             (
                 input.project_id,
                 input.expected_revision,
@@ -316,57 +494,113 @@ pub(super) fn request(state: &mut State, method: &str, req: &Value) -> Result<Va
                 Edit::Delete(input.widget_id),
             )
         }
-        "projectBoard.decideApproval" => return approvals::decide(state, params(req)?),
+        "projectBoard.decideApproval" => {
+            return approvals::decide(&mut state.borrow_mut(), params(req)?);
+        }
         "projectBoard.undo" => {
             let input: ProjectBoardUndo = params(req)?;
-            (input.project_id, input.expected_revision, Edit::Undo)
+            confirm_paths = input.confirm_repo_config_paths.unwrap_or(false);
+            (
+                input.project_id,
+                input.expected_revision,
+                Edit::Undo(input.steps.unwrap_or(1)),
+            )
         }
         "projectBoard.get" => {
             let input: ProjectBoardGet = params(req)?;
-            let (_, _, board) = current(state, &input.project_id)?;
+            let (_, _, board) = current(&mut state.borrow_mut(), &input.project_id)?;
             return Ok(json!(board));
         }
         _ => return Err((-32601, "Method not implemented").into()),
     };
-    Ok(json!(apply_edit(
-        state,
-        project_id,
-        expected_revision,
-        edit
-    )?))
+    Ok(json!(
+        apply_edit(state, project_id, expected_revision, edit, confirm_paths).await?
+    ))
 }
 
-fn apply_edit(
-    state: &mut State,
+enum History {
+    Keep,
+    Push(PreviousConfig, String),
+    Pop(Vec<(u64, String)>),
+}
+
+struct BoardEdit {
+    path: PathBuf,
+    project_id: ProjectId,
+    original: BoardFile,
+    board: BoardFile,
+    history: History,
+    origin: Option<SessionId>,
+    origin_ids: BTreeSet<String>,
+    force_pending: bool,
+}
+
+async fn apply_edit(
+    shared: &Shared,
     project_id: ProjectId,
     expected_revision: u64,
     edit: Edit,
+    confirm_paths: bool,
 ) -> Result<ProjectBoardState, Fault> {
-    let (path, mut board, current) = current(state, &project_id)?;
-    check_revision(expected_revision, board.revision)?;
+    repo_config::serialized(shared, project_id.0.clone(), async move |shared, reply| {
+        let (save, plan) = {
+            let mut state = shared.borrow_mut();
+            let (path, board, current) = current(&mut state, &project_id)?;
+            check_revision(expected_revision, board.revision)?;
+            let Some(prepared) = prepare_edit(&state, path, board, &current, edit, confirm_paths)?
+            else {
+                return Ok(current);
+            };
+            prepared
+        };
+        save.commit(shared, reply, move |state, catalog, changed| {
+            plan.commit(state, catalog, changed)
+        })
+        .await
+    })
+    .await
+}
+
+fn prepare_edit(
+    state: &State,
+    path: PathBuf,
+    mut board: BoardFile,
+    current: &ProjectBoardState,
+    edit: Edit,
+    confirm_paths: bool,
+) -> Result<Option<(Save, BoardEdit)>, Fault> {
+    let project_id = current.project_id.clone();
+    let original = board.clone();
     let revision = board
         .revision
         .checked_add(1)
         .context("Project board revision exhausted")?;
     let mut catalog = state.accepted.clone();
-    let tx = state.store.db.transaction()?;
+    let repo = catalog.repo_files(&project_id.0).is_some();
+    let old_dashboard = repo.then(|| json!([board.custom_widgets, board.layout]));
+    let history;
     let mut changed = Vec::new();
     let mut origin = None;
     let mut origin_ids = BTreeSet::new();
     let force_pending = matches!(&edit, Edit::Import(..));
     match edit {
-        Edit::Undo => {
-            let previous = pop_undo(&tx, &project_id)?;
-            let branch_changed = matches!(previous.change, PreviousConfig::Branch(_));
+        Edit::Undo(steps) => {
+            let snapshots = read_undo_steps(&state.store.db, &project_id, steps)?;
             let current_detected = board.detected_builtins.clone();
-            restore_config(
-                &tx,
-                &mut catalog,
-                &project_id,
-                previous.change,
-                &mut changed,
-            )?;
-            board = previous.board;
+            let mut branch_changed = false;
+            let mut target_board = None;
+            for (_, raw) in &snapshots {
+                let previous: UndoSnapshot<BoardFile> =
+                    serde_json::from_str(raw).context("Invalid project board undo snapshot")?;
+                branch_changed |= matches!(previous.change, PreviousConfig::Branch(_));
+                restore_config(&mut catalog, &project_id, previous.change, &mut changed)?;
+                target_board = Some(previous.board);
+            }
+            history = History::Pop(snapshots);
+            board = target_board.context("Missing undo board snapshot")?;
+            if !repo {
+                board.repo_dashboard = None;
+            }
             if !branch_changed {
                 board.detected_builtins = current_detected;
                 sync_optional_placements(&mut board)?;
@@ -376,32 +610,44 @@ fn apply_edit(
         Edit::Upsert(widget, placement, session) => {
             origin = session;
             origin_ids.insert(widget.id.clone());
-            record_undo(&tx, &project_id, &board, PreviousConfig::Layout)?;
+            let summary = format!("Updated widget \"{}\"", widget.title);
+            history = History::Push(PreviousConfig::Layout, summary);
             board.upsert_widget(widget, placement, revision)?;
         }
         Edit::Import(template, policy, session) => {
-            record_undo(&tx, &project_id, &board, PreviousConfig::Layout)?;
+            history = History::Push(PreviousConfig::Layout, "Imported board template".to_owned());
             let (did_change, imported_collectors) = template::merge(
                 &mut board,
                 &catalog.project(&project_id.0)?,
-                &current,
+                current,
                 template,
                 policy,
                 revision,
             )?;
             if !did_change {
-                return Ok(current);
+                return Ok(None);
             }
             origin = session;
             origin_ids = imported_collectors;
         }
         Edit::Delete(id) => {
-            record_undo(&tx, &project_id, &board, PreviousConfig::Layout)?;
+            let summary = format!("Removed widget \"{}\"", widget_title(&current.widgets, &id));
+            history = History::Push(PreviousConfig::Layout, summary);
             board.delete_widget(&id)?;
         }
-        Edit::Layout(layout) => {
+        Edit::Layout(mut layout) => {
             grid::validate(&current.widgets, &layout)?;
-            record_undo(&tx, &project_id, &board, PreviousConfig::Layout)?;
+            let summary = describe_layout_change(&current.layout, &layout, &current.widgets);
+            history = History::Push(PreviousConfig::Layout, summary);
+            if repo && board.layout.len() != current.layout.len() {
+                let project = catalog.project(&project_id.0)?;
+                for (index, tile) in board.layout.iter().enumerate() {
+                    if !board.widget_active(&project, &tile.widget_id) {
+                        layout.insert(index.min(layout.len()), tile.clone());
+                    }
+                }
+                grid::validate(&grid::known_widgets(&board)?, &layout)?;
+            }
             for id in &board.detected_builtins {
                 if !grid::is_optional_builtin(id) {
                     continue;
@@ -421,7 +667,12 @@ fn apply_edit(
                 .iter()
                 .find(|widget| widget.id == id)
                 .ok_or_else(|| Fault::invalid(format!("Unknown Widget {id}")))?;
-            record_undo(&tx, &project_id, &board, PreviousConfig::Layout)?;
+            let summary = format!(
+                "{} \"{}\"",
+                if pinned { "Added" } else { "Removed" },
+                widget.title
+            );
+            history = History::Push(PreviousConfig::Layout, summary);
             grid::pin(&mut board.layout, widget, pinned)?;
             if grid::is_optional_builtin(&id) {
                 if pinned {
@@ -433,58 +684,151 @@ fn apply_edit(
             board.layout_initialized = true;
         }
         Edit::Branch(branch) => {
-            if super::org_publish::invalid_branch_name(&branch) {
+            if crate::prepare::invalid_branch_name(&branch) {
                 return Err(Fault::invalid(
                     "integrationBranch must be a valid Git branch name.".into(),
                 ));
             }
+            let summary = format!("Changed branch to {branch}");
             let previous = update_branch(&mut catalog, &project_id, branch, &mut changed)?;
-            record_undo(&tx, &project_id, &board, PreviousConfig::Branch(previous))?;
+            history = History::Push(PreviousConfig::Branch(previous), summary);
         }
         Edit::Team(manager, roles) => {
-            let previous = update_team(&mut catalog, &project_id, &manager, roles, &mut changed)?;
-            record_undo(&tx, &project_id, &board, previous)?;
+            let (previous, team_name) =
+                update_team(&mut catalog, &project_id, &manager, roles, &mut changed)?;
+            let summary = if team_name.trim().is_empty() {
+                "Updated Team".to_owned()
+            } else {
+                format!("Updated Team \"{team_name}\"")
+            };
+            history = History::Push(previous, summary);
         }
     }
     board.revision = revision;
-    if !changed.is_empty() {
-        catalog.restore_checks(&tx, state.skill_sync.local())?;
-        Store::reconcile_config_in(&tx, &catalog, &state.installed_defaults)?;
-    }
-    let mut result = view(&catalog, &tx, &project_id, revision)?;
-    board.populate(&mut result, &tx, &catalog.project(&project_id.0)?)?;
-    let changes = approvals::reconcile(&result.custom_widgets, &result.approvals, |id| {
-        if origin_ids.contains(id) {
-            (force_pending, origin.as_ref())
+    if let Some(old_dashboard) = old_dashboard {
+        let dashboard = if old_dashboard != json!([board.custom_widgets, board.layout]) {
+            Some(
+                serde_json::from_value(
+                    json!({"schemaVersion":1,"widgets":board.custom_widgets,"layout":board.layout}),
+                )
+                .context("Invalid dashboard template")?,
+            )
         } else {
-            (false, None)
-        }
-    });
-    approvals::apply(&tx, &project_id, changes)?;
-    result.approvals = approvals::read(&tx, &project_id)?;
-    result.diagnostics =
-        super::custom_metrics::diagnostics(&tx, &project_id, &board.widget_generations)?;
-    board.config_fingerprint = board.fingerprint(&project_fingerprint(&result));
-    let mut paths = catalog.changed_paths(&state.accepted, &changed)?;
-    paths.push(path.clone());
-    let latest = project_board_recovery::commit(
-        &state.data,
-        &state.config,
-        tx,
-        &board.event(&project_id),
-        paths,
-        || {
-            catalog.commit_changes(&state.accepted, &changed)?;
-            Ok(board.write(&path)?)
-        },
-    )?;
-    if !changed.is_empty() {
-        state.installed_defaults.clear();
-        state.accepted = catalog;
-        state.config_epoch = state.config_epoch.wrapping_add(1);
+            None
+        };
+        catalog.project_repo_changes(
+            &state.accepted,
+            &project_id.0,
+            &mut changed,
+            dashboard,
+            confirm_paths,
+        )?;
+        board.repo_dashboard = catalog.repo_files(&project_id.0).map(|files| {
+            troupe_contract::openrpc::canonical_sha256(&json!(files.get("dashboard.json")))
+        });
     }
-    state.changes.send_replace(latest);
-    Ok(result)
+    let save = Save::prepare(
+        state,
+        &state.accepted,
+        catalog,
+        changed,
+        &project_id.0,
+        original.revision,
+    )?;
+    Ok(Some((
+        save,
+        BoardEdit {
+            path,
+            project_id,
+            original,
+            board,
+            history,
+            origin,
+            origin_ids,
+            force_pending,
+        },
+    )))
+}
+
+impl BoardEdit {
+    fn commit(
+        self,
+        state: &mut State,
+        mut catalog: Catalog,
+        changed: Vec<String>,
+    ) -> Result<ProjectBoardState, Fault> {
+        let Self {
+            path,
+            project_id,
+            original,
+            mut board,
+            history,
+            origin,
+            origin_ids,
+            force_pending,
+        } = self;
+        let live = BoardFile::open(&path)?;
+        if live != original {
+            return Err(crate::config::repo::conflict(live.revision));
+        }
+        let revision = board.revision;
+        let tx = state.store.db.transaction()?;
+        match history {
+            History::Keep => {}
+            History::Push(previous, summary) => {
+                record_undo(&tx, &project_id, &original, previous, revision, summary)?
+            }
+            History::Pop(rows) => {
+                for (rev, raw) in rows {
+                    let deleted = tx.execute(
+                        "DELETE FROM project_board_undo WHERE project_id=?1 AND revision=?2 AND snapshot=?3",
+                        params![project_id.0, rev, raw],
+                    )?;
+                    if deleted != 1 {
+                        return Err(crate::config::repo::conflict(live.revision));
+                    }
+                }
+            }
+        }
+        if !changed.is_empty() {
+            catalog.restore_checks(&tx, state.skill_sync.local())?;
+            Store::reconcile_config_in(&tx, &catalog, &state.installed_defaults)?;
+        }
+        let mut result = view(&catalog, &tx, &project_id, revision)?;
+        board.populate(&mut result, &tx, &catalog.project(&project_id.0)?)?;
+        let changes = approvals::reconcile(&result.custom_widgets, &result.approvals, |id| {
+            if origin_ids.contains(id) {
+                (force_pending, origin.as_ref())
+            } else {
+                (false, None)
+            }
+        });
+        approvals::apply(&tx, &project_id, changes)?;
+        result.approvals = approvals::read(&tx, &project_id)?;
+        result.diagnostics =
+            super::custom_metrics::diagnostics(&tx, &project_id, &board.widget_generations)?;
+        board.config_fingerprint = board.fingerprint(&project_fingerprint(&result));
+        let mut paths = catalog.changed_paths(&state.accepted, &changed)?;
+        paths.push(path.clone());
+        let latest = project_board_recovery::commit(
+            &state.data,
+            &state.config,
+            tx,
+            &board.event(&project_id),
+            paths,
+            || {
+                catalog.commit_changes(&state.accepted, &changed)?;
+                Ok(board.write(&path)?)
+            },
+        )?;
+        if !changed.is_empty() {
+            state.installed_defaults.clear();
+            state.accepted = catalog;
+            state.config_epoch = state.config_epoch.wrapping_add(1);
+        }
+        state.changes.send_replace(latest);
+        Ok(result)
+    }
 }
 
 fn field_error(path: &str, reason: &str) -> Fault {
@@ -517,6 +861,9 @@ pub(super) fn approved_widgets(
     state.accepted.project(&project.0)?;
     project_board_recovery::recover(&state.data, &state.config)?;
     let mut board = BoardFile::open(&state.accepted.project_board_path(&project.0))?;
+    if board.sync_repo(&state.accepted, &project.0)? {
+        board = current(state, project)?.1;
+    }
     let mut widgets = approvals::widgets(&board)?;
     let mut stored = approvals::read(&state.store.db, project)?;
     if !approvals::changes(&widgets, &stored).is_empty() {
@@ -545,6 +892,29 @@ pub(super) fn approved_widgets(
         .collect())
 }
 
+pub(crate) fn migrated_board(
+    db: &Connection,
+    previous: &Catalog,
+    current: &Catalog,
+    project: &ProjectId,
+) -> Result<Option<(PathBuf, Vec<u8>)>, Fault> {
+    let path = current.project_board_path(&project.0);
+    if !path.try_exists().context("Check Project board")? {
+        return Ok(None);
+    }
+    let mut board = BoardFile::open(&path)?;
+    let old = project_fingerprint(&view(previous, db, project, board.revision)?);
+    if board.config_fingerprint != board.fingerprint(&old) && board.config_fingerprint != old {
+        return Ok(None);
+    }
+    let new = project_fingerprint(&view(current, db, project, board.revision)?);
+    board.config_fingerprint = board.fingerprint(&new);
+    Ok(Some((
+        path,
+        serde_json::to_vec_pretty(&board).context("Encode Project board")?,
+    )))
+}
+
 fn project_fingerprint(view: &ProjectBoardState) -> String {
     let managers: BTreeMap<_, _> = view
         .managers
@@ -559,15 +929,14 @@ fn project_fingerprint(view: &ProjectBoardState) -> String {
 }
 
 fn sync_optional_placements(board: &mut BoardFile) -> Result<bool, Fault> {
-    let mut changed = false;
     let before_len = board.layout.len();
-    board.layout.retain(|tile| {
-        !grid::is_optional_builtin(&tile.widget_id)
-            || board.detected_builtins.contains(&tile.widget_id)
-    });
-    if board.layout.len() != before_len {
-        changed = true;
+    if board.repo_dashboard.is_none() {
+        board.layout.retain(|tile| {
+            !grid::is_optional_builtin(&tile.widget_id)
+                || board.detected_builtins.contains(&tile.widget_id)
+        });
     }
+    let mut changed = board.layout.len() != before_len;
     for builtin in &grid::OPTIONAL_BUILTINS {
         if builtin.default_pinned
             && board.detected_builtins.contains(builtin.id)
@@ -664,6 +1033,51 @@ pub(super) fn is_git(project: &Project) -> bool {
     }
 }
 
+pub(super) fn detach_repo_config(state: &mut State, project: &ProjectId) -> Result<(), Fault> {
+    project_board_recovery::recover(&state.data, &state.config)?;
+    let previous = Catalog::read(&state.config)?;
+    let mut catalog = previous.clone();
+    catalog.detach_repo(&project.0)?;
+    catalog.validate_reload(&state.accepted)?;
+    let path = catalog.project_board_path(&project.0);
+    let original = BoardFile::open(&path)?;
+    let mut board = original.clone();
+    board.sync_repo(&previous, &project.0)?;
+    board.repo_dashboard = None;
+    board.revision = board
+        .revision
+        .checked_add(1)
+        .context("Project board revision exhausted")?;
+    BoardEdit {
+        path,
+        project_id: project.clone(),
+        original,
+        board,
+        history: History::Keep,
+        origin: None,
+        origin_ids: BTreeSet::new(),
+        force_pending: false,
+    }
+    .commit(state, catalog, vec![project.0.clone()])?;
+    Ok(())
+}
+
+pub(super) fn repo_widgets(catalog: &Catalog, id: &str) -> Result<Vec<CustomWidget>, Fault> {
+    let mut board = BoardFile::default();
+    board.sync_repo(catalog, id)?;
+    approvals::widgets(&board)
+}
+
+pub(super) fn reconcile_repo_approvals(
+    tx: &Transaction<'_>,
+    id: &str,
+    widgets: &[CustomWidget],
+) -> Result<()> {
+    let project = ProjectId(id.to_owned());
+    let stored = approvals::read(tx, &project)?;
+    approvals::apply(tx, &project, approvals::changes(widgets, &stored))
+}
+
 fn current(
     state: &mut State,
     project: &ProjectId,
@@ -672,6 +1086,7 @@ fn current(
     state.read_config()?;
     let path = state.accepted.project_board_path(&project.0);
     let mut board = BoardFile::open(&path)?;
+    let imported = board.sync_repo(&state.accepted, &project.0)?;
     let mut result = view(&state.accepted, &state.store.db, project, 0)?;
     let config = project_fingerprint(&result);
     let previous = board.fingerprint(&config);
@@ -726,9 +1141,10 @@ fn current(
             || Ok(board.write(&path)?),
         )?;
         result.undo_depth = 0;
+        result.history.clear();
         state.changes.send_replace(latest);
     } else {
-        if initialized || legacy {
+        if initialized || legacy || imported {
             board.write(&path)?;
         }
         if !changes.is_empty() {
@@ -766,15 +1182,37 @@ fn view(
             Err(fault) => return Err(fault),
         }
     }
-    let undo_depth = db.query_row(
-        "SELECT count(*) FROM project_board_undo WHERE project_id=?1",
-        [&project_id.0],
-        |row| row.get(0),
+    let mut stmt = db.prepare(
+        "SELECT revision,snapshot FROM project_board_undo WHERE project_id=?1 ORDER BY revision DESC",
     )?;
+    let mut rows = stmt.query([&project_id.0])?;
+    let mut history = Vec::new();
+    while let Some(row) = rows.next()? {
+        let row_revision: u64 = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let snapshot: UndoSnapshot<Value> =
+            serde_json::from_str(&raw).context("Invalid project board undo snapshot")?;
+        let entry_revision = snapshot
+            .post_revision
+            .unwrap_or_else(|| row_revision.saturating_add(1));
+        let kind = snapshot.change.kind();
+        let label = snapshot
+            .summary
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| snapshot.change.fallback_label().to_owned());
+        history.push(BoardHistoryEntry {
+            revision: entry_revision,
+            kind,
+            label,
+            created_at: snapshot.created_at,
+        });
+    }
+    let undo_depth = u8::try_from(history.len()).unwrap_or(u8::MAX);
     Ok(ProjectBoardState {
         project_id: project_id.clone(),
         revision,
         undo_depth,
+        history,
         integration_branch: project.config.integration_branch,
         managers,
         teams,
@@ -792,8 +1230,16 @@ fn record_undo(
     project: &ProjectId,
     board: &BoardFile,
     change: PreviousConfig,
+    post_revision: u64,
+    summary: String,
 ) -> Result<()> {
-    let snapshot = serde_json::to_string(&UndoSnapshot { board, change })?;
+    let snapshot = serde_json::to_string(&UndoSnapshot {
+        board,
+        change,
+        post_revision: Some(post_revision),
+        summary: Some(summary),
+        created_at: now_millis(),
+    })?;
     tx.execute(
         "INSERT INTO project_board_undo(project_id,revision,snapshot) VALUES(?1,?2,?3)",
         params![project.0, board.revision, snapshot],
@@ -806,16 +1252,33 @@ fn record_undo(
     Ok(())
 }
 
-fn pop_undo(tx: &Transaction<'_>, project: &ProjectId) -> Result<UndoSnapshot<BoardFile>, Fault> {
-    let (revision, snapshot) = tx.query_row(
-        "SELECT revision,snapshot FROM project_board_undo WHERE project_id=?1 ORDER BY revision DESC LIMIT 1",
-        [&project.0], |row| Ok((row.get::<_,u64>(0)?, row.get::<_,String>(1)?)),
-    ).optional()?.ok_or_else(|| Fault::invalid("No project board change to undo".into()))?;
-    tx.execute(
-        "DELETE FROM project_board_undo WHERE project_id=?1 AND revision=?2",
-        params![project.0, revision],
-    )?;
-    Ok(serde_json::from_str(&snapshot).context("Invalid project board undo snapshot")?)
+fn read_undo_steps(
+    db: &Connection,
+    project: &ProjectId,
+    steps: u8,
+) -> Result<Vec<(u64, String)>, Fault> {
+    if steps == 0 {
+        return Err(Fault::invalid("Undo steps must be at least 1".into()));
+    }
+    let rows: Vec<(u64, String)> = {
+        let mut stmt = db.prepare(
+            "SELECT revision,snapshot FROM project_board_undo WHERE project_id=?1 ORDER BY revision DESC LIMIT ?2",
+        )?;
+        stmt.query_map(params![project.0, steps], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?
+    };
+    if rows.is_empty() {
+        return Err(Fault::invalid("No project board change to undo".into()));
+    }
+    if rows.len() < usize::from(steps) {
+        return Err(Fault::invalid(format!(
+            "Requested {steps} undo steps, but only {} available",
+            rows.len()
+        )));
+    }
+    Ok(rows)
 }
 
 fn update_branch(
@@ -848,41 +1311,22 @@ fn update_team(
     manager_id: &ManagerId,
     roles: Vec<TeamRole>,
     changed: &mut Vec<String>,
-) -> Result<PreviousConfig, Fault> {
-    let mut manager = project_manager(catalog, project, manager_id)?;
+) -> Result<(PreviousConfig, String), Fault> {
+    let manager = project_manager(catalog, project, manager_id)?;
     let mut team = catalog.team(&manager.config.default_team_id.0)?;
-    if let Some(owner) = &team.project_id {
-        if owner != project {
-            return Err(Fault::invalid("Team belongs to another Project".into()));
-        }
-        let previous_roles = std::mem::replace(&mut team.config.roles, roles);
-        update(catalog, Kind::Team, &team.id.0, team.config, changed)?;
-        return Ok(PreviousConfig::Roles {
+    if team.project_id.as_ref() != Some(project) {
+        return Err(Fault::invalid("Team belongs to another Project".into()));
+    }
+    let team_name = team.config.name.clone();
+    let previous_roles = std::mem::replace(&mut team.config.roles, roles);
+    update(catalog, Kind::Team, &team.id.0, team.config, changed)?;
+    Ok((
+        PreviousConfig::Roles {
             team: team.id,
             roles: previous_roles,
-        });
-    }
-    team.config.roles = roles;
-    let created = catalog.run_without_write(
-        Kind::Team,
-        "create",
-        &json!({"projectId":project,"config":team.config}),
-    )?;
-    let copy: Team = serde_json::from_value(created).context("Invalid private Team")?;
-    changed.push(copy.id.0.clone());
-    manager.config.default_team_id = copy.id.clone();
-    update(
-        catalog,
-        Kind::Manager,
-        &manager.id.0,
-        manager.config,
-        changed,
-    )?;
-    Ok(PreviousConfig::SharedTeam {
-        manager: manager.id,
-        shared: team.id,
-        copy: copy.id,
-    })
+        },
+        team_name,
+    ))
 }
 
 fn project_manager(
@@ -898,7 +1342,6 @@ fn project_manager(
 }
 
 fn restore_config(
-    tx: &Transaction<'_>,
     catalog: &mut Catalog,
     project: &ProjectId,
     previous: PreviousConfig,
@@ -919,37 +1362,7 @@ fn restore_config(
             team.config.roles = roles;
             update(catalog, Kind::Team, &team.id.0, team.config, changed)?;
         }
-        PreviousConfig::SharedTeam {
-            manager,
-            shared,
-            copy,
-        } => {
-            let mut manager = project_manager(catalog, project, &manager)?;
-            if manager.config.default_team_id != copy {
-                return Err(Fault::invalid("Manager's team has changed".into()));
-            }
-            manager.config.default_team_id = shared;
-            update(
-                catalog,
-                Kind::Manager,
-                &manager.id.0,
-                manager.config,
-                changed,
-            )?;
-            let session_uses_copy: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runtime_entities WHERE kind='session' AND json_extract(value,'$.teamId')=?1)",
-                [&copy.0], |row| row.get(0),
-            )?;
-            if !session_uses_copy
-                && catalog
-                    .project_managers(project)?
-                    .iter()
-                    .all(|manager| manager.config.default_team_id != copy)
-            {
-                catalog.prepare_delete(Kind::Team, &copy.0)?;
-                changed.push(copy.0);
-            }
-        }
+        PreviousConfig::SharedTeam { shared, .. } => return Err(Fault::missing(&shared.0)),
     }
     Ok(())
 }

@@ -1,8 +1,13 @@
 import { formatProfileName } from "./cli-flags";
-import type { Activity, CliProfile, Event, Pane, PaneState, RecoveryAction, SwitchReason } from "./generated/contract";
+import type { Activity, BlockedReason, CliProfile, Event, Pane, PaneState, RecoveryAction, SwitchReason } from "./generated/contract";
 
 export const activityLabels = { idle: "Idle", working: "Working", done: "Done", blocked: "Waiting for input" };
-const reasons = { error: "Error", auth: "Sign in", permission: "Permission", question: "Question" };
+export const blockedReasonLabels: Record<BlockedReason, string> = {
+  error: "Error",
+  auth: "Sign in",
+  permission: "Permission",
+  question: "Question",
+};
 const priority = { idle: 0, done: 1, working: 2, blocked: 3 };
 
 export function paneActivityKind(pane: Pane): Activity["kind"] {
@@ -26,7 +31,7 @@ export function offersAction(state: PaneState, action: RecoveryAction): boolean 
 }
 
 export function activityLabel(activity: Activity) {
-  return activity.kind === "blocked" ? `Waiting for input / ${reasons[activity.reason]}` : activityLabels[activity.kind];
+  return activity.kind === "blocked" ? `Waiting for input / ${blockedReasonLabels[activity.reason]}` : activityLabels[activity.kind];
 }
 
 export function quotaReset(activity: Activity): string | undefined {

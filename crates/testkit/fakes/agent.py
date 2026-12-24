@@ -206,6 +206,15 @@ def main():
     mode = os.environ.get("AGY_CLI_OSC7501") if cli == "agy" else None
     enabled = cli == "codex" or mode == "on" or (mode != "off" and probe())
     index, previous = 0, None
+    if script.get("resume_transcript"):
+        flag = "--resume" if cli == "claude" else "resume"
+        session = rest[rest.index(flag) + 1]
+        if cli == "claude":
+            transcript = transcript_path(cli, session)
+        else:
+            transcript = next((Path.home() / ".codex/sessions").rglob(f"*-{session}.jsonl"))
+        lines = transcript.read_text().splitlines()
+        index, previous = len(lines), json.loads(lines[-1]).get("uuid")
     for step in script["steps"]:
         if "state" in step:
             if enabled:

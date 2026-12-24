@@ -134,6 +134,56 @@ fn unconfigured_remote_and_unborn_branches_show_the_available_local_history() {
 }
 
 #[test]
+fn heatmap_counts_six_utc_weeks_even_when_the_latest_week_exceeds_the_sample() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    git(repo, &["init", "-b", "main"]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let week = 7 * 86_400;
+    let epoch_offset_from_monday = 3 * 86_400;
+    let monday = now - (now + epoch_offset_from_monday) % week;
+    let start = monday - 5 * week;
+    fs::create_dir(repo.join("api")).unwrap();
+    for timestamp in [start - 1, start, monday - 1, monday] {
+        for path in ["api/a.rs", "api/b.rs"] {
+            fs::write(repo.join(path), timestamp.to_string()).unwrap();
+        }
+        git(repo, &["add", "."]);
+        git_fixture::git_with_env(
+            repo,
+            &["commit", "-m", "touch api"],
+            &[("GIT_COMMITTER_DATE", &format!("{timestamp} -0700"))],
+        );
+    }
+    for n in 0..100 {
+        fs::write(repo.join("api/a.rs"), n.to_string()).unwrap();
+        git(repo, &["commit", "-am", "change one file"]);
+    }
+    let board = collect(repo, &["main"]);
+    let widgets = &board["widgets"];
+    let heat = &widgets["builtin:module-heatmap"];
+    assert_eq!(
+        heat["heatmap"]["rows"],
+        json!([{"name":"api","vals":[1,0,0,0,1,101]}])
+    );
+    assert_eq!(
+        heat["table"]["rows"],
+        json!([["api", "1", "0", "0", "0", "1", "101"]])
+    );
+    assert_eq!(
+        widgets["builtin:churn-files"]["table"]["rows"],
+        json!([["api/a.rs", "100"]])
+    );
+    assert_eq!(
+        widgets["builtin:change-locality"]["table"]["rows"][0][3],
+        "100"
+    );
+}
+
+#[test]
 fn churn_ranks_ten_files_from_one_hundred_first_parent_commits() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
@@ -280,6 +330,37 @@ fn custom_output_has_every_declared_shape_and_requires_nested_fields() {
         json!(["progress.items[0].tone"])
     );
     assert!(invalid_tone["payload"].is_null());
+}
+
+#[test]
+fn custom_series_validates_optional_tone_and_stack_before_accepting_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let collect = |point: Value| {
+        let payload = json!({"status":"ok","series":{"stackLabel":"Queue","points":[
+            {"x":"old","y":2.0},point
+        ]}});
+        fs::write(temp.path().join("series"), payload.to_string()).unwrap();
+        run_script(temp.path(), "L0", &["bar"], "cat series")
+    };
+    for stack in [json!(-0.1), json!("NaN"), json!("1")] {
+        let invalid = collect(json!({"x":"new","y":3.0,"tone":"purple","stack":stack}));
+        assert!(invalid["payload"].is_null());
+        assert_eq!(invalid["diagnostic"]["kind"], "schema_mismatch");
+        assert_eq!(
+            invalid["diagnostic"]["missingFields"],
+            json!(["series.points[1].tone", "series.points[1].stack"])
+        );
+    }
+    for stack in [json!(0.0), json!(1.25)] {
+        let point = json!({"x":"new","y":3.0,"tone":"warn","stack":stack,"detail":"Ready"});
+        let result = collect(point.clone());
+        assert_eq!(result["payload"]["series"]["points"][1], point);
+    }
+    let nullable = collect(json!({"x":"new","y":3.0,"tone":null,"stack":null}));
+    assert_eq!(
+        nullable["payload"]["series"]["points"][1],
+        json!({"x":"new","y":3.0})
+    );
 }
 
 #[test]

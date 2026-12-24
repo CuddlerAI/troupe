@@ -218,13 +218,16 @@ struct History {
 }
 
 impl History {
-    fn read(records: impl BufRead) -> Result<Self> {
+    fn read(repo: &Path, sha: &str) -> Result<Self> {
         let dates = Connection::open_in_memory()?;
-        let mut range = dates.prepare("SELECT date('now','-6 days','weekday 1',?1)")?;
-        let weeks = (0..6)
+        let current: String =
+            dates.query_row("SELECT date('now','-6 days','weekday 1')", [], |r| r.get(0))?;
+        let mut range = dates.prepare("SELECT date(?1,?2)")?;
+        let weeks: Vec<String> = (0..6)
             .rev()
-            .map(|i| range.query_row([format!("-{} days", i * 7)], |r| r.get(0)))
+            .map(|i| range.query_row([&current, &format!("-{} days", i * 7)], |r| r.get(0)))
             .collect::<rusqlite::Result<_>>()?;
+        let mut monday = dates.prepare("SELECT date(?1,'unixepoch','-6 days','weekday 1')")?;
         let mut history = Self {
             weeks,
             heat: BTreeMap::new(),
@@ -232,59 +235,42 @@ impl History {
             total: Locality::default(),
             files: BTreeMap::new(),
         };
-        let mut monday = dates.prepare("SELECT date(?1,'unixepoch','-6 days','weekday 1')")?;
-        let mut week = String::new();
-        let mut column = None;
-        let mut modules = BTreeSet::new();
-        let mut touched = BTreeSet::new();
-        for raw in records.split(0) {
-            let raw = raw?;
-            let field = String::from_utf8_lossy(&raw);
-            if let Some(timestamp) = field.strip_prefix('C') {
-                history.finish_commit(&week, &modules, column, &touched);
-                modules.clear();
-                touched.clear();
-                week = monday.query_row([timestamp.parse::<i64>()?], |r| r.get(0))?;
-                column = history.weeks.iter().position(|key| *key == week);
-            } else if !field.is_empty() {
-                let path = field
-                    .splitn(3, '\t')
-                    .nth(2)
-                    .context("Invalid numstat record")?;
-                *history.files.entry(path.to_owned()).or_default() += 1;
-                touched.insert(
-                    path.split_once('/')
-                        .map_or("<root>", |(top, _)| top)
-                        .to_owned(),
-                );
-                if let Some(module) = source_module(path) {
-                    modules.insert(module.to_owned());
+
+        let since = format!("--since={}T00:00:00Z", history.weeks[0]);
+        for_each_commit(repo, sha, &since, |timestamp, paths| {
+            let week: String = monday.query_row([timestamp], |r| r.get(0))?;
+            if let Some(column) = history.weeks.iter().position(|key| *key == week) {
+                let touched: BTreeSet<_> = paths
+                    .iter()
+                    .map(|path| path.split_once('/').map_or("<root>", |(top, _)| top))
+                    .collect();
+                for top in touched {
+                    history.heat.entry(top.to_owned()).or_default()[column] += 1;
                 }
             }
-        }
-        history.finish_commit(&week, &modules, column, &touched);
-        Ok(history)
-    }
+            Ok(())
+        })?;
 
-    fn finish_commit(
-        &mut self,
-        week: &str,
-        modules: &BTreeSet<String>,
-        column: Option<usize>,
-        touched: &BTreeSet<String>,
-    ) {
-        if !modules.is_empty() {
-            self.total.record(modules.len());
-            self.weekly
-                .entry(week.to_owned())
-                .or_default()
-                .record(modules.len());
-        }
-        if let Some(column) = column {
-            for top in touched {
-                self.heat.entry(top.to_owned()).or_default()[column] += 1;
+        for_each_commit(repo, sha, "--max-count=100", |timestamp, paths| {
+            let mut modules = BTreeSet::new();
+            for path in paths {
+                *history.files.entry(path.clone()).or_default() += 1;
+                if let Some(module) = source_module(path) {
+                    modules.insert(module);
+                }
             }
-        }
+            if !modules.is_empty() {
+                let week: String = monday.query_row([timestamp], |r| r.get(0))?;
+                history.total.record(modules.len());
+                history
+                    .weekly
+                    .entry(week)
+                    .or_default()
+                    .record(modules.len());
+            }
+            Ok(())
+        })?;
+        Ok(history)
     }
 
     fn heatmap(&self) -> WidgetPayload {
@@ -312,9 +298,9 @@ impl History {
         WidgetPayload {
             note: Some(
                 if rows.is_empty() {
-                    "No commits from the last six weeks in the sampled history."
+                    "No directory changes in the current or previous five UTC weeks."
                 } else {
-                    "Commits touching each top-level directory per UTC week."
+                    "First-parent commits per top-level directory over six UTC weeks, including this week."
                 }
                 .into(),
             ),
@@ -340,6 +326,7 @@ impl History {
             points.push(WidgetPoint {
                 x: week.clone(),
                 y: summary.mean(),
+                ..Default::default()
             });
             rows.push(vec![
                 week.clone(),
@@ -363,10 +350,12 @@ impl History {
                     self.total.rate(),
                     self.total.commits
                 )),
+                ..Default::default()
             }),
             series: Some(WidgetSeries {
                 unit: Some("modules per commit".into()),
                 points,
+                ..Default::default()
             }),
             table: Some(WidgetTable {
                 columns: vec![
@@ -408,22 +397,29 @@ impl History {
                     .map(|(path, count)| WidgetPoint {
                         x: path.to_owned(),
                         y: *count as f64,
+                        ..Default::default()
                     })
                     .collect(),
+                ..Default::default()
             }),
             ..Default::default()
         }
     }
 }
 
-fn metrics(repo: &Path, sha: &str) -> Result<BTreeMap<String, WidgetPayload>> {
+fn for_each_commit(
+    repo: &Path,
+    sha: &str,
+    range: &str,
+    visit: impl FnMut(i64, &[String]) -> Result<()>,
+) -> Result<()> {
     let mut git = repository_git(repo)
         .args([
             "log",
             "--first-parent",
-            "-n",
-            "100",
-            "--numstat",
+            range,
+            "--raw",
+            "--no-abbrev",
             "-z",
             "--format=C%ct",
             "--no-color",
@@ -440,15 +436,49 @@ fn metrics(repo: &Path, sha: &str) -> Result<BTreeMap<String, WidgetPayload>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let history = History::read(BufReader::new(
-        git.stdout.take().context("Missing git output")?,
-    ));
-    if history.is_err() {
+    let stdout = git.stdout.take().context("Missing git output")?;
+    let result = read_commits(BufReader::new(stdout), visit);
+    if result.is_err() {
         let _ = git.kill();
     }
     let status = git.wait()?;
-    let history = history?;
+    result?;
     ensure!(status.success(), "Could not read Git commit history");
+    Ok(())
+}
+
+fn read_commits(
+    records: impl BufRead,
+    mut visit: impl FnMut(i64, &[String]) -> Result<()>,
+) -> Result<()> {
+    let mut fields = records.split(0);
+    let mut timestamp = None;
+    let mut paths = Vec::new();
+    while let Some(field) = fields.next() {
+        let field = field?;
+        if let Some(seconds) = field.strip_prefix(b"C") {
+            if let Some(previous) = timestamp {
+                visit(previous, &paths)?;
+                paths.clear();
+            }
+            timestamp = Some(std::str::from_utf8(seconds)?.parse()?);
+        } else if !field.is_empty() {
+            ensure!(
+                field.trim_ascii_start().starts_with(b":"),
+                "Invalid raw diff header"
+            );
+            let path = fields.next().context("Missing raw diff path")??;
+            paths.push(String::from_utf8_lossy(&path).into_owned());
+        }
+    }
+    if let Some(last) = timestamp {
+        visit(last, &paths)?;
+    }
+    Ok(())
+}
+
+fn metrics(repo: &Path, sha: &str) -> Result<BTreeMap<String, WidgetPayload>> {
+    let history = History::read(repo, sha)?;
     Ok(BTreeMap::from([
         (HEATMAP.into(), history.heatmap()),
         (LOCALITY.into(), history.locality()),

@@ -4,9 +4,9 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
 import type { FakeControl } from "../fake-control";
-import { checkUiBaseline } from "./ui-baseline";
+import { checkEqualRowCards, checkUiBaseline } from "./ui-baseline";
 
-export { checkUiBaseline };
+export { checkEqualRowCards, checkUiBaseline };
 
 const client = resolve(__dirname, "../../..");
 
@@ -22,6 +22,45 @@ export async function usesColorToken(el: Locator, prop: "color" | "borderTopColo
   }, { prop, token });
 }
 
+export async function measureContrast(locator: Locator, pseudo?: "::before") {
+  return locator.evaluate((el, pseudo) => {
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const paint = (color: string, alpha = 1) => {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      ctx.globalAlpha = 1;
+    };
+    const luminance = (pixel: Uint8ClampedArray) => {
+      const [r, g, b] = Array.from(pixel, channel => {
+        const c = channel / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const layers: CSSStyleDeclaration[] = [];
+    for (let node: Element | null = el; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.display !== "contents") layers.push(style);
+    }
+    ctx.clearRect(0, 0, 1, 1);
+    for (const layer of layers.reverse()) paint(layer.backgroundColor);
+    const bgPixel = ctx.getImageData(0, 0, 1, 1).data;
+    const style = getComputedStyle(el, pseudo);
+    const opacity = Number(style.opacity);
+    paint(style.color, opacity);
+    const fgPixel = ctx.getImageData(0, 0, 1, 1).data;
+    const fg = luminance(fgPixel);
+    const bg = luminance(bgPixel);
+    return {
+      ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+      opacity,
+      color: style.color,
+      bg: `rgb(${bgPixel.slice(0, 3).join(", ")})`,
+    };
+  }, pseudo);
+}
+
 export async function checkBrandMark(container: Locator, size: 22 | 36) {
   const mark = container.locator(".brand-mark");
   const inner = size === 22 ? 16 : 26;
@@ -31,6 +70,53 @@ export async function checkBrandMark(container: Locator, size: 22 | 36) {
   }), [size, size, inner, inner], "Keep the ribbon SVG and its padding inside the brand mark");
   assert.ok(await usesColorToken(mark, "backgroundColor", "--foreground"));
   assert.ok(await usesColorToken(mark, "color", "--background"));
+}
+
+export async function checkProjectRoleRows(dialog: Locator, stacked: boolean) {
+  const rows = dialog.locator(".member-grid-row");
+  assert.equal(await rows.count(), 2);
+  assert.equal(await dialog.locator(".member-grid-head").isVisible(), !stacked);
+  for (const row of await rows.all()) {
+    const fits = await row.evaluate((el, stacked) => {
+      const box = (selector: string) => el.querySelector(selector)!.getBoundingClientRect();
+      const role = box(".member-role-cell");
+      const access = box(".member-role-access");
+      const model = box(".combo-trigger");
+      const startup = box("[aria-haspopup=listbox][aria-label$=' startup']");
+      const remove = box("button[aria-label^='Remove ']");
+      const name = el.querySelector("strong")!;
+      const text = document.createRange();
+      text.selectNodeContents(name);
+      if (name.textContent === "Reviewer" && text.getClientRects().length !== 1) return false;
+      if (access.left < role.left - 1 || access.right > role.right + 1 || access.bottom > role.bottom + 1
+        || role.right > startup.left || startup.right > remove.left || remove.width !== 26 || remove.height !== 26
+        || Math.abs(startup.top + startup.height / 2 - remove.top - remove.height / 2) > 1) return false;
+      if (stacked) return model.top >= Math.max(startup.bottom, role.bottom, remove.bottom)
+        && model.left <= role.left + 1 && model.right >= remove.right - 1;
+      const headers = el.closest(".settings-group")!.querySelectorAll(".member-grid-head > span");
+      return role.right <= model.left && model.right <= startup.left
+        && Math.abs(headers[0].getBoundingClientRect().left - role.left) <= 1
+        && Math.abs(headers[2].getBoundingClientRect().left - startup.left) <= 1
+        && Math.abs(startup.top + startup.height / 2 - model.top - model.height / 2) <= 1;
+    }, stacked);
+    assert.ok(fits, "Align Role, Model, Startup and Remove and stack only the model in narrow rows.");
+  }
+  const clipped = await rows.evaluateAll(rows => rows.flatMap(row => [row, ...row.querySelectorAll(
+    ".member-role-cell, .member-role-access, strong, button, .combo-model-primary, .combo-model-secondary, .model-id, .combo-model-caption",
+  )].filter(el => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight + 1).map(el => el.className)));
+  assert.deepEqual(clipped, [], "Wrap long model and Machine names without clipping any part of a Role row.");
+}
+
+export async function dragSeparator(page: Page, label: string, deltaX: number) {
+  const sep = page.getByRole("separator", { name: label, exact: true });
+  const box = await sep.boundingBox();
+  assert.ok(box, `Separator ${label} must be visible`);
+  const startX = box.x + box.width / 2;
+  const startY = box.y + box.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + deltaX, startY, { steps: 6 });
+  await page.mouse.up();
 }
 
 export async function checkSidebarFooter(page: Page) {
@@ -118,6 +204,7 @@ export async function eachWindow(control: () => FakeControl, check: (page: Page,
           get control() { return page.controlProfiles; },
           get updater() { return page.desktopUpdater; },
           get windowChrome() { return page.windowChrome; },
+          get browserPreference() { return page.browserPreference; },
           readPreparation: async () => "",
           readManagerTerminal: async () => "",
           files: { pick: async () => ({ files: [], skipped: [] }), pickFolder: async () => null },

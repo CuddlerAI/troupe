@@ -429,3 +429,27 @@ test("the configured remote wins over main and only an explicit base can overrid
   git("update-ref", "-d", "refs/remotes/origin/next");
   check(view, []);
 });
+
+test("useSyncExternalStore rejects constant getSnapshot and timer scheduling in subscribe while allowing real stores", t => {
+  const { write, run } = repository(t);
+  write(view, `import { useCallback, useSyncExternalStore } from "react";
+import * as R from "react";
+const constSnap = () => null;
+const sub = useCallback(() => {
+  queueMicrotask(() => run());
+  return () => {};
+}, []);
+useSyncExternalStore(sub, () => 0, () => 0);
+R.useSyncExternalStore(store.subscribe, constSnap);
+useSyncExternalStore(() => { setTimeout(run, 0); return () => {}; }, () => store.getState());
+useSyncExternalStore(store.subscribe, () => store.getState(), () => 0);
+useSyncExternalStore(pool?.subscribe ?? (() => () => {}), pool?.version ?? (() => 0), () => 0);`);
+  const errors = run(1);
+  assert.match(errors, /view\.tsx:5 \[use-effect-async\/subscribe-async-timer\]/);
+  assert.match(errors, /view\.tsx:8 \[use-effect-async\/constant-snapshot\]/);
+  assert.match(errors, /view\.tsx:9 \[use-effect-async\/constant-snapshot\]/);
+  assert.match(errors, /view\.tsx:10 \[use-effect-async\/subscribe-async-timer\]/);
+  assert.doesNotMatch(errors, /view\.tsx:11/);
+  assert.doesNotMatch(errors, /view\.tsx:12/);
+  assert.match(errors, /Do not disguise async effects with useSyncExternalStore/);
+});

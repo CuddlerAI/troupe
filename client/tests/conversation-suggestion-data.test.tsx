@@ -47,6 +47,7 @@ test("the local pack list follows the target Machine profile, with all enabled s
   const workerSkills = skills();
   assert.deepEqual(workerSkills.map(skill => skill.name), ["deploy", "review"]);
   assert.ok(workerSkills.every(skill => skill.source === "pack"));
+  assert.ok(workerSkills.every(skill => skill.packName === "Shared Skill"));
   assert.deepEqual(skills("machine:spare"), []);
   assert.deepEqual(localConversationSuggestions(snapshot,
     { ...active, ...startingManager, phase: "draft", worktreeId: null, managerMachineId: "machine:spare" },
@@ -264,4 +265,70 @@ test("a lookup that fails while the menu is closed cannot suppress loading on th
   assert.equal(view.visibleLoading[start], true);
   assert.equal(view.loading(), false);
   assert.equal(view.requests().length, 2);
+});
+
+test("merging remote and local suggestions keeps packName for packs and omits it on project overrides", async t => {
+  const view = await menu(t);
+  const localWithPacks: ConversationSuggestions = {
+    cli: "claude",
+    commands: [],
+    skills: [
+      { name: "implement", description: "", source: "pack", packName: "matt-pocock" },
+      { name: "overridden", description: "", source: "pack", packName: "matt-pocock" },
+    ],
+  };
+  view.control.handle("conversation.suggestions", () => ({
+    cli: "claude",
+    commands: [],
+    skills: [
+      { name: "implement", description: "From remote", source: "pack" },
+      { name: "overridden", description: "Project copy", source: "project" },
+      { name: "remote-pack", description: "Remote pack desc", source: "pack", packName: "ops-tools" },
+    ],
+  }));
+  await view.show(true, session.id, "claude", localWithPacks);
+  assert.deepEqual(
+    Object.fromEntries(view.suggestions().skills.map(skill => [skill.name, { source: skill.source, packName: skill.packName }])),
+    {
+      implement: { source: "pack", packName: "matt-pocock" },
+      overridden: { source: "project", packName: undefined },
+      "remote-pack": { source: "pack", packName: "ops-tools" },
+    },
+  );
+});
+
+test("merging remote and local suggestions prefers live local packName even when remote description is empty", async t => {
+  const view = await menu(t);
+  const localRenamed: ConversationSuggestions = {
+    cli: "claude",
+    commands: [],
+    skills: [
+      { name: "described-skill", description: "", source: "pack", packName: "renamed-pack" },
+      { name: "undescribed-skill", description: "", source: "pack", packName: "renamed-pack" },
+      { name: "fallback-skill", description: "", source: "pack", packName: "   " },
+    ],
+  };
+  view.control.handle("conversation.suggestions", () => ({
+    cli: "claude",
+    commands: [],
+    skills: [
+      { name: "described-skill", description: "Cached description", source: "pack", packName: "stale-pack" },
+      { name: "undescribed-skill", description: "", source: "pack", packName: "stale-pack" },
+      { name: "fallback-skill", description: "", source: "pack", packName: "remote-fallback" },
+    ],
+  }));
+  await view.show(true, session.id, "claude", localRenamed);
+  const byName = Object.fromEntries(view.suggestions().skills.map(skill => [skill.name, skill]));
+  assert.equal(
+    byName["described-skill"].packName,
+    "renamed-pack",
+    "mergeSuggestions must resolve packName independently of description emptiness",
+  );
+  assert.equal(
+    byName["undescribed-skill"].packName,
+    "renamed-pack",
+    "mergeSuggestions must resolve packName independently of description emptiness",
+  );
+  assert.equal(byName["described-skill"].description, "Cached description");
+  assert.equal(byName["fallback-skill"].packName, "remote-fallback");
 });

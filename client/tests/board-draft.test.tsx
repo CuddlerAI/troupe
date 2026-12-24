@@ -21,7 +21,7 @@ async function mountDraft(t: TestContext) {
   const props: TaskBoardViewProps = {
     client, snapshot: { ...snapshot, machines: [] }, session: snapshot.sessions[0],
     project: { ...project, config: { ...project.config, primaryMachineId: "machine:unregistered" }, hostingAccess: "loginRequired" },
-    entries: [], canSendPrompt: true, onChangeDraftTeam() {}, onOpenChat() {}, onOpenArchive() {}, onOpenRole() {}, onOpenLink() {},
+    entries: [], canSendPrompt: true, onOpenChat() {}, onOpenArchive() {}, onOpenRole() {}, onOpenLink() {},
     onReloadBoard() {}, onLoadOlderEvents() {},
   };
   const render = (changes: Partial<TaskBoardViewProps> = {}) => act(() => root.render(<TaskBoardView {...props} {...changes} />));
@@ -38,6 +38,17 @@ test("Draft readiness distinguishes an unverified Machine from hosting access an
   await render({ project: { ...props.project!, directoryKind: "plain" } });
   assert.match(readiness.textContent!, /plain folder/i);
   assert.doesNotMatch(readiness.textContent!, /sign.in/i);
+});
+
+test("Draft readiness rejects legacy and foreign Teams even if the selected ID matches", async t => {
+  const { view, props, render } = await mountDraft(t);
+  for (const projectId of [null, "project:other"]) {
+    const snapshot = { ...props.snapshot, teams: props.snapshot.teams.map(team => ({ ...team, projectId })) };
+    await render({ snapshot, project: { ...props.project!, directoryKind: "plain" } });
+    const readiness = view.querySelector('[aria-label="Pre-start readiness"]')!;
+    assert.match(readiness.textContent!, /Team unavailable/);
+    assert.doesNotMatch(readiness.textContent!, /Engineering team|Ready/);
+  }
 });
 
 test("the Draft keyboard shortcut sends through Manager and retains a failed prompt for retry", async t => {

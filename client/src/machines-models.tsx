@@ -1,3 +1,4 @@
+import { themedTerminal } from "./terminal-theme";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { createStore, useStore, type StoreApi } from "zustand";
 import { formatFlags, formatProfileName, groupLabel, groupVariants, profileDiff, profileTier, variantConfigs, type ProfileModel, type Tier } from "./cli-flags";
@@ -7,8 +8,8 @@ import type { ControlClient } from "./control-client";
 import { ModalDialog } from "./modal-dialog";
 import type { Notify } from "./toast-stack";
 import type { Cli, CliHealth, CliProfile, ControlInfo, Machine, MachineDeleteResult, Snapshot, SshConfigHost, TestModelParams } from "./generated/contract";
-import { confirmMachineInstall, checkHost, cliLoginCommand, fingerprint, isTrpTarget, type MachineApi, type MachineLogin, type TrpTarget } from "./machine-api";
-import { useControlHostName, useMachineLabel } from "./machine-label";
+import { confirmMachineInstall, checkHost, cliLoginCommand, fingerprint, type MachineApi, type MachineLogin, type TrpTarget } from "./machine-api";
+import { findMachine, useControlHostName, useControlMachineId, useMachineLabel } from "./machine-label";
 import { MachineProfilePicker } from "./machine-profile";
 import type { MachineRoutesHandle } from "./machine-routes";
 import {
@@ -22,6 +23,16 @@ import {
 } from "./model-spec";
 import { useConfirmDialog } from "./confirm-dialog";
 import { confirmMachineRemoval } from "./remove-machine";
+import {
+  canonicalMachineId,
+  computeNeedsAttention,
+  machineAddressLabel,
+  machineAttentionCount,
+  machineProfileCount,
+  machineTrpSummary,
+  modelTargetKey,
+  trpDownloadTarget,
+} from "./settings-fleet";
 
 interface MachineModel extends ProfileModel {
   machineId: string;
@@ -31,21 +42,29 @@ interface MachineModel extends ProfileModel {
   discovered?: boolean;
 }
 
-interface ModelActivity {
+export interface ModelActivity {
   scans: Map<string, { info: ControlInfo; uploading: boolean }>;
   scanErrors: Map<string, { info: ControlInfo; message: string; upload?: boolean }>;
   rowActions: Map<string, "update" | "test">;
-  testingAll: boolean;
+  testingAll: { info: ControlInfo | undefined } | null;
+  rescanningAll: { info: ControlInfo | undefined } | null;
+  busyTriage: Map<string, ControlInfo | undefined>;
   lastTestedTier: Map<string, string | null>;
 }
 
 const modelActivity = new WeakMap<ControlClient, StoreApi<ModelActivity>>();
 
-function activityFor(client: ControlClient) {
+export function activityFor(client: ControlClient) {
   let store = modelActivity.get(client);
   if (!store) {
     store = createStore<ModelActivity>(() => ({
-      scans: new Map(), scanErrors: new Map(), rowActions: new Map(), testingAll: false, lastTestedTier: new Map(),
+      scans: new Map(),
+      scanErrors: new Map(),
+      rowActions: new Map(),
+      testingAll: null,
+      rescanningAll: null,
+      busyTriage: new Map(),
+      lastTestedTier: new Map(),
     }));
     modelActivity.set(client, store);
   }
@@ -93,12 +112,11 @@ function SshLoginTerminal({
     let cleanup: (() => void) | undefined;
     void import("@xterm/xterm").then(({ Terminal }) => {
       if (disposed || !element.current) return;
-      const term = new Terminal({
+      const term = themedTerminal(new Terminal({
         cols: 80,
         rows: 14,
         convertEol: true,
-        theme: { background: "#070707", foreground: "#d4d4d4", cursor: "#f0f0f0" },
-      });
+      }));
       term.open(element.current);
       const proc = api.login(
         terminal,
@@ -189,7 +207,7 @@ function profileTarget({ config }: CliProfile, machineId: string, suffixTier: bo
 }
 
 export function targetKey(input: TestModelParams) {
-  return JSON.stringify([input.machineId, input.cli, input.model, input.reasoning ?? null, input.flags ?? []]);
+  return modelTargetKey(input);
 }
 
 function rowKey(machineId: string, cli: Cli, model: string, suffixTiers: boolean) {
@@ -203,10 +221,6 @@ function primaryTier(entry: MachineModel, profiles = entry.profiles): string | n
   const enabled = profiles.map(profile => profileTier(entry, profile));
   return ["ultra", "max", "xhigh", "high", "medium", "low"].find(tier => enabled.includes(tier))
     ?? enabled.find(tier => tier !== null) ?? null;
-}
-
-function enabledCountForMachine(machine: Machine, profiles: CliProfile[]): number {
-  return profiles.filter(profile => profile.config.machineId === machine.id).length;
 }
 
 function controlStatus(machine: Machine): string {
@@ -448,22 +462,14 @@ function AddMachineModal({
 }
 
 function downloadTarget(machine: Machine) {
-  if (machine.setup.kind !== "failed" || machine.address.kind === "control") return;
-  const target = /^(?:trp upgrade failed: )?could not download trp-([a-z0-9_-]+)(?: for [a-zA-Z0-9.-]+)?(?:\. Retry the Machine check\.)?$/.exec(machine.setup.message)?.[1];
-  return isTrpTarget(target) ? target : undefined;
+  return trpDownloadTarget(machine);
 }
 
 function MachineTrp({ machine, info }: { machine: Machine; info?: ControlInfo }) {
-  const expected = fingerprint(info);
-  const local = machine.address.kind === "control" && machine.setup.kind === "ready";
-  const current = local ? expected ?? info?.controlVersion : machine.trpVersion;
-  const failed = machine.setup.kind === "failed" && (machine.setup.message.startsWith("trp upgrade failed:") || downloadTarget(machine));
-  const pending = machine.hcMachineId && machine.setup.kind !== "failed" && expected && current !== expected &&
-    (machine.trpManaged || machine.setup.kind === "ready");
-  const status = failed ? "Sync failed" : !pending ? "" : machine.connection === "offline" ? "Syncs on reconnect" : "Update pending";
+  const { current, shortVersion, failed, statusText } = machineTrpSummary(machine, info);
   return <span className="machine-trp" title={current ?? undefined}>
-    <span className="mono">trp {current?.split("+")[0] || "unknown"}</span>
-    {status && <span className={failed ? "sync-failed" : "sync-pending"}> · {status}</span>}
+    <span className="mono">trp {shortVersion}</span>
+    {statusText && <span className={failed ? "sync-failed" : "sync-pending"}> · {statusText}</span>}
   </span>;
 }
 
@@ -476,6 +482,9 @@ export function MachinesAndModels({
   onVerified,
   onNotify,
   compact = false,
+  selectedMachineId,
+  onSelectMachine,
+  addRequestSeq,
 }: {
   client: ControlClient;
   snapshot: Snapshot;
@@ -485,21 +494,46 @@ export function MachinesAndModels({
   onVerified(key: string, result: ModelVerification): void;
   onNotify?: Notify;
   compact?: boolean;
+  selectedMachineId?: string;
+  onSelectMachine?(machineId: string): void;
+  addRequestSeq?: number;
 }) {
+  const controlMachineId = useControlMachineId(client);
   const label = useMachineLabel(client, snapshot.machines);
   const controlHostName = useControlHostName(client);
-  const [selectedId, setSelectedId] = useState<string>(() => snapshot.machines[0]?.id ?? "");
-  const pendingAddedId = useRef<string | null>(null);
+  const resolvedExternalId = selectedMachineId ? findMachine(snapshot.machines, selectedMachineId)?.id ?? selectedMachineId : undefined;
+  const [selectedId, setSelectedId] = useState<string>(() => resolvedExternalId ?? snapshot.machines[0]?.id ?? "");
+  const [prevExternalId, setPrevExternalId] = useState<string | undefined>(resolvedExternalId);
+  const [pendingAddedId, setPendingAddedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ProfileDraft>();
   const [addOpen, setAddOpen] = useState(false);
+  const [prevAddSeq, setPrevAddSeq] = useState(addRequestSeq ?? 0);
   const [connectingControl, setConnectingControl] = useState(false);
   const controlInfo = useStore(client.store, state => state.controlInfo);
   const activity = activityFor(client);
-  const { scans, scanErrors, rowActions, testingAll, lastTestedTier } = useStore(activity);
+  const { scans, scanErrors, rowActions, testingAll: testingAllToken, lastTestedTier } = useStore(activity);
+  const testingAll = testingAllToken !== null && testingAllToken.info === controlInfo;
   const [busyAction, setBusyAction] = useState(false);
   const [error, setError] = useState("");
   const [openLogin, setLogin] = useState<{ machineId: string; terminal: MachineLogin }>();
   const [cliLoginHint, setCliLoginHint] = useState<{ machineId: string; cli: Cli; cmd: string } | null>(null);
+  const [collapsedClis, setCollapsedClis] = useState<Record<string, boolean>>({});
+
+  if (addRequestSeq !== undefined && addRequestSeq !== prevAddSeq) {
+    setPrevAddSeq(addRequestSeq);
+    setAddOpen(true);
+  }
+
+  if (resolvedExternalId !== prevExternalId) {
+    setPrevExternalId(resolvedExternalId);
+    if (resolvedExternalId) {
+      if (resolvedExternalId !== pendingAddedId) setPendingAddedId(null);
+      setSelectedId(resolvedExternalId);
+      setLogin(undefined);
+      setCliLoginHint(null);
+      setError("");
+    }
+  }
 
   const selected = snapshot.machines.find(m => m.id === selectedId) ?? snapshot.machines[0];
   if (draft && (draft.machineId !== selected?.id || draft.controlInfo !== controlInfo)) setDraft(undefined);
@@ -514,20 +548,21 @@ export function MachinesAndModels({
   const ownDesktop = snapshot.machines.find(m => m.address.kind === "desktop" && m.address.clientId === client.clientId);
 
   useEffect(() => {
-    if (selected?.id === selectedId) pendingAddedId.current = null;
-    else if (selected && selectedId !== pendingAddedId.current) setSelectedId(selected.id);
-  }, [selected, selectedId]);
+    if (selected?.id === selectedId) setPendingAddedId(null);
+    else if (selected && selectedId !== pendingAddedId) setSelectedId(selected.id);
+  }, [selected, selectedId, pendingAddedId]);
 
   const { confirm, dialog } = useConfirmDialog();
   const agyByMachine = new Map(snapshot.machines.map(machine => [machine.id, agyVariants(machine)]));
 
   const totalEnabled = snapshot.cliProfiles.length;
   const testableTargets = snapshot.cliProfiles.flatMap(profile => {
-    const { machineId, cli, model } = profile.config;
-    if (!machineId) return [];
+    const { machineId: rawMachineId, cli, model } = profile.config;
+    if (!rawMachineId) return [];
+    const machineId = canonicalMachineId(snapshot.machines, rawMachineId);
     return [profileTarget(profile, machineId, cli === "agy" && !!agyByMachine.get(machineId)?.has(model))];
   });
-  const enabledOnSelected = selected ? enabledCountForMachine(selected, snapshot.cliProfiles) : 0;
+  const enabledOnSelected = selected ? machineProfileCount(snapshot, selected) : 0;
   const verifiedCount = testableTargets.filter(target => verifications[targetKey(target)]?.ok).length;
 
   function promptForTrp(machine: Machine) {
@@ -543,8 +578,9 @@ export function MachinesAndModels({
 
   function onAdded(machine: Machine, message = `Added ${machine.config.name}`) {
     const machines = client.store.getState().snapshot.machines;
-    pendingAddedId.current = machines.some(m => m.id === machine.id) ? null : machine.id;
+    setPendingAddedId(machines.some(m => m.id === machine.id) ? null : machine.id);
     setSelectedId(machine.id);
+    onSelectMachine?.(machine.id);
     setAddOpen(false);
     onNotify?.(message, "success");
     promptForTrp(machine);
@@ -627,7 +663,8 @@ export function MachinesAndModels({
   async function runRowAction(key: string, action: "update" | "test", run: () => Promise<unknown>) {
     if (client.store.getState().controlInfo !== controlInfo) return;
     const current = activity.getState();
-    if (current.testingAll || current.rowActions.has(key)) return;
+    const testing = current.testingAll !== null && current.testingAll.info === controlInfo;
+    if (testing || current.rowActions.has(key)) return;
     activity.setState({ rowActions: new Map(current.rowActions).set(key, action) });
     setError("");
     try {
@@ -698,8 +735,10 @@ export function MachinesAndModels({
 
   async function testSelected() {
     const current = activity.getState();
-    if (current.testingAll || current.rowActions.size > 0 || testableTargets.length === 0) return;
-    activity.setState({ testingAll: true });
+    const testing = current.testingAll !== null && current.testingAll.info === controlInfo;
+    if (testing || current.rowActions.size > 0 || testableTargets.length === 0) return;
+    const token = { info: controlInfo };
+    activity.setState({ testingAll: token });
     setError("");
     let okCount = 0;
     try {
@@ -711,7 +750,7 @@ export function MachinesAndModels({
       }
       onNotify?.(`Verified ${okCount}/${testableTargets.length} models`, okCount === testableTargets.length ? "success" : "error");
     } finally {
-      activity.setState({ testingAll: false });
+      if (activity.getState().testingAll === token) activity.setState({ testingAll: null });
     }
   }
 
@@ -747,7 +786,7 @@ export function MachinesAndModels({
       if (warn) setError(warn);
       onNotify?.(`Removed ${machine.config.name}`, "success");
     }, () => {
-      if (pendingAddedId.current === machine.id) pendingAddedId.current = null;
+      setPendingAddedId(current => (current === machine.id ? null : current));
       setError("");
     });
   }
@@ -773,16 +812,29 @@ export function MachinesAndModels({
   );
 
   const unboundProfiles = snapshot.cliProfiles.filter(profile => !profile.config.machineId);
+  const onlineCount = snapshot.machines.filter(m => m.connection === "online").length;
+  const fleetCtx = { snapshot, controlMachineId, controlInfo, verifications, routes };
+  const triage = computeNeedsAttention(fleetCtx);
+  const setupFailed = selected?.setup.kind === "failed" || localReg?.kind === "failed";
+
+  function selectMachine(machineId: string) {
+    setPendingAddedId(null);
+    setSelectedId(machineId);
+    onSelectMachine?.(machineId);
+    setLogin(undefined);
+    setCliLoginHint(null);
+    setError("");
+  }
 
   return <div className="machines-models" aria-label="Machines & Models">
     {dialog}
     {draft && selected && <CliProfileEditor client={client} draft={draft}
       health={selected.cliHealth.find(health => health.cli === draft.cli)} machineName={label(draft.machineId)}
       onClose={() => setDraft(undefined)} />}
-    <div className="host-bar">
+    {compact ? <div className="host-bar">
       <div className="host-tabs" role="tablist" aria-label="Machines">
         {snapshot.machines.map(machine => {
-          const count = enabledCountForMachine(machine, snapshot.cliProfiles);
+          const count = machineProfileCount(snapshot, machine);
           const isActive = selected?.id === machine.id;
           return <button
             key={machine.id}
@@ -790,13 +842,7 @@ export function MachinesAndModels({
             role="tab"
             aria-selected={isActive}
             className={isActive ? "host-tab active" : "host-tab"}
-            onClick={() => {
-              pendingAddedId.current = null;
-              setSelectedId(machine.id);
-              setLogin(undefined);
-              setCliLoginHint(null);
-              setError("");
-            }}
+            onClick={() => selectMachine(machine.id)}
           >
             <span className={`dot ${machine.connection === "online" ? "dot-green" : machine.connection === "connecting" ? "dot-amber pulse" : "dot-dim"}`} />
             <span>{label(machine.id)}</span>
@@ -813,13 +859,65 @@ export function MachinesAndModels({
           {testingAll ? "Testing..." : `Test selected (${testableTargets.length})`}
         </button>
       </div>
-    </div>
+    </div> : <>
+      <div className="machines-toolbar">
+        <span className="settings-xs-copy">
+          Select a Machine to inspect CLIs, enable models, or configure launch flags ({onlineCount}/{snapshot.machines.length} online)
+        </span>
+        <div className="host-actions">
+          {addRequestSeq === undefined && <button type="button" className="btn btn-primary btn-sm" onClick={() => setAddOpen(true)}>+ Add machine</button>}
+          {selected && <button type="button" className="btn btn-sm" disabled={scanning} onClick={() => void rescan(selected)}>
+            {scanning && !scan.uploading ? "Scanning..." : <><Icon name="refresh" size={14} /> Rescan</>}
+          </button>}
+          <button type="button" className="btn btn-secondary btn-sm" disabled={testingAll || rowActions.size > 0 || testableTargets.length === 0} onClick={() => void testSelected()}>
+            {testingAll ? "Testing..." : `Test selected (${testableTargets.length})`}
+          </button>
+        </div>
+      </div>
+      {snapshot.machines.length > 0 && <div className="host-tabs machine-strip" role="tablist" aria-label="Machines">
+        {snapshot.machines.map(machine => {
+          const count = machineProfileCount(snapshot, machine);
+          const isActive = selected?.id === machine.id;
+          const warns = machineAttentionCount(fleetCtx, machine, triage);
+          const trp = machineTrpSummary(machine, controlInfo);
+          const name = label(machine.id);
+          const addr = machineAddressLabel(machine);
+          const connLabel = machine.connection === "online" ? "Online" : machine.connection === "connecting" ? "Connecting" : "Offline";
+          return <button
+            key={machine.id}
+            type="button"
+            role="tab"
+            aria-selected={isActive}
+            className={isActive ? "host-tab machine-card active" : "host-tab machine-card"}
+            onClick={() => selectMachine(machine.id)}
+          >
+            <div className="machine-card-top">
+              <span className="machine-card-name" title={name}>
+                <span className={`dot ${machine.connection === "online" ? "dot-green" : machine.connection === "connecting" ? "dot-amber pulse" : "dot-dim"}`} aria-hidden="true" />
+                <span className="machine-card-name-text">{name}</span>
+                <span className="sr-only"> ({connLabel})</span>
+              </span>
+              <span className="badge badge-mono count-badge">{count}</span>
+            </div>
+            <div className="machine-card-meta">
+              <span className="machine-card-addr" title={addr}>{addr}</span>
+              {warns > 0
+                ? <span className="machine-card-warn">{warns} {warns === 1 ? "notice" : "notices"}</span>
+                : <span className="machine-card-trp" title={`trp ${trp.shortVersion}`}>trp {trp.shortVersion}</span>}
+            </div>
+          </button>;
+        })}
+      </div>}
+    </>}
 
-    {api && localHc && !localHc.supported && <div className="settings-group setup-banner">
+    {api && localHc && !localHc.supported && <div className="settings-group setup-banner setup-banner-amber">
       <div className="settings-row">
-        <div>
-          <div className="row-title">herdr-core 0.1.22 or newer required on this desktop</div>
-          <div className="dim-copy">{localHc.version ? `Detected ${localHc.version}` : "Local hc not detected"}. Install to ~/.local/bin for direct terminal streaming.</div>
+        <div className="setup-banner-left">
+          <Icon name="warning" size={16} className="setup-banner-icon" />
+          <div>
+            <div className="row-title">herdr-core 0.1.22 or newer required on this desktop</div>
+            <div className="dim-copy">{localHc.version ? `Detected ${localHc.version}` : "Local hc not detected"}. Install to ~/.local/bin for direct terminal streaming.</div>
+          </div>
         </div>
         <button type="button" className="btn btn-primary btn-sm" disabled={busyAction} onClick={() => {
           setBusyAction(true);
@@ -848,7 +946,7 @@ export function MachinesAndModels({
         </div>
       </div>
     </div> : <div className="machine-panel">
-      <div className="section-label">
+      {compact ? <div className="section-label">
         <span className="machine-identity">
           <span><strong>{label(selected.id)}</strong> · {selected.address.kind === "ssh" ? `Remote SSH (${selected.address.host})`
             : selected.address.kind === "desktop" ? "Desktop" : "Control server"}
@@ -865,22 +963,55 @@ export function MachinesAndModels({
           </span>
           <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction} onClick={() => removeMachine(selected)}>Remove</button>
         </span>
-      </div>
-
-      {showSetupBanner && <div className="settings-group setup-banner">
+      </div> : <div className="settings-group machine-identity-card">
         <div className="settings-row">
-          <div>
-            <div className="row-title">
-              {selected.setup.kind === "probing" && "Connecting to machine..."}
-              {selected.setup.kind === "confirmInstall" && `Install required tools (${selected.setup.tools.map(t => `${t.tool} ${t.minimumVersion}`).join(", ")})`}
-              {selected.setup.kind === "interactiveLogin" && "SSH interactive login required"}
-              {selected.setup.kind === "failed" && (selected.connection === "online" ? <span className="below-baseline">{selected.setup.message}</span> : `Connection failed: ${selected.setup.message}`)}
-              {selected.setup.kind === "ready" && localReg?.kind === "login" && "Local desktop SSH login required"}
-              {selected.setup.kind === "ready" && localReg?.kind === "missingHc" && "Remote hc requires install or upgrade"}
-              {selected.setup.kind === "ready" && localReg?.kind === "failed" && localReg.message}
+          <div className="machine-identity machine-identity-main">
+            <div className="machine-identity-top">
+              <span className={`dot ${selected.connection === "online" ? "dot-green" : selected.connection === "connecting" ? "dot-amber pulse" : "dot-dim"}`} aria-hidden="true" />
+              <strong className="machine-identity-name">{label(selected.id)}</strong>
+              {selected.connection === "online" && <span className="sr-only"> (Online)</span>}
+              <span className="badge">{selected.address.kind === "ssh" ? `Remote SSH (${selected.address.host})`
+                : selected.address.kind === "desktop" ? "Desktop" : "Control plane"}</span>
+              {selected.connection !== "online" && <span className="badge badge-amber">
+                {selected.connection === "connecting" ? "Connecting" : "Offline"}
+              </span>}
+              {selected.config.canSleep && <span className="badge">Can sleep</span>}
             </div>
-            {selected.address.kind === "desktop" && selected.setup.kind !== "failed" && <div className="dim-copy">{desktopProgress(selected)}</div>}
-            {selected.setup.kind !== "ready" && localReg?.kind === "failed" && <div className="dim-copy">{localReg.message}</div>}
+            <div className="settings-xs-copy">
+              <span className="mono">hc {selected.hcVersion ?? "unknown"}</span>
+              {" · "}
+              <MachineTrp machine={selected} info={controlInfo} />
+              {" · "}
+              <span>
+                {enabledOnSelected} enabled{totalEnabled !== enabledOnSelected ? ` · ${totalEnabled} total` : ""}
+                {verifiedCount > 0 ? ` · ${verifiedCount} verified` : ""}
+              </span>
+            </div>
+          </div>
+          <div className="machine-identity-controls">
+            <MachineProfilePicker client={client} machine={selected} profiles={snapshot.machineProfiles} />
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busyAction} onClick={() => removeMachine(selected)}>Remove</button>
+          </div>
+        </div>
+      </div>}
+
+      {showSetupBanner && <div className={setupFailed ? "settings-group setup-banner setup-banner-red" : "settings-group setup-banner setup-banner-amber"}>
+        <div className="settings-row">
+          <div className="setup-banner-left">
+            <Icon name="warning" size={16} className="setup-banner-icon" />
+            <div>
+              <div className="row-title">
+                {selected.setup.kind === "probing" && "Connecting to machine..."}
+                {selected.setup.kind === "confirmInstall" && `Install required tools (${selected.setup.tools.map(t => `${t.tool} ${t.minimumVersion}`).join(", ")})`}
+                {selected.setup.kind === "interactiveLogin" && "SSH interactive login required"}
+                {selected.setup.kind === "failed" && (selected.connection === "online" ? <span className="below-baseline">{selected.setup.message}</span> : `Connection failed: ${selected.setup.message}`)}
+                {selected.setup.kind === "ready" && localReg?.kind === "login" && "Local desktop SSH login required"}
+                {selected.setup.kind === "ready" && localReg?.kind === "missingHc" && "Remote hc requires install or upgrade"}
+                {selected.setup.kind === "ready" && localReg?.kind === "failed" && localReg.message}
+              </div>
+              {selected.address.kind === "desktop" && selected.setup.kind !== "failed" && <div className="dim-copy">{desktopProgress(selected)}</div>}
+              {selected.setup.kind !== "ready" && localReg?.kind === "failed" && <div className="dim-copy">{localReg.message}</div>}
+            </div>
           </div>
           <div className="host-actions">
             {selected.setup.kind === "confirmInstall" && <button type="button" className="btn btn-primary btn-sm" disabled={busyAction}
@@ -912,20 +1043,29 @@ export function MachinesAndModels({
         </div>}
       </div>}
 
-      <div className="settings-group">
-        {selected.cliHealth.length === 0 && <div className="settings-row">
-          <span className="dim-copy">No CLIs detected yet on {label(selected.id)}. Click Rescan to probe Codex, Antigravity, and Claude Code.</span>
+      <div className={compact ? "settings-group" : "cli-group-list"}>
+        {selected.cliHealth.length === 0 && <div className={compact ? "settings-row" : "settings-group"}>
+          <div className={compact ? undefined : "settings-row"}>
+            <span className="dim-copy">No CLIs detected yet on {label(selected.id)}. Click Rescan to probe Codex, Antigravity, and Claude Code.</span>
+          </div>
         </div>}
         {Array.from(modelGroups(selected, snapshot.cliProfiles, agyByMachine.get(selected.id)!), ([cli, { health, models }]) => {
           const discovered = [...models.values()].filter(entry => entry.discovered);
           const scans = cli === "codex" ? health?.profiles ?? [] : [];
+          const cliKey = `${selected.id}:${cli}`;
+          const expanded = compact || !collapsedClis[cliKey];
           function openEditor(entry: ProfileModel = discovered[0] ?? { model: "", tiers: [], suffixTiers: false }, profiles: CliProfile[] = []) {
             setDraft({ controlInfo, machineId: selected.id, cli, entry, models: discovered, profiles });
           }
-          return <div key={cli}>
+          return <div key={cli} className={compact ? undefined : "settings-group"}>
             <div className="settings-row-head">
               <div className="cli-head-left">
-                <strong>{cliDisplayName(cli)}</strong>
+                {compact ? <strong>{cliDisplayName(cli)}</strong>
+                  : <button type="button" className="cli-collapse-btn" aria-expanded={expanded}
+                      onClick={() => setCollapsedClis(prev => ({ ...prev, [cliKey]: !prev[cliKey] }))}>
+                      <Icon name={expanded ? "chevron-down" : "chevron-right"} size={14} />
+                      <strong>{cliDisplayName(cli)}</strong>
+                    </button>}
                 <span className={health?.versionStatus === "belowBaseline" ? "mono below-baseline" : "mono dim-copy"}>
                   {health?.version ? `v${health.version}` : health ? "not installed" : "Version unknown"}
                 </span>
@@ -958,100 +1098,92 @@ export function MachinesAndModels({
                 </button>
               </div>
             </div>
-            {health?.login === "loggedIn" && models.size === 0 && <div className="settings-row">
-              <span className="dim-copy">No models returned yet. Click Rescan to refresh available {cliDisplayName(cli)} models.</span>
-            </div>}
-            {Array.from(models.values(), entry => {
-              const key = rowKey(selected.id, cli, entry.model, entry.suffixTiers);
-              const on = entry.profiles.length > 0;
-              const busy = rowActions.has(key) || testingAll;
-              const testing = rowActions.get(key) === "test" || (testingAll && on);
-              const tier = primaryTier(entry);
-              const primaryResult = verifications[targetKey(modelTarget(entry, tier))];
-              const previousTier = lastTestedTier.get(key);
-              const verified = primaryResult ?? (previousTier !== undefined ? verifications[targetKey(modelTarget(entry, previousTier))] : undefined);
-              const tierPrefix = primaryResult ? "" : `${previousTier ?? "Default"} · `;
-              return <Fragment key={key}>
-                <div className={on ? "settings-row model-row selected" : "settings-row model-row"}>
-                  <label className="model-row-left" title={entry.model}>
-                    <input type="checkbox" aria-label={entry.model} checked={on} disabled={busy}
-                      onChange={() => void toggleModel(entry)} />
-                    <ModelSpec model={entry.model} />
-                  </label>
-                  {entry.tiers.some(level => level !== null) && <div className="model-tiers" role="group" aria-label={`${entry.model} reasoning tiers`}>
-                    {entry.tiers.map(level => <button key={level ?? ""} type="button" className="model-tier" title={level ?? "Default"} disabled={busy}
-                      aria-pressed={entry.profiles.some(profile => profileTier(entry, profile) === level)}
-                      onClick={() => void toggleModel(entry, level)}>{level ?? "Default"}</button>)}
-                  </div>}
-                  <div className="model-row-right">
-                    {verified && (verified.ok
-                      ? <span className="verify-ok" title={(primaryResult ? tier : previousTier) ?? "Default"}>{tierPrefix}<Icon name="check" size={14} label="Verified" /> {verified.latencyMs}ms</span>
-                      : <span className="verify-fail" title={tierPrefix + (verified.detail ?? "Failed")}>{tierPrefix}<Icon name="close" size={14} label="Verification failed" /> {verified.detail ?? "Failed"}</span>)}
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => openEditor(entry)}>
-                      <Icon name="plus" size={14} />Flags
-                    </button>
-                    <button type="button" className="btn btn-xs" title={formatModelSpecText(null, entry.model, tier)}
-                      disabled={busy || selected.connection !== "online"} onClick={() => void testSingle(entry)}>
-                      {testing ? "Testing..." : primaryResult?.ok ? "Retest" : "Test"}
-                    </button>
+            {expanded && <>
+              {health?.login === "loggedIn" && models.size === 0 && <div className="settings-row">
+                <span className="dim-copy">No models returned yet. Click Rescan to refresh available {cliDisplayName(cli)} models.</span>
+              </div>}
+              {Array.from(models.values(), entry => {
+                const key = rowKey(selected.id, cli, entry.model, entry.suffixTiers);
+                const on = entry.profiles.length > 0;
+                const busy = rowActions.has(key) || testingAll;
+                const testing = rowActions.get(key) === "test" || (testingAll && on);
+                const tier = primaryTier(entry);
+                const primaryResult = verifications[targetKey(modelTarget(entry, tier))];
+                const previousTier = lastTestedTier.get(key);
+                const verified = primaryResult ?? (previousTier !== undefined ? verifications[targetKey(modelTarget(entry, previousTier))] : undefined);
+                const tierPrefix = primaryResult ? "" : `${previousTier ?? "Default"} · `;
+                return <Fragment key={key}>
+                  <div className={on ? "settings-row model-row selected" : "settings-row model-row"}>
+                    <label className="model-row-left" title={entry.model}>
+                      <input type="checkbox" aria-label={entry.model} checked={on} disabled={busy}
+                        onChange={() => void toggleModel(entry)} />
+                      <ModelSpec model={entry.model} />
+                    </label>
+                    {entry.tiers.some(level => level !== null) && <div className="model-tiers" role="group" aria-label={`${entry.model} reasoning tiers`}>
+                      {entry.tiers.map(level => <button key={level ?? ""} type="button" className="model-tier" title={level ?? "Default"} disabled={busy}
+                        aria-pressed={entry.profiles.some(profile => profileTier(entry, profile) === level)}
+                        onClick={() => void toggleModel(entry, level)}>{level ?? "Default"}</button>)}
+                    </div>}
+                    <div className="model-row-right">
+                      {verified && (verified.ok
+                        ? <span className="verify-ok" title={(primaryResult ? tier : previousTier) ?? "Default"}>{tierPrefix}<Icon name="check" size={14} label="Verified" /> {verified.latencyMs}ms</span>
+                        : <span className="verify-fail" title={tierPrefix + (verified.detail ?? "Failed")}>{tierPrefix}<Icon name="close" size={14} label="Verification failed" /> {verified.detail ?? "Failed"}</span>)}
+                      <button type="button" className="btn btn-ghost btn-xs" onClick={() => openEditor(entry)}>
+                        <Icon name="plus" size={14} />Flags
+                      </button>
+                      <button type="button" className="btn btn-xs" title={formatModelSpecText(null, entry.model, tier)}
+                        disabled={busy || selected.connection !== "online"} onClick={() => void testSingle(entry)}>
+                        {testing ? "Testing..." : primaryResult?.ok ? "Retest" : "Test"}
+                      </button>
+                    </div>
                   </div>
-                </div>
-                {groupVariants(entry.variants).map(profiles => {
-                  const levels = profiles.map(profile => profileTier(entry, profile));
-                  const primary = profiles[levels.indexOf(primaryTier(entry, profiles))];
-                  const target = profileTarget(primary, entry.machineId, entry.suffixTiers);
-                  const { flags } = primary.config;
-                  const variantKey = JSON.stringify([key, flags]);
-                  const machineName = label(entry.machineId);
-                  const name = groupLabel(machineName, entry, profiles);
-                  function removeGroup() {
-                    const count = profiles.length;
-                    confirm({
-                      title: count === 1 ? "Remove CLI Profile" : "Remove CLI Profiles",
-                      message: `Remove ${count} CLI Profile${count === 1 ? "" : "s"} for ${entry.model} with ${formatFlags(flags)} on ${machineName}?`,
-                      confirmLabel: "Remove", danger: true,
-                    }, () => removeVariants(variantKey, profiles));
-                  }
-                  function toggle(level: Tier) {
-                    const matches = profiles.filter(profile => profileTier(entry, profile) === level);
-                    if (matches.length === profiles.length) return removeGroup();
-                    if (matches.length) return void removeVariants(variantKey, matches);
-                    void runRowAction(variantKey, "update", async () => {
-                      const existing = await client.call("cliProfile.list", {});
-                      if (client.store.getState().controlInfo !== controlInfo) return;
-                      const input = { cli, machineId: entry.machineId, flags };
-                      const added = variantConfigs(machineName, entry, input, [...levels, level], name).filter(item => item.tier === level);
-                      for (const { config } of profileDiff(existing, [], added).creates) await client.call("cliProfile.create", config);
-                    });
-                  }
-                  return <ProfileVariant key={variantKey} entry={entry} profiles={profiles} label={name}
-                    verified={verifications[targetKey(target)]} busy={rowActions.has(variantKey) || testingAll}
-                    testing={rowActions.get(variantKey) === "test" || testingAll} online={selected.connection === "online"}
-                    onEdit={() => openEditor(entry, profiles)} onToggle={toggle}
-                    onTest={() => void runRowAction(variantKey, "test", () => verifyModel(target, formatProfileName(primary)))}
-                    onRemove={removeGroup} />;
-                })}
-              </Fragment>;
-            })}
-            {health && health.login !== "loggedIn" && <div className="settings-row">
-              <span className="dim-copy">
-                Sign in to auto-discover available {cliDisplayName(cli)} models on this machine.
-                {cliLoginHint?.machineId === selected.id && cliLoginHint.cli === cli && <> Run <code className="mono">{cliLoginHint.cmd}</code> and click Rescan.</>}
-              </span>
-            </div>}
+                  {groupVariants(entry.variants).map(profiles => {
+                    const levels = profiles.map(profile => profileTier(entry, profile));
+                    const primary = profiles[levels.indexOf(primaryTier(entry, profiles))];
+                    const target = profileTarget(primary, entry.machineId, entry.suffixTiers);
+                    const { flags } = primary.config;
+                    const variantKey = JSON.stringify([key, flags]);
+                    const machineName = label(entry.machineId);
+                    const name = groupLabel(machineName, entry, profiles);
+                    function removeGroup() {
+                      const count = profiles.length;
+                      confirm({
+                        title: count === 1 ? "Remove CLI Profile" : "Remove CLI Profiles",
+                        message: `Remove ${count} CLI Profile${count === 1 ? "" : "s"} for ${entry.model} with ${formatFlags(flags)} on ${machineName}?`,
+                        confirmLabel: "Remove", danger: true,
+                      }, () => removeVariants(variantKey, profiles));
+                    }
+                    function toggle(level: Tier) {
+                      const matches = profiles.filter(profile => profileTier(entry, profile) === level);
+                      if (matches.length === profiles.length) return removeGroup();
+                      if (matches.length) return void removeVariants(variantKey, matches);
+                      void runRowAction(variantKey, "update", async () => {
+                        const existing = await client.call("cliProfile.list", {});
+                        if (client.store.getState().controlInfo !== controlInfo) return;
+                        const input = { cli, machineId: entry.machineId, flags };
+                        const added = variantConfigs(machineName, entry, input, [...levels, level], name).filter(item => item.tier === level);
+                        for (const { config } of profileDiff(existing, [], added).creates) await client.call("cliProfile.create", config);
+                      });
+                    }
+                    return <ProfileVariant key={variantKey} entry={entry} profiles={profiles} label={name}
+                      verified={verifications[targetKey(target)]} busy={rowActions.has(variantKey) || testingAll}
+                      testing={rowActions.get(variantKey) === "test" || testingAll} online={selected.connection === "online"}
+                      onEdit={() => openEditor(entry, profiles)} onToggle={toggle}
+                      onTest={() => void runRowAction(variantKey, "test", () => verifyModel(target, formatProfileName(primary)))}
+                      onRemove={removeGroup} />;
+                  })}
+                </Fragment>;
+              })}
+              {health && health.login !== "loggedIn" && <div className="settings-row">
+                <span className="dim-copy">
+                  Sign in to auto-discover available {cliDisplayName(cli)} models on this machine.
+                  {cliLoginHint?.machineId === selected.id && cliLoginHint.cli === cli && <> Run <code className="mono">{cliLoginHint.cmd}</code> and click Rescan.</>}
+                </span>
+              </div>}
+            </>}
           </div>;
         })}
       </div>
-
-      {!compact && <div className="settings-group">
-        <div className="settings-row">
-          <div>
-            <div className="row-title">Skill sync profile</div>
-            <div className="dim-copy">Assign a Machine Profile to sync shared skills onto {label(selected.id)}.</div>
-          </div>
-          <MachineProfilePicker client={client} machine={selected} profiles={snapshot.machineProfiles} />
-        </div>
-      </div>}
     </div>}
 
     {!compact && unboundProfiles.length > 0 && <div>

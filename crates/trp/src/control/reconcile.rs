@@ -119,7 +119,11 @@ async fn scan(state: &Shared, peer: &mut Peer) -> Result<Vec<UnknownTerminal>> {
     }
     let mut found = Vec::new();
     for (address, row) in &by_address {
-        if known.contains(*address) {
+        if known.contains(*address)
+            || row["labels"]["troupe-rewind"]
+                .as_str()
+                .is_some_and(|short| s.rewinds.contains(short))
+        {
             continue;
         }
         let (route, _) = address.split_once('/').unwrap_or(("", address));

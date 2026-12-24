@@ -270,7 +270,13 @@ trait ApiSink {
         );
         self.method::<ById<I>, T>(&format!("{group}.get"), "Read one resource by ID.");
         self.method::<Empty, Vec<T>>(&format!("{group}.list"), "List all resources of this kind.");
-        self.method::<Update<I, Edit>, T>(&format!("{group}.update"), "Replace editable fields. Ownership and runtime state are controlled by the control plane.");
+        let method = format!("{group}.update");
+        let summary = "Replace editable fields. Ownership and runtime state are controlled by the control plane.";
+        if matches!(group, "project" | "manager" | "team") {
+            self.method::<crate::repo_config::RepoConfigUpdate<I, Edit>, T>(&method, summary);
+        } else {
+            self.method::<Update<I, Edit>, T>(&method, summary);
+        }
         self.method::<Delete, ()>(&format!("{group}.delete"), removal);
     }
 }
@@ -338,7 +344,7 @@ impl ApiSink for ValidatorRegistry {
 }
 
 fn register(api: &mut impl ApiSink) {
-    api.resource::<ProjectId, Project, ProjectConfig, ProjectConfig, ById<ProjectId>>(
+    api.resource::<ProjectId, Project, NewProject, ProjectConfig, ById<ProjectId>>(
         "project",
         "Remove a Project, its archived Sessions, Managers, private Teams and managed caches. Reject unarchived Sessions.",
     );
@@ -378,13 +384,37 @@ fn register(api: &mut impl ApiSink) {
         "projectBoard.refresh",
         "Refresh the Project's hosting metrics on its primary Machine.",
     );
+    api.method::<crate::repo_config::DecideCommandApproval, Project>(
+        "project.decideCommandApproval",
+        "Approve or reject the current repository command fingerprint locally and return the updated Project.",
+    );
+    api.method::<crate::repo_config::ReloadRepoConfig, Project>(
+        "project.reloadRepoConfig",
+        "Reload .troupe configuration from the Project's primary Machine.",
+    );
+    api.method::<crate::repo_config::RepoConfigTarget, Project>(
+        "project.attachRepoConfig",
+        "Bind an existing .troupe/ to a local Project, retaining its local name and integration branch.",
+    );
+    api.method::<crate::repo_config::RepoConfigTarget, Project>(
+        "project.detachRepoConfig",
+        "Keep a local copy of the current Project configuration without modifying .troupe/.",
+    );
+    api.method::<crate::repo_config::InitRepoConfig, Project>(
+        "project.initRepoConfig",
+        "Initialize portable .troupe configuration from a local Project.",
+    );
+    api.method::<crate::repo_config::ResolveRepoRole, Project>(
+        "project.resolveRepoRole",
+        "Resolve a repository Role against the local global Role library.",
+    );
     api.method::<UpdateIntegrationBranch, ProjectBoardState>(
         "project.updateIntegrationBranch",
         "Set the integration branch at the expected Project board revision.",
     );
     api.method::<UpdateProjectTeam, ProjectBoardState>(
         "project.updateTeam",
-        "Update a Manager's Team, creating a Project-owned copy of a shared Team.",
+        "Update the roster of a Manager's Project-owned Team.",
     );
     api.method::<ExportBoardTemplate, BoardTemplate>(
         "projectBoard.exportTemplate",
@@ -428,7 +458,7 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<ListDirectoriesParams, DirectoryListResult>(
         "project.listDirectories",
-        "List up to 200 visible subdirectories on a Machine, starting at its home directory by default.",
+        "List up to 2000 visible subdirectories on a Machine, starting at its home directory by default. An optional query filters names by case-insensitive substring before the limit is applied.",
     );
     api.method::<CreateDirectoryParams, DirectoryEntry>(
         "project.createDirectory",
@@ -468,7 +498,7 @@ fn register(api: &mut impl ApiSink) {
     );
     api.resource::<TeamId, Team, NewTeam, TeamConfig, ById<TeamId>>(
         "team",
-        "Remove this template. Existing frozen Worktrees keep their copy.",
+        "Remove this Project-owned Team. Existing frozen Worktrees keep their copy.",
     );
     api.resource::<RoleId, Role, RoleConfig, RoleConfig, ById<RoleId>>(
         "role",
@@ -478,30 +508,6 @@ fn register(api: &mut impl ApiSink) {
     api.resource::<SkillPackId, SkillPack, SkillPackConfig, SkillPackConfig, ById<SkillPackId>>(
         "skillPack",
         "Remove this template. Existing frozen Worktrees keep their copy.",
-    );
-    api.resource::<OrgRegistryId, OrgRegistry, OrgRegistryConfig, OrgRegistryConfig, ById<OrgRegistryId>>(
-        "orgRegistry",
-        "Remove the organization registry and its local cache. Imported Teams and Roles keep their local copies.",
-    );
-    api.method::<ById<OrgRegistryId>, OrgRegistry>(
-        "orgRegistry.sync",
-        "Fetch the tracked branch and record the available commit while retaining the locked templates.",
-    );
-    api.method::<PinOrgRegistry, OrgRegistry>(
-        "orgRegistry.pin",
-        "Lock a validated organization registry commit and use its templates and documents.",
-    );
-    api.method::<OrgImportTeam, OrgImportResult>(
-        "orgRegistry.importTeam",
-        "Create a local Team from a locked template with explicit Role, model and Skill bindings.",
-    );
-    api.method::<OrgPreviewPublish, OrgPublishPreview>(
-        "orgRegistry.previewPublish",
-        "Preview the portable template, file changes, publish findings and hosting tool status.",
-    );
-    api.method::<OrgPublishTeam, OrgPublishResult>(
-        "orgRegistry.publishTeam",
-        "Validate and push the template on a feature branch for review.",
     );
     api.resource::<MachineProfileId, MachineProfile, MachineProfileConfig, MachineProfileConfig, ById<MachineProfileId>>("machineProfile", "Remove this template. Existing frozen Worktrees keep their copy.");
     api.resource::<PluginId, Plugin, PluginConfig, PluginConfig, RemoveRegistration<PluginId>>(
@@ -590,7 +596,7 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<ExplorerSession, ExplorerRoots>(
         "explorer.roots",
-        "List the Project and agent git worktree roots available to this Session.",
+        "List the Project, Session and agent git worktree roots available to this Session.",
     );
     api.method::<ExplorerList, ExplorerListResult>(
         "explorer.list",
@@ -602,7 +608,11 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<ExplorerReadFile, ExplorerFileContent>(
         "explorer.readFile",
-        "Read a bounded UTF-8 preview of a file relative to a Session root.",
+        "Read a bounded UTF-8 or raster image preview of a file relative to a Session root.",
+    );
+    api.method::<ExplorerResolvePath, ExplorerResolvedPath>(
+        "explorer.resolvePath",
+        "Resolve an absolute, file URI or relative path within a Session's Explorer roots or archive.",
     );
     api.method::<ConversationQueueUpdate, ()>(
         "conversation.queueUpdate",
@@ -627,6 +637,10 @@ fn register(api: &mut impl ApiSink) {
     api.method::<ConversationSend, ()>(
         "conversation.send",
         "Send text and attachments to the Manager or enqueue them when a reply or queue is pending.",
+    );
+    api.method::<ConversationEditAndResend, ConversationEntry>(
+        "conversation.editAndResend",
+        "Rewind the Manager to before a user entry, discard the suffix and queue, and return the replacement entry. Retain only attachments from the original entry.",
     );
     api.method::<ById<SessionId>, Session>(
         "session.resume",
@@ -709,9 +723,8 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<ResolveTeamRole, String>(
         "team.resolveRole",
-        "Compose the Role, Team override and Project rules for one member.",
+        "Compose the global Role, Project rules and Project Role rules for one member.",
     );
-    api.method::<CloneTeam, Team>("team.copy", "Create a Project-owned copy of a global Team.");
     api.method::<Install, Machine>(
         "machine.install",
         "Install or upgrade the selected tools after confirmation.",
@@ -742,11 +755,43 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<SkillSource, SkillPackPreview>(
         "skillPack.preview",
-        "Fetch a source without saving it and list its Skills with conflicts, so the user can choose before skillPack.create.",
+        "Fetch a source without saving it and list its Skills with conflicts and security audit metadata, so the user can choose before skillPack.create.",
+    );
+    api.method::<PreviewPackUpdate, SkillPackUpdatePreview>(
+        "skillPack.previewUpdate",
+        "Compare a Skill Pack's pinned commit against a cached target commit without writing or fetching, returning Skill diffs, script and executable changes, impacted Machine Profiles and Teams, and new conflicts.",
     );
     api.method::<PinPack, SkillPack>(
         "skillPack.pin",
         "Accept a specific revision of a Skill Pack.",
+    );
+    api.method::<StartSkillPackImport, SkillPackImport>(
+        "skillPack.startImport",
+        "Start a non-blocking background Skill Pack import and return its in-memory job immediately.",
+    );
+    api.method::<CancelSkillPackImport, ()>(
+        "skillPack.cancelImport",
+        "Cancel an in-progress Skill Pack import or dismiss a failed import job.",
+    );
+    api.method::<CheckPackUpdates, SkillPack>(
+        "skillPack.checkUpdates",
+        "Fetch upstream updates for a single Skill Pack, refresh cached metadata, and return the updated Skill Pack.",
+    );
+    api.method::<EffectiveSkillsParams, EffectiveSkillsResult>(
+        "skills.effective",
+        "Inspect effective Skills across Troupe Packs, user global directories, optional Project repositories, and built-in guides for a Machine, CLI, and optional Role or Session.",
+    );
+    api.method::<InspectSkillConflicts, SkillConflictInspectResult>(
+        "skillConflict.inspect",
+        "Inspect colliding local CLI Skill directories on an online Machine and compute line-level SKILL.md diffs against pinned Pack revisions.",
+    );
+    api.method::<ResolveSkillConflicts, SkillConflictResolveResult>(
+        "skillConflict.resolve",
+        "Safely resolve Machine Skill conflicts via syncGlobal, troupeOnly, keepLocal, or removeFromProfile with reversible backups and immediate re-sync.",
+    );
+    api.method::<RestoreSkillConflictBackup, SkillConflictRestoreResult>(
+        "skillConflict.restoreBackup",
+        "Atomically pre-check and restore a reversible Skill conflict backup on a Machine, clearing conflict overrides and re-syncing.",
     );
     api.method::<AccessPlugin, PluginCheck>(
         "plugin.check",
@@ -800,14 +845,10 @@ fn register(api: &mut impl ApiSink) {
             "team.update",
             "role.create",
             "role.update",
-            "team.copy",
             "team.resolveRole",
             "manager.create",
             "manager.update",
-            "orgRegistry.previewPublish",
-            "orgRegistry.publishTeam",
             "config.import",
-            "orgRegistry.importTeam",
         ],
     );
     api.error::<CrossMachineDenied>(
@@ -842,7 +883,6 @@ fn register(api: &mut impl ApiSink) {
             "skillPack.update",
             "skillPack.pin",
             "config.import",
-            "orgRegistry.importTeam",
         ],
     );
     api.error::<DeliveryRejected>(
@@ -857,12 +897,26 @@ fn register(api: &mut impl ApiSink) {
         "The Plugin environment name is forbidden.",
         &["plugin.create", "plugin.update"],
     );
+    api.error::<DuplicateSkillPackSource>(
+        "duplicateSkillPackSource",
+        1007,
+        "A Skill Pack with this source already exists or is currently being imported.",
+        &[
+            "skillPack.startImport",
+            "skillPack.create",
+            "skillPack.update",
+        ],
+    );
 
     api.error::<RevisionConflict>(
         "revisionConflict",
         1008,
-        RevisionConflict::MESSAGE,
+        "The Project board revision or repository configuration has changed.",
         &[
+            "project.update",
+            "team.update",
+            "manager.update",
+            "project.decideCommandApproval",
             "project.updateIntegrationBranch",
             "project.updateTeam",
             "projectBoard.upsertWidget",
@@ -873,13 +927,6 @@ fn register(api: &mut impl ApiSink) {
             "projectBoard.setLayout",
             "projectBoard.setPinned",
         ],
-    );
-
-    api.error::<PublishBlocked>(
-        "publishBlocked",
-        1007,
-        "The template contains credentials, unresolved paths or another publication blocker.",
-        &["orgRegistry.publishTeam"],
     );
 }
 
@@ -907,6 +954,8 @@ fn validators() -> HashMap<String, ResultValidator> {
 
 fn content() -> Value {
     let mut api = catalog();
+    api.schemas
+        .subschema_for::<crate::repo_config::RepoProjectConfig>();
     let event = api.schemas.subschema_for::<EventRecord>();
     let upgrade = AnnounceUpgrade::json_schema(&mut api.schemas)
         .into_object()
@@ -959,15 +1008,121 @@ mod tests {
     }
 
     #[test]
-    fn local_and_portable_teams_allow_on_demand_roles() {
+    fn teams_allow_on_demand_roles() {
         let schemas = &document()["components"]["schemas"];
-        for role in ["TeamRole", "PortableTeamRole"] {
+        assert_eq!(
+            schemas["TeamRole"]["properties"]["count"]["minimum"].as_f64(),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn repo_manifest_and_update_guards_are_in_the_contract() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        let create = &schemas["NewProject"];
+        assert_eq!(create["properties"]["useRepoConfig"]["default"], true);
+        assert!(
+            schemas["ProjectConfig"]["properties"]
+                .get("useRepoConfig")
+                .is_none()
+        );
+        assert_eq!(
+            schemas["RepoConfigTarget"]["required"],
+            json!(["projectId"])
+        );
+        for method in ["project.attachRepoConfig", "project.detachRepoConfig"] {
+            let request = doc["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == method)
+                .unwrap();
             assert_eq!(
-                schemas[role]["properties"]["count"]["minimum"].as_f64(),
-                Some(0.0),
-                "{role}"
+                request["params"][0]["schema"]["$ref"],
+                "#/components/schemas/RepoConfigTarget"
+            );
+            assert_eq!(
+                request["result"]["schema"]["$ref"],
+                "#/components/schemas/Project"
             );
         }
+        let manifest = &schemas["RepoProjectConfig"];
+        assert_eq!(manifest["required"], json!(["roles", "schemaVersion"]));
+        let version = &manifest["properties"]["schemaVersion"];
+        for bound in ["minimum", "maximum"] {
+            assert_eq!(version[bound].as_f64(), Some(1.0));
+        }
+        let role = &schemas["RepoRole"];
+        assert_eq!(role["required"], json!(["role", "writesCode"]));
+        assert_eq!(role["properties"]["count"]["default"], 0);
+        assert_eq!(
+            role["properties"]["role"]["pattern"],
+            "^[a-z0-9][a-z0-9_-]{0,63}$"
+        );
+        assert_eq!(schemas["RepoSkillRef"]["additionalProperties"], false);
+        for name in ["project.update", "team.update", "manager.update"] {
+            let method = doc["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap();
+            let reference = method["params"][0]["schema"]["$ref"].as_str().unwrap();
+            let input = doc.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+            assert_eq!(input["required"], json!(["config", "id"]));
+            assert!(
+                input["properties"]
+                    .get("expectedRepoConfigFingerprint")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn project_command_approval_contract_exposes_decisions_and_defaults() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["Project"]["properties"]["commandApprovals"]["default"],
+            json!([])
+        );
+        assert_eq!(
+            schemas["ProjectCommandKind"]["enum"],
+            json!(["prepare", "cleanup"])
+        );
+        assert_eq!(
+            schemas["ProjectCommandStatus"]["enum"],
+            json!(["pending", "approved", "rejected"])
+        );
+        assert_eq!(
+            schemas["ProjectCommandApproval"]["required"],
+            json!([
+                "commandPreview",
+                "fingerprint",
+                "kind",
+                "status",
+                "updatedAt"
+            ])
+        );
+        let method = doc["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "project.decideCommandApproval")
+            .unwrap();
+        assert_eq!(
+            method["params"][0]["schema"]["$ref"],
+            "#/components/schemas/DecideCommandApproval"
+        );
+        assert_eq!(
+            schemas["DecideCommandApproval"]["required"],
+            json!(["approve", "fingerprint", "kind", "projectId"])
+        );
+        assert_eq!(
+            method["result"]["schema"]["$ref"],
+            "#/components/schemas/Project"
+        );
     }
 
     #[test]
@@ -984,12 +1139,16 @@ mod tests {
                 Some(reference) => doc.pointer(reference.strip_prefix('#').unwrap()).unwrap(),
                 None => input,
             };
-            if schema["properties"].get("expectedRevision").is_some() {
+            if schema["properties"].get("expectedRevision").is_some()
+                || schema["properties"]
+                    .get("expectedRepoConfigFingerprint")
+                    .is_some()
+            {
                 assert!(
                     method["errors"]
                         .as_array()
                         .is_some_and(|errors| errors.contains(&conflict)),
-                    "{} accepts expectedRevision and must declare revisionConflict (1008)",
+                    "{} accepts a revision or fingerprint and must declare revisionConflict (1008)",
                     method["name"],
                 );
             }
@@ -1058,10 +1217,16 @@ mod tests {
             (
                 "explorer.roots",
                 json!({
-                    "roots": [{
-                        "id": "project", "label": "Troupe", "kind": "project", "path": "/project",
-                        "machineId": "machine:worker", "branch": "main", "available": true
-                    }],
+                    "roots": [
+                        {
+                            "id": "project", "label": "Troupe", "kind": "project", "path": "/project",
+                            "machineId": "machine:worker", "branch": "main", "available": true
+                        },
+                        {
+                            "id": "session", "label": "Session", "kind": "session", "path": "/runs/s1",
+                            "machineId": "machine:worker", "branch": null, "available": true
+                        }
+                    ],
                     "defaultRootId": "project"
                 }),
                 "/roots/0/available",
@@ -1094,6 +1259,70 @@ mod tests {
                 }),
                 "/content",
             ),
+            (
+                "explorer.readFile",
+                json!({
+                    "rootId": "session", "path": "shot.png", "sizeBytes": 8,
+                    "binary": true, "truncated": false, "content": "",
+                    "imageMime": "image/png", "imageBase64": "iVBORw0KGgo="
+                }),
+                "/binary",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "file", "rootId": "session", "path": "delivery.md",
+                    "displayPath": "/runs/s1/delivery.md", "machineId": "machine:worker"
+                }),
+                "/rootId",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "directory", "rootId": "project", "path": "src",
+                    "displayPath": "/project/src", "machineId": null
+                }),
+                "/displayPath",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "archiveFile", "fileId": "file-0", "path": "/runs/s1/delivery.md",
+                    "sizeBytes": 128
+                }),
+                "/fileId",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "archivedUnavailable", "path": "/runs/s1/draft.md",
+                    "reason": "This item was removed when the session was archived."
+                }),
+                "/reason",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "offline", "rootId": "agent:rd", "path": "src/main.rs",
+                    "displayPath": "/worktrees/rd/src/main.rs", "machineId": "machine:worker"
+                }),
+                "/rootId",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "missing", "rootId": null, "path": "absent.md",
+                    "displayPath": "absent.md"
+                }),
+                "/displayPath",
+            ),
+            (
+                "explorer.resolvePath",
+                json!({
+                    "status": "outsideRoots", "path": "/etc/passwd"
+                }),
+                "/path",
+            ),
         ] {
             validate_result(method, &result).unwrap();
             *result.pointer_mut(required_field).unwrap() = Value::Null;
@@ -1123,7 +1352,39 @@ mod tests {
                 "skillPack.preview",
                 &json!({
                     "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "skills": [{"name": "review", "path": "skills/review", "enabled": false, "conflict": null}]
+                    "skills": [{
+                        "name": "review",
+                        "description": "Review changes",
+                        "path": "skills/review",
+                        "enabled": false,
+                        "conflict": null,
+                        "manualOnly": false,
+                        "fileCount": 2,
+                        "totalBytes": 128,
+                        "scriptPaths": ["scripts/check.sh"],
+                        "executablePaths": ["scripts/check.sh"],
+                        "externalRefs": []
+                    }]
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_result(
+                "skillPack.previewUpdate",
+                &json!({
+                    "packId": "skill-pack:one",
+                    "currentCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "targetCommit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "added": [],
+                    "modified": [],
+                    "removed": [],
+                    "unchangedCount": 1,
+                    "newScripts": [],
+                    "newExecutables": [],
+                    "impactedProfiles": [],
+                    "impactedTeams": [],
+                    "conflicts": []
                 })
             )
             .is_ok()
@@ -1246,6 +1507,37 @@ mod tests {
         assert!(
             missing_truncated.contains("truncated"),
             "{missing_truncated}"
+        );
+
+        assert!(
+            validate_result(
+                "skills.effective",
+                &json!({
+                    "machineId": "machine:worker",
+                    "cli": "codex",
+                    "frozen": false,
+                    "cachedAt": "2026-01-01T00:00:00Z",
+                    "items": [],
+                    "codexIndex": {
+                        "budgetChars": 12000,
+                        "usedChars": 0,
+                        "autoCount": 0,
+                        "manualCount": 0,
+                        "truncatedCount": 0,
+                        "previewText": ""
+                    }
+                })
+            )
+            .is_ok()
+        );
+        let missing_cached_at = validate_result(
+            "skills.effective",
+            &json!({"machineId": "machine:worker", "cli": "claude", "frozen": false, "items": []}),
+        )
+        .unwrap_err();
+        assert!(
+            missing_cached_at.contains("cachedAt"),
+            "{missing_cached_at}"
         );
 
         let unknown = validate_result("no.suchMethod", &Value::Null).unwrap_err();

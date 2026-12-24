@@ -6,11 +6,12 @@ import { parseBoardRev, type BoardSessionDetail, type BoardSummaryRecord } from 
 import { boardEventMeta, eventBadgeClass } from "./chat-exec-card";
 import type { ControlClient } from "./control-client";
 import type {
-  ArchiveRecord, ConversationEntry, Manager, Project, Session, Snapshot, Worktree,
+  ArchiveRecord, ConversationEntry, Project, Session, Snapshot, Worktree,
 } from "./generated/contract";
 import { PcbCircuit } from "./pcb-circuit";
 import { isSessionFrozen } from "./tree-context-menu";
-import { resolveSessionTeam, type BrowserSplitTarget } from "./workspace-sidebar";
+import { resolveSessionTeam } from "./project-sessions";
+import type { BrowserSplitTarget } from "./workspace-sidebar";
 
 export type BoardRoleTarget =
   | { kind: "instance"; paneId: string }
@@ -23,7 +24,6 @@ export interface TaskBoardViewProps {
   client: ControlClient;
   snapshot: Snapshot;
   session: Session;
-  manager?: Manager;
   project?: Project;
   worktree?: Worktree;
   archive?: ArchiveRecord;
@@ -31,9 +31,6 @@ export interface TaskBoardViewProps {
   summary?: BoardSummaryRecord;
   detail?: BoardSessionDetail;
   canSendPrompt: boolean;
-  draftTeamBusy?: boolean;
-  draftTeamError?: string;
-  onChangeDraftTeam(teamId: string): void;
   onOpenChat(): void;
   onOpenArchive(): void;
   onOpenRole(target: BoardRoleTarget): void;
@@ -63,7 +60,7 @@ export function TaskBoardView(props: TaskBoardViewProps) {
 }
 
 function SessionBoard(props: TaskBoardViewProps & { pruned: boolean }) {
-  const { session, snapshot, manager, worktree, archive, detail, summary, pruned, onLoadOlderEvents } = props;
+  const { session, snapshot, worktree, archive, detail, summary, pruned, onLoadOlderEvents } = props;
   const [replay, setReplay] = useState<Replay | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<GroupSelection | null>(null);
   const draft = session.phase === "draft" && !session.worktreeId;
@@ -125,24 +122,12 @@ function SessionBoard(props: TaskBoardViewProps & { pruned: boolean }) {
       <button type="button" className="btn btn-ghost btn-xs" onClick={props.onOpenArchive}>Open archive</button>
     </div>}
     <div className="board-top">
-      <div className="board-top-head">
-        <div className="board-top-left">
-          <span className={replay ? "badge badge-violet" : draft || archived ? "badge" : "badge badge-green"}>
-            {draft ? "Draft preview" : replay ? `REPLAY · #${rev}/${through}` : `${archived ? "Archived" : "LIVE"} · rev #${head}`}
-          </span>
-          <strong className="board-top-title">{title}</strong>
-        </div>
-        {draft && manager && <div className="board-top-right">
-          <label className="board-team-picker">Team
-            <select className="input" aria-label="Board draft team" value={resolvedTeam.effectiveTeamId}
-              disabled={props.draftTeamBusy} onChange={e => props.onChangeDraftTeam(e.currentTarget.value)}>
-              {resolvedTeam.isMissing && <option value={resolvedTeam.effectiveTeamId}>Deleted Team ({resolvedTeam.effectiveTeamId})</option>}
-              {snapshot.teams.filter(t => !t.projectId || t.projectId === manager.projectId).map(t => <option key={t.id} value={t.id}>{t.config.name}</option>)}
-            </select>
-          </label>
-        </div>}
+      <div className="board-top-left">
+        <span className={replay ? "badge badge-violet" : draft || archived ? "badge" : "badge badge-green"}>
+          {draft ? "Draft preview" : replay ? `REPLAY · #${rev}/${through}` : `${archived ? "Archived" : "LIVE"} · rev #${head}`}
+        </span>
+        <strong className="board-top-title">{title}</strong>
       </div>
-      {props.draftTeamError && <p role="alert" className="inline-alert">{props.draftTeamError}</p>}
       {missingPages ? <div role="status" className="board-empty-note">Loading session history for replay…</div> :
         <PcbCircuit roles={roles} signals={draft ? [] : signals} managerId={session.managerId} draft={draft}
           frozen={!!replay || session.phase === "draft" || isSessionFrozen(session, worktree)}

@@ -8,7 +8,7 @@ import { ControlClient } from "../src/control-client";
 import type { Project, ProjectBoardState } from "../src/generated/contract";
 import { ProjectHome } from "../src/project-home";
 import { FakeControl, FakeRpcError } from "./fake-control";
-import { button, click } from "./org-dom";
+import { button, click } from "./dom";
 
 async function mount(t: TestContext, route: "home" | "session") {
   const control = new FakeControl();
@@ -53,16 +53,20 @@ async function mount(t: TestContext, route: "home" | "session") {
   };
 }
 
-test("Project approvals keep an existing task error visible without adding a success or undo entry", async t => {
+test("Project approvals keep an existing task error visible without adding a success or saved pill entry", async t => {
   const { host, decide, successes } = await mount(t, "home");
-  const undo = host.querySelector(".home-undo")!.textContent;
-  await click(button(host, "+ New Widget Task"));
+  assert.equal(host.querySelector(".home-undo"), null);
+  const pill = host.querySelector(".home-save-pill")!.textContent;
+  await click(host.querySelector<HTMLButtonElement>('button[aria-label="More widget actions"]')!);
+  const taskItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(el => el.textContent === "New Widget Task");
+  assert.ok(taskItem);
+  await click(taskItem);
   assert.match(host.querySelector('[role="alert"]')!.textContent!, /Task unavailable/);
   await decide("first", "Approve & Run");
   assert.equal(host.querySelector('[aria-label="first"]'), null);
   assert.ok(host.querySelector('[role="alert"]'));
   assert.deepEqual(successes(), []);
-  assert.equal(host.querySelector(".home-undo")!.textContent, undo);
+  assert.equal(host.querySelector(".home-save-pill")!.textContent, pill);
 });
 
 for (const route of ["home", "session"] as const) {

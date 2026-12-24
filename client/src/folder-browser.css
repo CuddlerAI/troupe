@@ -80,6 +80,13 @@ dialog.folder-browser-dialog {
 .folder-entry-name { flex: 1; color: var(--foreground); }
 .folder-list .badge { max-width: 48%; display: block; }
 .folder-list .folder-git { background: var(--green-soft); color: var(--green-foreground); }
+.folder-limit button {
+  color: var(--muted-foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+.folder-limit button:hover { color: var(--foreground); }
 .folder-browser-dialog .modal-foot .btn-ghost { margin-right: auto; }
 .folder-browser-dialog .modal-foot .btn-primary { max-width: 55%; }
 @media (max-width: 520px) {

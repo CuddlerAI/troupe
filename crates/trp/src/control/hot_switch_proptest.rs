@@ -135,6 +135,7 @@ fn proptest_role_order_returns_exact_matching_role_slice() {
                 });
             }
             let team = FrozenTeam {
+                project_rules: None,
                 team: Team {
                     id: TeamId("team:1".into()),
                     project_id: None,
@@ -927,6 +928,7 @@ fn proptest_observe_preserves_launch_hot_switch_agy_and_manual_invariants() {
                 name: "w1".into(),
                 primary_machine_id: MachineId("machine:m".into()),
                 frozen_team: FrozenTeam {
+                    project_rules: None,
                     team: Team {
                         id: TeamId("team:1".into()),
                         project_id: None,
@@ -1484,6 +1486,7 @@ fn seed_agy_screen_state(
         name: "w1".into(),
         primary_machine_id: MachineId("machine:m".into()),
         frozen_team: FrozenTeam {
+            project_rules: None,
             team: Team {
                 id: TeamId("team:1".into()),
                 project_id: None,

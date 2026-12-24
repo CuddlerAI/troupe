@@ -26,11 +26,11 @@ async function history(t: TestContext, managerText = " Talk **about** this. ") {
     const onQuote = enabled ? (value: ConversationQuote) => { quotes.push(value); } : undefined;
     return <div data-quote-session={sessionId}>
       <section ref={scroll} className="conversation-scroll">
-        <FlowMessage entryId={quoted.entryId} sessionId={sessionId} client={client} onQuote={onQuote}
+        <FlowMessage entryId={quoted.entryId} sessionId={sessionId} client={client} createdAt="2025-12-08T19:55:00"
           content={{ kind: "manager", text: managerText, options: [] }} />
-        <FlowMessage entryId="user" sessionId={sessionId} client={client} onQuote={onQuote}
+        <FlowMessage entryId="user" sessionId={sessionId} client={client} createdAt="2025-12-08T19:55:00"
           content={{ kind: "user", text: "Reply text", quote: quoted }} />
-        <FlowMessage entryId="report" sessionId={sessionId} client={client} onQuote={onQuote}
+        <FlowMessage entryId="report" sessionId={sessionId} client={client} createdAt="2025-12-08T19:55:00"
           content={{ kind: "roleReport", paneId: "RD", text: "Result", fileIds: [] }} />
         <SelectionQuote scroll={scroll} onQuote={onQuote} />
       </section>
@@ -46,7 +46,7 @@ async function history(t: TestContext, managerText = " Talk **about** this. ") {
   return { host, render, entries, scroll, popup, quotes, removals: () => removals };
 }
 
-test("message actions copy source text with temporary feedback, reply under the correct author and honor read-only state", async t => {
+test("message actions show local time and icon-only Copy with temporary feedback and no Reply", async t => {
   const { entries, render, quotes } = await history(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const copied = t.mock.method(window.navigator.clipboard, "writeText", async () => {});
@@ -59,13 +59,16 @@ test("message actions copy source text with temporary feedback, reply under the 
   assert.ok(button(entries[0], "Copy"));
   for (const entry of entries) {
     await act(async () => entry.focus());
-    await press(entry, "Reply");
+    const time = entry.querySelector("time");
+    assert.ok(time, "Show the local send time on User, Manager and Role messages");
+    assert.equal(time.textContent, "Dec 8, 7:55 PM");
+    assert.match(time.title, /2025/);
+    assert.ok(button(entry, "Copy").querySelector("svg"));
+    assert.equal(entry.querySelector(".message-actions [role=tooltip]")?.textContent, "Copy");
+    assert.equal(entry.querySelectorAll(".message-actions button").length, 1);
+    assert.equal(entry.querySelector('[aria-label="Reply"]'), null);
   }
-  assert.deepEqual(quotes, [
-    { entryId: quoted.entryId, author: "Manager", excerpt: "Talk **about** this." },
-    { entryId: "user", author: "User", excerpt: "Reply text" },
-    { entryId: "report", author: "RD", excerpt: "Result" },
-  ]);
+  assert.deepEqual(quotes, []);
   await render(false);
   await act(async () => entries[0].dispatchEvent(new window.MouseEvent("mouseover", { bubbles: true })));
   assert.ok(button(entries[0], "Copy"));
@@ -75,7 +78,7 @@ test("message actions copy source text with temporary feedback, reply under the 
   assert.ok(button(entries[0], "Copy failed"));
 });
 
-test("replying to an attachment-only message uses filenames and focuses the Session composer without overwriting text", async t => {
+test("copying an attachment-only message uses filenames without modifying the Session draft", async t => {
   const scenario = sessionScenario();
   scenario.update({ name: "Quotes" });
   const file = (name: string) => ({ id: name, name, kind: "file" as const, mimeType: "text/plain", remotePath: "/" + name, sizeBytes: 3 });
@@ -88,11 +91,10 @@ test("replying to an attachment-only message uses filenames and focuses the Sess
   const copied = t.mock.method(window.navigator.clipboard, "writeText", async () => {});
   await press(entry, "Copy");
   assert.deepEqual(copied.mock.calls[0].arguments, ["a.txt\nb.txt"]);
-  await press(entry, "Reply");
+  assert.ok(entry.querySelector("time"));
   const draft = unsentMessages.getState()[sessionId];
   assert.equal(draft.text, "Keep this draft");
-  assert.deepEqual(draft.quote, { entryId: "files", author: "User", excerpt: "a.txt\nb.txt" });
-  assert.equal(document.activeElement, view.querySelector("[data-manager-input]"));
+  assert.equal(draft.quote, undefined);
   await act(async () => scenario.update({ phase: "archived" }));
   await act(async () => entry.focus());
   assert.ok(entry.querySelector(".message-actions"));
@@ -257,11 +259,14 @@ test("selection ownership follows the actual characters across paragraphs, toolb
     await act(async () => popup()!.click());
     assert.deepEqual(quotes.at(-1), { entryId: quoted.entryId, author: "Manager", excerpt: "First paragraph." });
   }
-  await select(user, copy, 0);
+  const time = entries[1].querySelector("time")!;
+  await select(user, time, 0);
   assert.ok(popup());
   await act(async () => popup()!.click());
   assert.deepEqual(quotes.at(-1), { entryId: "user", author: "User", excerpt: "Reply text" });
-  await select(user, copy.firstChild!, 1);
+  await select(user, time.firstChild!, 1);
+  assert.equal(popup(), null);
+  await select(user, copy.querySelector("[role=tooltip]")!.firstChild!, 1);
   assert.equal(popup(), null);
   await select(first, toolbar.firstChild!, 1);
   assert.equal(popup(), null);
@@ -341,4 +346,119 @@ test("a triple-click ending at the toolbar anchors Quote to the last selected te
   assertPosition(popup(), 116, 140);
   await act(async () => popup()!.click());
   assert.deepEqual(quotes.at(-1), { entryId: quoted.entryId, author: "Manager", excerpt: "Selected text" });
+});
+
+test("selection across inline file links and Role mentions remains quotable while toolbar controls stay excluded", async t => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const client = new ControlClient(new FakeControl().open, "quotes-inline");
+  const quotes: ConversationQuote[] = [];
+  const pane = {
+    id: "pane:rd",
+    shortId: "rd",
+    sessionId,
+    worktreeId: "wt:demo",
+    machineId: "machine:primary",
+    name: "rd-1",
+    role: { roleId: "role:rd", agent: "rd-1" },
+    automaticModel: false,
+    handoffHistory: [],
+    state: { kind: "known" as const, activity: { kind: "idle" as const } },
+  };
+  function View() {
+    const scroll = useRef<HTMLElement>(null);
+    return <section ref={scroll} className="conversation-scroll">
+      <FlowMessage
+        entryId="entry:inline"
+        sessionId={sessionId}
+        client={client}
+        panes={[pane]}
+        onOpenPane={() => {}}
+        onOpenFileLink={() => {}}
+        content={{ kind: "manager", text: "Check [delivery-phase1.md](delivery-phase1.md) with @rd-1 now.\n\n```ts\nconst ok = true;\n```", options: [] }}
+      />
+      <SelectionQuote scroll={scroll} onQuote={quote => quotes.push(quote)} />
+    </section>;
+  }
+  await act(async () => root.render(<View />));
+  t.after(() => act(() => { root.unmount(); host.remove(); document.getSelection()?.removeAllRanges(); }));
+  const scroll = host.querySelector<HTMLElement>(".conversation-scroll")!;
+  t.mock.method(scroll, "getBoundingClientRect", () => rect(0, 0, 400, 300));
+  t.mock.method(window.Range.prototype, "getBoundingClientRect", () => rect(60, 80, 120, 18));
+  const p = host.querySelector("[data-quote-text] p")!;
+  const first = p.firstChild as Text;
+  const last = p.lastChild as Text;
+  await extendSelection(first, 0, last, last.length);
+  const popup = document.querySelector<HTMLButtonElement>(".selection-quote")!;
+  assert.ok(popup);
+  await act(async () => popup.click());
+  assert.deepEqual(quotes, [{
+    entryId: "entry:inline",
+    author: "Manager",
+    excerpt: "Check delivery-phase1.md with @rd-1 now.",
+  }]);
+
+  const toolbarLang = host.querySelector(".markdown-code-toolbar span")!.firstChild as Text;
+  await extendSelection(first, 0, toolbarLang, toolbarLang.length);
+  assert.equal(document.querySelector(".selection-quote"), null,
+    "Selections overlapping .markdown-code-toolbar must stay excluded from quoting.");
+
+  const copyBtn = host.querySelector(".markdown-code-toolbar button")!.firstChild as Text;
+  await extendSelection(copyBtn, 0, copyBtn, copyBtn.length);
+  assert.equal(document.querySelector(".selection-quote"), null,
+    "Selections inside code toolbar buttons must stay excluded from quoting.");
+});
+
+test("selection quotes exclude .markdown-table-copy-zone status text while keeping table cells quotable", async t => {
+  const { scroll, popup, entries, quotes } = await history(t, "Lead paragraph.\n\n| Col |\n| --- |\n| Cell value |");
+  t.mock.method(scroll, "getBoundingClientRect", () => rect(0, 0, 400, 400));
+  t.mock.method(window.Range.prototype, "getBoundingClientRect", () => rect(60, 60, 70, 20));
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => {} } });
+  t.after(() => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+  const select = (start: Node, end: Node, offset: number) => act(() => {
+    const range = document.createRange();
+    range.setStart(start, 0);
+    range.setEnd(end, offset);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+    document.dispatchEvent(new window.Event("selectionchange"));
+  });
+
+  const lead = entries[0].querySelector("[data-quote-text] p")!.firstChild!;
+  assert.equal(entries[0].querySelectorAll(".markdown-table-toolbar").length, 0, "Remove .markdown-table-toolbar from rendered Markdown tables.");
+  const zone = entries[0].querySelector(".markdown-table-copy-zone");
+  assert.ok(zone, "Render .markdown-table-copy-zone for table quoting exclusion check.");
+  const actions = zone.querySelector(":scope > .markdown-table-actions");
+  assert.ok(actions, "Wrap Copy and Expand buttons in .markdown-table-actions inside .markdown-table-copy-zone.");
+  const copyBtn = actions.querySelector<HTMLButtonElement>(":scope > button.markdown-table-copy")!;
+  const expandBtn = actions.querySelector<HTMLButtonElement>(":scope > button.markdown-table-expand")!;
+  assert.ok(copyBtn && expandBtn && expandBtn.textContent === "");
+  const status = zone.querySelector<HTMLElement>(':scope > [role="status"]')!;
+  const cell = entries[0].querySelector("tbody td")!.firstChild!;
+
+  await select(cell, cell, cell.textContent!.length);
+  assert.ok(popup());
+  await act(async () => popup()!.click());
+  assert.deepEqual(quotes.at(-1), { entryId: quoted.entryId, author: "Manager", excerpt: "Cell value" });
+
+  await act(async () => { copyBtn.click(); await Promise.resolve(); });
+  assert.equal(status.textContent, "Copied");
+
+  await select(status.firstChild!, status.firstChild!, status.textContent.length);
+  assert.equal(Boolean(popup()), false, "Exclude .markdown-table-copy-zone status text from selection quotes.");
+
+  await select(lead, status.firstChild!, 2);
+  assert.equal(Boolean(popup()), false, "Exclude selections crossing into .markdown-table-copy-zone status text.");
+
+  await select(lead, cell, 4);
+  assert.equal(Boolean(popup()), false, "Exclude selections crossing active .markdown-table-copy-zone between paragraph and table cells.");
+
+  await select(lead, status, 0);
+  assert.ok(popup());
+  await act(async () => popup()!.click());
+  assert.deepEqual(quotes.at(-1), { entryId: quoted.entryId, author: "Manager", excerpt: "Lead paragraph." });
 });

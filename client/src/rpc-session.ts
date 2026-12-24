@@ -6,6 +6,22 @@ import { RpcFrames, type OpenPipe, type Pipe } from "./stdio";
 const HANDSHAKE_TIMEOUT_MS = 20_000;
 const IDLE_INTERVAL_MS = 15_000;
 const SLOW_REQUEST_INTERVALS = 9;
+export const LONG_OPERATIONS = new Set<keyof RpcMethods>([
+  "machine.create",
+  "machine.install",
+  "machine.check",
+  "machine.delete",
+  "pane.move",
+  "cliProfile.switch",
+  "skillPack.preview",
+  "skillPack.create",
+  "skillPack.pin",
+  "skillPack.previewUpdate",
+  "skillPack.checkUpdates",
+  "skillConflict.inspect",
+  "skillConflict.resolve",
+  "skillConflict.restoreBackup",
+]);
 
 export class RpcSession {
   private readonly frames: RpcFrames;
@@ -112,7 +128,7 @@ export class RpcSession {
     if (this.closed) return Promise.reject(Error("Control plane connection closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const longOperation = ["machine.create","machine.install","machine.check","machine.delete","pane.move","cliProfile.switch"].includes(method);
+      const longOperation = LONG_OPERATIONS.has(method);
       const deadline = longOperation ? Date.now() + 180_000 : 0;
       this.pending.set(id, { deadline, resolve: result => resolve(result as RpcMethods[M]["result"]), reject });
       try { this.frames.send(request(id, method, { input })); }

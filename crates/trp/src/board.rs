@@ -54,7 +54,7 @@ fn truncate(text: &mut String, limit: usize) {
 }
 
 pub(crate) fn sensitive_text(text: &str) -> bool {
-    if text.contains('\u{1b}') || crate::org_publish_scan::contains_credentials(text) {
+    if text.contains('\u{1b}') || crate::config::portable_scan::contains_credentials(text) {
         return true;
     }
     let mut command = false;

@@ -6,11 +6,12 @@ import { createFolderBrowser, FolderBrowserDialog } from "./folder-browser-dialo
 import { Icon } from "./icons";
 import { TrackerUrlField } from "./tracker-url-field";
 import type { ControlClient } from "./control-client";
-import type { CliProfile, DirectoryKind, MachineAddress, SkillSelection, Snapshot, Team } from "./generated/contract";
+import type { CliProfile, DirectoryKind, DotTroupeSummary, MachineAddress, Snapshot, TeamRole } from "./generated/contract";
 import { findMachine, machineLabel, useControlHostName, useControlMachineId } from "./machine-label";
 import { MachineSleepWarning } from "./machine-sleep-warning";
-import { buildCliOrder, buildModelOptions, ModelCombobox, resolveProfileId } from "./model-spec";
-import { formatRoleCountCompact, formatRoleStartup, roleStartupCounts } from "./role-startup";
+import { buildModelOptions, ModelCombobox, resolveProfileId } from "./model-spec";
+import { ProjectRolePicker } from "./project-role-picker";
+import { repoConfigPathWarnings } from "./repo-config";
 import type { Notify } from "./toast-stack";
 import type { DesktopFiles } from "./import-wizard";
 
@@ -19,9 +20,6 @@ export interface TeamMemberDraft {
   count: number;
   modelId: string;
   useDefaultModel?: boolean;
-  origCliOrder?: string[];
-  overrides?: string;
-  skills?: SkillSelection[];
 }
 
 export interface ProjectDraftState {
@@ -29,18 +27,20 @@ export interface ProjectDraftState {
   name: string;
   nameEdited: boolean;
   trackerUrl?: string;
-  folderProbe?: { machineId: string; path: string } & FolderProbe;
+  trackerUrlEdited?: boolean;
+  integrationBranch?: string;
+  integrationBranchEdited?: boolean;
+  initializeRepoConfig?: boolean;
+  folderProbe?: { machineId: string; path: string; useRepoConfig?: boolean } & FolderProbe;
   sourceMachineId: string | null;
   managerModelId: string;
   useDefaultManagerModel?: boolean;
-  enableTeam: boolean;
-  appliedTemplateId: string | null;
   teamMembers: TeamMemberDraft[];
 }
 
 type FolderStatus = DirectoryKind | "missing" | "unknown";
 
-type FolderProbe = { status: FolderStatus; branch?: string | null };
+type FolderProbe = { status: FolderStatus; branch?: string | null; hasDotTroupe?: boolean; dotTroupe?: DotTroupeSummary | null };
 
 const folderMessages = {
   plain: "Plain folder mode: chat and file editing work normally; Git branch features are off.",
@@ -50,10 +50,15 @@ const folderMessages = {
 
 class MissingProjectFolder extends Error {}
 
+export interface CreatedProjectResources {
+  projectId: string;
+  sessionId: string;
+}
+
 async function probeFolder(client: ControlClient, machineId: string, path: string): Promise<FolderProbe> {
   try {
-    const { exists, kind, branch } = await client.call("project.probeDirectory", { machineId, path });
-    return exists ? { status: kind ?? "unknown", branch } : { status: "missing" };
+    const result = await client.call("project.probeDirectory", { machineId, path });
+    return result.exists ? { status: result.kind ?? "unknown", branch: result.branch, hasDotTroupe: result.hasDotTroupe, dotTroupe: result.dotTroupe } : { status: "missing" };
   } catch {
     return { status: "unknown" };
   }
@@ -109,61 +114,29 @@ function roleModelDraft(
   return { modelId: id || fallback, useDefaultModel: !id };
 }
 
-function teamRolesFromDraft(members: TeamMemberDraft[], profileIds: Set<string>, fallback: string) {
-  return members.filter(member => member.roleId).map(member => {
+function teamRolesFromDraft(members: TeamMemberDraft[], profileIds: Set<string>, fallback: string): TeamRole[] {
+  return members.map(member => {
     const primary = resolveProfileId([member.useDefaultModel ? null : member.modelId, fallback], profileIds);
     return {
       roleId: member.roleId,
       count: Math.max(0, member.count),
-      cliOrder: buildCliOrder(primary, member.origCliOrder, profileIds),
-      overrides: member.overrides ?? "",
-      skills: member.skills ?? [],
+      cliOrder: [primary],
+      overrides: "",
+      skills: [],
     };
   });
 }
 
-export function initialProjectDraft(
-  snapshot: Pick<Snapshot, "cliProfiles" | "machines" | "roles" | "teams">,
-  template?: Team,
-  roleDefaultModels?: Record<string, string>,
-): ProjectDraftState {
-  const defaultModel = preferredProjectProfile(snapshot)?.id ?? "";
-  const profileIds = new Set(snapshot.cliProfiles.map(p => p.id));
-  if (template) {
-    return {
-      dirPath: "",
-      name: "",
-      nameEdited: false,
-      sourceMachineId: null,
-      managerModelId: defaultModel,
-      useDefaultManagerModel: true,
-      enableTeam: true,
-      appliedTemplateId: template.id,
-      teamMembers: template.config.roles.map(member => ({
-        roleId: member.roleId,
-        count: Math.max(0, member.count),
-        ...roleModelDraft([...member.cliOrder, roleDefaultModels?.[member.roleId]], profileIds, defaultModel),
-        origCliOrder: member.cliOrder.filter(id => profileIds.has(id)),
-        overrides: member.overrides,
-        skills: member.skills,
-      })),
-    };
-  }
-  const initialRoles = snapshot.roles.slice(0, 2);
+export function initialProjectDraft(snapshot: Pick<Snapshot, "cliProfiles" | "machines">): ProjectDraftState {
   return {
     dirPath: "",
     name: "",
     nameEdited: false,
+    initializeRepoConfig: false,
     sourceMachineId: null,
-    managerModelId: defaultModel,
+    managerModelId: preferredProjectProfile(snapshot)?.id ?? "",
     useDefaultManagerModel: true,
-    enableTeam: false,
-    appliedTemplateId: null,
-    teamMembers: initialRoles.map(role => ({
-      roleId: role.id,
-      count: 0,
-      ...roleModelDraft([roleDefaultModels?.[role.id]], profileIds, defaultModel),
-    })),
+    teamMembers: [],
   };
 }
 
@@ -173,6 +146,8 @@ export async function submitCreateProject(
   controlMachineId: string | null,
   draft: ProjectDraftState,
   onFolderChecked?: (result: NonNullable<ProjectDraftState["folderProbe"]>) => void,
+  confirmRepoConfigPaths = false,
+  onResourcesCreated?: (resources: CreatedProjectResources) => void,
 ): Promise<{ projectId: string; sessionId: string }> {
   const pathError = requiredPath(draft.dirPath, "Choose or enter a project folder.");
   if (pathError) throw Error(pathError);
@@ -185,30 +160,43 @@ export async function submitCreateProject(
   const managerModelId = managerProfile?.id;
   if (!managerModelId) throw Error("Enable a model in Machines & Models first.");
 
-  let status = currentFolderProbe(draft, primaryMachineId)?.status;
-  if (canProbe && !hasDirectoryKind(status)) {
+  let checkedProbe = currentFolderProbe(draft, primaryMachineId);
+  let status = checkedProbe?.status;
+  if (canProbe && (!hasDirectoryKind(status) || checkedProbe?.hasDotTroupe === undefined)) {
+    const priorProbe = checkedProbe;
     const probe = await probeFolder(client, primaryMachineId, dirPath);
-    status = probe.status;
-    onFolderChecked?.({ machineId: primaryMachineId, path: dirPath, ...probe });
+    status = hasDirectoryKind(status) && probe.status === "unknown" ? status : probe.status;
+    checkedProbe = hasDirectoryKind(status) && probe.status === "unknown"
+      ? { ...priorProbe!, hasDotTroupe: probe.hasDotTroupe, dotTroupe: probe.dotTroupe }
+      : { machineId: primaryMachineId, path: dirPath, ...probe };
+    onFolderChecked?.(checkedProbe);
   }
   if (canProbe && status === "missing") throw new MissingProjectFolder(folderMessages.missing);
-  const project = await client.call("project.create", {
+  const useRepoConfig = checkedProbe?.hasDotTroupe && checkedProbe.useRepoConfig !== false;
+  if (useRepoConfig && checkedProbe?.dotTroupe?.error) throw Error(`The repository configuration cannot be loaded: ${checkedProbe.dotTroupe.error}`);
+  const { roles } = client.store.getState().snapshot;
+  if (draft.teamMembers.some(member => !roles.some(role => role.id === member.roleId))) {
+    throw Error("Remove deleted roles before creating this project.");
+  }
+  const project = await client.createProject({
     name,
+    ...(checkedProbe?.hasDotTroupe ? { useRepoConfig } : {}),
     ...(draft.trackerUrl?.trim() ? { trackerUrl: draft.trackerUrl.trim() } : {}),
+    ...(draft.integrationBranch?.trim() ? { integrationBranch: draft.integrationBranch.trim() } : {}),
     ...(status === "git" ? { repository: name } : {}),
     primaryMachineId,
     repositories: [{ machineId: primaryMachineId, path: dirPath }],
   });
 
-  const team = await client.call("team.create", {
+  const team = await client.createTeam({
     projectId: project.id,
     config: {
-      name: draft.enableTeam ? `${name} Team` : "Manager Only",
-      roles: draft.enableTeam ? teamRolesFromDraft(draft.teamMembers, profileIds, roleFallback) : [],
+      name: draft.teamMembers.length ? `${name} Team` : "Manager Only",
+      roles: teamRolesFromDraft(draft.teamMembers, profileIds, roleFallback),
     },
   });
 
-  const manager = await client.call("manager.create", {
+  const manager = await client.createManager({
     projectId: project.id,
     config: {
       name: "Manager",
@@ -225,7 +213,16 @@ export async function submitCreateProject(
     teamId: team.id,
   });
 
-  return { projectId: project.id, sessionId: session.id };
+  const resources = { projectId: project.id, sessionId: session.id };
+  onResourcesCreated?.(resources);
+  if (draft.initializeRepoConfig && !checkedProbe?.hasDotTroupe) {
+    await client.call("project.initRepoConfig", {
+      projectId: project.id,
+      ...(confirmRepoConfigPaths ? { confirmRepoConfigPaths: true } : {}),
+    });
+  }
+
+  return resources;
 }
 
 export function CreateProjectForm({
@@ -259,10 +256,7 @@ export function CreateProjectForm({
 }) {
   const controlMachineId = useControlMachineId(client);
   const controlHostName = useControlHostName(client);
-  const [savingTemplate, setSavingTemplate] = useState(false);
-  const [templateError, setTemplateError] = useState("");
   const profileIds = useMemo(() => new Set(snapshot.cliProfiles.map(p => p.id)), [snapshot.cliProfiles]);
-  const globalTemplates = snapshot.teams.filter(team => !team.projectId);
   const { manager, machine, machineId, missingMachine, canProbe, roleFallback } = projectTarget(snapshot, draft, controlMachineId);
   const options = buildModelOptions(snapshot, controlMachineId, machineId);
   const isOwnDesktop = machine?.address.kind === "desktop" && machine.address.clientId === client.clientId;
@@ -286,7 +280,28 @@ export function CreateProjectForm({
   const submission = useRef<AbortController | null>(null);
   const backgroundProbe = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
+  const [pathConfirmationRequired, setPathConfirmationRequired] = useState(false);
+  const [createdResources, setCreatedResources] = useState<CreatedProjectResources | null>(null);
   const hasThisDesktop = snapshot.machines.some(item => item.address.kind === "desktop" && item.address.clientId === client.clientId);
+  const applyProbe = useCallback((current: ProjectDraftState, result: FolderProbe, checkedPath: string): ProjectDraftState => {
+    const previous = currentFolderProbe(current, machineId);
+    const folderProbe = { machineId, path: checkedPath, ...result, useRepoConfig: previous?.useRepoConfig };
+    if (previous?.useRepoConfig === false || (previous?.hasDotTroupe && !previous.dotTroupe?.error)) {
+      return { ...current, folderProbe };
+    }
+    const summary = result.hasDotTroupe ? result.dotTroupe : null;
+    const next = { ...current, folderProbe };
+    if (!summary || summary.error) return next;
+    if (!current.nameEdited && summary.name) next.name = summary.name;
+    if (!current.trackerUrlEdited && summary.trackerUrl) next.trackerUrl = summary.trackerUrl;
+    if (!current.integrationBranchEdited && summary.integrationBranch) next.integrationBranch = summary.integrationBranch;
+    if (next.teamMembers.length === 0) {
+      const ids = summary.roles.map(role => role.matchedRoleId).filter((id): id is string => Boolean(id));
+      next.teamMembers = ids.filter((id, index) => ids.indexOf(id) === index && snapshot.roles.some(role => role.id === id))
+        .map(roleId => ({ roleId, count: 0, ...roleModelDraft([roleDefaultModels?.[roleId]], profileIds, roleFallback) }));
+    }
+    return next;
+  }, [machineId, profileIds, roleDefaultModels, roleFallback, snapshot.roles]);
   const formRef = useCallback((node: HTMLFormElement | null) => {
     if (!node) return;
     return () => {
@@ -298,7 +313,7 @@ export function CreateProjectForm({
     };
   }, [setBusy]);
 
-  async function submit(form: HTMLFormElement) {
+  async function submit(form: HTMLFormElement, confirmPaths = false) {
     if (submission.current) return;
     setError("");
     if ((pathRequired || nameRequired) && !validation.validate(form)) return;
@@ -309,11 +324,31 @@ export function CreateProjectForm({
     setBusy(true);
     onCreateStart?.();
     try {
+      if (createdResources) {
+        const updated = await client.call("project.initRepoConfig", {
+          projectId: createdResources.projectId,
+          ...(confirmPaths ? { confirmRepoConfigPaths: true } : {}),
+        });
+        if (!controller.signal.aborted) {
+          setPathConfirmationRequired(false);
+          setCreatedResources(null);
+          onNotify?.("Initialized .troupe/.", "success");
+          onCreated(createdResources.sessionId);
+        }
+        void updated;
+        return;
+      }
       const { sessionId } = await submitCreateProject(client, snapshot, controlMachineId, draft, folderProbe => {
         controller.signal.throwIfAborted();
-        onChange(current => ({ ...current, folderProbe }));
+        onChange(current => applyProbe(current, folderProbe, folderProbe.path));
+        if (folderProbe.hasDotTroupe && !folderProbe.dotTroupe?.error) {
+          throw Error("Review the detected .troupe/ configuration before creating this Project.");
+        }
+      }, false, resources => {
+        setCreatedResources(resources);
       });
       if (!controller.signal.aborted) {
+        setCreatedResources(null);
         onNotify?.(`Created project "${draft.name || draft.dirPath}"`, "success");
         onCreated(sessionId);
       }
@@ -325,6 +360,9 @@ export function CreateProjectForm({
           setBusy(false);
         });
         focusFirstInvalid(form, { path: err.message });
+      } else if (repoConfigPathWarnings(err)) {
+        setPathConfirmationRequired(true);
+        setError(`The exported repository configuration contains local absolute paths. ${repoConfigPathWarnings(err)!.join(" ")}`);
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -347,14 +385,14 @@ export function CreateProjectForm({
       onChange(current => {
         if (current.dirPath.trim() !== path) return current;
         if (result.status === "unknown" && hasDirectoryKind(currentFolderProbe(current, machineId)?.status)) return current;
-        return { ...current, folderProbe: { machineId, path, ...result } };
+        return applyProbe(current, result, path);
       });
     }, 250);
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [client, canProbe, machineId, path, pathRequired, onChange, browsing]);
+  }, [client, canProbe, machineId, path, pathRequired, onChange, browsing, applyProbe]);
 
   useEffect(() => {
     const managerId = manager?.id ?? "";
@@ -372,57 +410,18 @@ export function CreateProjectForm({
     }
   }, [draft, manager, profileIds, roleDefaultModels, roleFallback, onChange]);
 
-  function applyTemplate(template: Team) {
-    onChange({
-      ...draft,
-      enableTeam: true,
-      appliedTemplateId: template.id,
-      teamMembers: template.config.roles.map(member => ({
-        roleId: member.roleId,
-        count: Math.max(0, member.count),
-        ...roleModelDraft([...member.cliOrder, roleDefaultModels?.[member.roleId]], profileIds, roleFallback),
-        origCliOrder: member.cliOrder.filter(id => profileIds.has(id)),
-        overrides: member.overrides,
-        skills: member.skills,
-      })),
-    });
-  }
-
   function toggleRole(roleId: string) {
     const exists = draft.teamMembers.some(member => member.roleId === roleId);
     const model = roleModelDraft([roleDefaultModels?.[roleId]], profileIds, roleFallback);
     const nextMembers = exists
       ? draft.teamMembers.filter(member => member.roleId !== roleId)
       : [...draft.teamMembers, { roleId, count: 0, ...model }];
-    onChange({ ...draft, appliedTemplateId: null, teamMembers: nextMembers });
+    onChange({ ...draft, teamMembers: nextMembers });
   }
 
-  async function saveAsTemplate() {
-    if (savingTemplate || draft.teamMembers.length === 0) return;
-    setSavingTemplate(true);
-    setTemplateError("");
-    try {
-      if (!roleFallback) throw Error("Enable at least one model before saving a template.");
-      const taken = new Set(globalTemplates.map(t => t.config.name));
-      let index = globalTemplates.length + 1;
-      while (taken.has(`Custom Team ${index}`)) index += 1;
-      const templateName = `Custom Team ${index}`;
-      await client.call("team.create", {
-        projectId: null,
-        config: {
-          name: templateName,
-          roles: teamRolesFromDraft(draft.teamMembers, profileIds, roleFallback),
-        },
-      });
-      onNotify?.(`Saved to Templates: ${templateName}`);
-    } catch (err) {
-      setTemplateError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingTemplate(false);
-    }
+  function changeMember(member: TeamMemberDraft, patch: Partial<TeamMemberDraft>) {
+    onChange({ ...draft, teamMembers: draft.teamMembers.map(item => item === member ? { ...item, ...patch } : item) });
   }
-
-  const roleById = (id: string) => snapshot.roles.find(role => role.id === id);
 
   return <><form ref={formRef} id={formId} noValidate onSubmit={event => {
     event.preventDefault();
@@ -450,7 +449,7 @@ export function CreateProjectForm({
             disabled={snapshot.machines.length + Number(!machine) <= 1}
             onChange={event => {
               browser.close();
-              onChange({ ...draft, sourceMachineId: event.currentTarget.value });
+              onChange({ ...draft, sourceMachineId: event.currentTarget.value, folderProbe: undefined });
             }}
           >
             {!machine && <option value={machineId} disabled={missingMachine}>{machineName}</option>}
@@ -510,7 +509,7 @@ export function CreateProjectForm({
         <div className="field">
           <div className="field-label">
             <label htmlFor="project-name-input">Project name</label>
-            <span className="field-label-aux">{draft.nameEdited ? "Custom name" : "Auto-filled from folder name"}</span>
+            <span className="field-label-aux">{draft.nameEdited ? "Custom name" : probe?.dotTroupe?.name === draft.name ? "Suggested by .troupe/" : "Auto-filled from folder name"}</span>
           </div>
           <input
             id="project-name-input"
@@ -523,10 +522,41 @@ export function CreateProjectForm({
           />
           {validation.error("name") && <span className="field-error" id={validation.errorId("name")}>{validation.error("name")}</span>}
         </div>
-        <TrackerUrlField value={draft.trackerUrl ?? ""} onChange={event => onChange({ ...draft, trackerUrl: event.currentTarget.value })} />
+        <TrackerUrlField value={draft.trackerUrl ?? ""} onChange={event => onChange({ ...draft, trackerUrl: event.currentTarget.value, trackerUrlEdited: true })} />
+        {probe?.hasDotTroupe && <div className="field">
+          <div className="field-label"><label htmlFor="project-branch-input">Integration branch</label><span className="field-label-aux">Optional</span></div>
+          <input id="project-branch-input" className="input mono" value={draft.integrationBranch ?? ""} placeholder="main"
+            onChange={event => onChange({ ...draft, integrationBranch: event.currentTarget.value, integrationBranchEdited: true })} />
+        </div>}
+        {probe?.hasDotTroupe ? <label className="repo-config-init-toggle">
+          <input type="checkbox" checked={probe.useRepoConfig !== false} onChange={event => {
+            setError("");
+            onChange({ ...draft, folderProbe: { ...probe, useRepoConfig: event.currentTarget.checked } });
+          }} />
+          <span><strong>Use repository .troupe/ configuration</strong>
+            <span className="dim-copy">{probe.useRepoConfig === false
+              ? "Keep your selected roles and settings local to this Project."
+              : "Share rules, roles and board settings. Your Project name and integration branch stay local."}</span>
+          </span>
+        </label> : <label className="repo-config-init-toggle">
+          <input type="checkbox" checked={Boolean(draft.initializeRepoConfig)} onChange={event => onChange({ ...draft, initializeRepoConfig: event.currentTarget.checked })} />
+          <span><strong>Initialize .troupe/ after creation</strong><span className="dim-copy">Keep this Project configuration in the repository.</span></span>
+        </label>}
         <MachineSleepWarning machines={snapshot.machines} machineId={machineId} />
       </div>
     </div>
+    {probe?.hasDotTroupe && probe.useRepoConfig !== false && <section className="dot-troupe-preview" aria-label="Detected .troupe configuration">
+      <div className="dot-troupe-preview-head"><strong>.troupe/ detected</strong><span className="badge badge-cyan">Repository configuration</span></div>
+      {probe.dotTroupe?.error ? <p className="repo-config-inline-error" role="alert">{probe.dotTroupe.error}</p> : probe.dotTroupe && <>
+        <p className="dim-copy">{probe.dotTroupe.roleCount} roles · {probe.dotTroupe.pendingCommandsCount} {probe.dotTroupe.pendingCommandsCount === 1 ? "command approval" : "command approvals"} pending</p>
+        <div className="dot-troupe-preview-files">
+          <span className={`badge ${probe.dotTroupe.hasRules ? "badge-green" : "badge"}`}>rules.md</span>
+          <span className={`badge ${probe.dotTroupe.hasManager ? "badge-green" : "badge"}`}>manager.md</span>
+          <span className={`badge ${probe.dotTroupe.hasDashboard ? "badge-green" : "badge"}`}>dashboard.json</span>
+        </div>
+        {probe.dotTroupe.roles.filter(role => !role.hasGlobalRole).map(role => <span className="badge badge-amber" key={role.role}>No global · {role.name ?? role.role}</span>)}
+      </>}
+    </section>}
     <div>
       <div className="section-label"><span>Manager</span><span>Required to start chatting</span></div>
       <div className="settings-group form-card">
@@ -552,135 +582,14 @@ export function CreateProjectForm({
       </div>
     </div>
 
-    <div>
-      <div className="section-label">
-        <span>Create team (optional · 1 team per project)</span>
-        {draft.enableTeam && draft.teamMembers.length > 0 && <button
-          type="button"
-          className="btn btn-ghost btn-xs"
-          disabled={savingTemplate}
-          onClick={() => void saveAsTemplate()}
-        >
-          {savingTemplate ? "Saving..." : "+ Save as template"}
-        </button>}
-      </div>
-      <div className="settings-group">
-        <div className="settings-row">
-          <div>
-            <div className="row-title">Configure a team for this project</div>
-            <div className="dim-copy">
-              {draft.enableTeam
-                ? "Apply a template or toggle roles, and assign a machine & model per role."
-                : "Off by default — chat directly with Manager now, or add a team anytime."}
-            </div>
-          </div>
-          <button
-            type="button"
-            className="switch"
-            role="switch"
-            aria-label="Configure a team for this project"
-            aria-checked={draft.enableTeam}
-            onClick={() => onChange({ ...draft, enableTeam: !draft.enableTeam })}
-          >
-            <span className="switch-thumb" />
-          </button>
-        </div>
-
-        {draft.enableTeam && <>
-          <div className="team-builder-body">
-            {globalTemplates.length > 0 && <div>
-              <div className="sub-label">Quick templates</div>
-              <div className="tpl-grid">
-                {globalTemplates.map(template => {
-                  const summary = template.config.roles
-                    .map(m => `${roleById(m.roleId)?.config.name ?? m.roleId} ${formatRoleCountCompact(m.count)}`)
-                    .join(" · ") || "Manager only";
-                  return <button
-                    key={template.id}
-                    type="button"
-                    className={draft.appliedTemplateId === template.id ? "tpl-card applied" : "tpl-card"}
-                    onClick={() => applyTemplate(template)}
-                  >
-                    <strong>{template.config.name}</strong>
-                    <span className="dim-copy">{summary}</span>
-                  </button>;
-                })}
-              </div>
-            </div>}
-
-            <div>
-              <div className="sub-label">Or pick roles</div>
-              {snapshot.roles.length === 0
-                ? <span className="dim-copy">No roles defined yet. Add roles in Settings → Templates.</span>
-                : <div className="role-strip">
-                    {snapshot.roles.map(role => {
-                      const inTeam = draft.teamMembers.some(member => member.roleId === role.id);
-                      return <button
-                        key={role.id}
-                        type="button"
-                        className={inTeam ? "role-toggle on" : "role-toggle"}
-                        aria-pressed={inTeam}
-                        onClick={() => toggleRole(role.id)}
-                      >
-                        <Icon name={inTeam ? "check" : "plus"} size={14} />
-                        <span>{role.config.name}</span>
-                      </button>;
-                    })}
-                  </div>}
-            </div>
-          </div>
-
-          {draft.teamMembers.length > 0 && <div>
-            {draft.teamMembers.map((member, idx) => {
-              const role = roleById(member.roleId);
-              const writesCode = role?.config.writesCode !== false;
-              return <div className="member-grid-row" key={member.roleId}>
-                <div className="member-role-cell">
-                  <strong>{role?.config.name ?? member.roleId}</strong>
-                  <span className="badge">{writesCode ? "Code" : "Read-only"}</span>
-                </div>
-                <div className="member-count-cell">
-                  <select
-                    aria-label={`${role?.config.name ?? member.roleId} count`}
-                    className="input count-select"
-                    value={member.count}
-                    onChange={event => {
-                      const count = Number(event.currentTarget.value);
-                      const next = draft.teamMembers.map((item, i) => i === idx ? { ...item, count } : item);
-                      onChange({ ...draft, appliedTemplateId: null, teamMembers: next });
-                    }}
-                  >
-                    {roleStartupCounts(member.count).map(n => <option key={n} value={n}>{formatRoleStartup(n)}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <ModelCombobox
-                    compact
-                    preferredMachineId={machine?.id ?? machineId}
-                    ariaLabel={`${role?.config.name ?? member.roleId} model`}
-                    value={member.modelId}
-                    options={options}
-                    onChange={modelId => {
-                      const next = draft.teamMembers.map((item, i) => i === idx ? { ...item, modelId, useDefaultModel: false } : item);
-                      onChange({ ...draft, appliedTemplateId: null, teamMembers: next });
-                    }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-xs dim-btn"
-                  onClick={() => toggleRole(member.roleId)}
-                >
-                  Remove
-                </button>
-              </div>;
-            })}
-          </div>}
-        </>}
-      </div>
-      {templateError && <p role="alert" className="inline-alert">{templateError}</p>}
-    </div>
-    {error && <p role="alert" className="inline-alert">{error}</p>}
+    <ProjectRolePicker roles={snapshot.roles} members={draft.teamMembers} options={options}
+      preferredMachineId={machine?.id ?? machineId} onToggle={toggleRole} modelId={member => member.modelId}
+      onModelChange={(member, modelId) => changeMember(member, { modelId, useDefaultModel: false })}
+      onCountChange={(member, count) => changeMember(member, { count })} />
+    {error && <p role="alert" className="inline-alert">{error}
+      {pathConfirmationRequired && <button type="button" className="btn btn-xs btn-primary" onClick={() => { const form = document.getElementById(formId); if (form instanceof HTMLFormElement) void submit(form, true); }}>Confirm repository paths</button>}
+      {createdResources && <button type="button" className="btn btn-xs" onClick={() => { const sessionId = createdResources.sessionId; setCreatedResources(null); setPathConfirmationRequired(false); onCreated(sessionId); }}>Open created Project</button>}
+    </p>}
   </fieldset></form>
   {browsing && <FolderBrowserDialog
     browser={browser}

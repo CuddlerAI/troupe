@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Access, Mode, OFlags, access, open};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -104,6 +105,8 @@ pub struct DirectoryProbe {
     pub kind: DirectoryKind,
     pub branch: Option<String>,
     pub default_worktree_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_troupe: Option<serde_json::Value>,
 }
 
 fn validate_project_dir(project: &str) -> Result<()> {
@@ -139,6 +142,25 @@ pub fn is_git_repository(directory: &Path) -> Result<bool> {
     Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
+pub(super) fn invalid_branch_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "HEAD"
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.contains("@{")
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.chars().any(char::is_control)
+        || name.contains(['~', '^', ':', '?', '*', '[', '\\', ' '])
+        || name.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.starts_with('.')
+                || part.ends_with(".lock")
+        })
+}
+
 pub fn current_branch(directory: &Path) -> Result<Option<String>> {
     let out = repository_git(directory)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -172,6 +194,7 @@ pub fn probe_directory(directory: &Path, project_dir: &str) -> Result<DirectoryP
             kind: DirectoryKind::Missing,
             branch: None,
             default_worktree_root,
+            dot_troupe: None,
         });
     }
     if is_git_repository(directory)? {
@@ -179,20 +202,73 @@ pub fn probe_directory(directory: &Path, project_dir: &str) -> Result<DirectoryP
             kind: DirectoryKind::Git,
             branch: current_branch(directory)?,
             default_worktree_root,
+            dot_troupe: None,
         });
     }
     Ok(DirectoryProbe {
         kind: DirectoryKind::Plain,
         branch: None,
         default_worktree_root,
+        dot_troupe: None,
     })
 }
 
-pub fn probe_directory_cli(directory: &Path, project_dir: &str) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string(&probe_directory(directory, project_dir)?)?
-    );
+fn read_dot_troupe(directory: &Path) -> Result<Option<serde_json::Value>> {
+    match crate::config::repo::files::execute(directory, None) {
+        crate::config::repo::files::Reply::Missing => Ok(None),
+        crate::config::repo::files::Reply::Invalid(reason) => Ok(Some(json!({"error": reason}))),
+        crate::config::repo::files::Reply::Loaded { files, .. } => {
+            let config = crate::config::repo::manifest(&files)?;
+            let pending = [
+                config.prepare_command.as_deref(),
+                config.cleanup_command.as_deref(),
+            ]
+            .into_iter()
+            .filter(|command| command.is_some_and(|text| !text.trim().is_empty()))
+            .count();
+            let roles = config
+                .roles
+                .iter()
+                .map(|role| {
+                    json!({
+                        "role": role.role,
+                        "name": role.name,
+                        "writesCode": role.writes_code,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let role_count = roles.len();
+            Ok(Some(json!({
+                "name": config.name,
+                "integrationBranch": config.integration_branch,
+                "trackerUrl": config.tracker_url,
+                "roles": roles,
+                "roleCount": role_count,
+                "hasRules": files.contains_key("rules.md"),
+                "hasManager": files.contains_key("manager.md"),
+                "hasDashboard": files.contains_key("dashboard.json"),
+                "pendingCommandsCount": pending,
+            })))
+        }
+        crate::config::repo::files::Reply::Changed
+        | crate::config::repo::files::Reply::Saved
+        | crate::config::repo::files::Reply::Created { .. }
+        | crate::config::repo::files::Reply::Removed => Ok(Some(
+            json!({"error": "Cannot inspect .troupe configuration"}),
+        )),
+    }
+}
+
+pub fn probe_directory_cli(
+    directory: &Path,
+    project_dir: &str,
+    include_repo_config: bool,
+) -> Result<()> {
+    let mut probe = probe_directory(directory, project_dir)?;
+    if include_repo_config && probe.kind.existing().is_some() {
+        probe.dot_troupe = read_dot_troupe(directory)?;
+    }
+    println!("{}", serde_json::to_string(&probe)?);
     Ok(())
 }
 
@@ -252,8 +328,23 @@ fn directory_shortcuts(home: &Path) -> Vec<DirectoryShortcut> {
     shortcuts
 }
 
-fn list_directories_in(home: &Path, path: Option<&Path>) -> io::Result<DirectoryListResult> {
-    const LIMIT: usize = 200;
+pub fn directory_query(query: Option<&str>) -> io::Result<Option<&str>> {
+    if query.is_some_and(|value| value.chars().any(char::is_control)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Directory filter cannot contain control characters",
+        ));
+    }
+    Ok(query.map(str::trim).filter(|value| !value.is_empty()))
+}
+
+fn list_directories_in(
+    home: &Path,
+    path: Option<&Path>,
+    query: Option<&str>,
+) -> io::Result<DirectoryListResult> {
+    const LIMIT: usize = 2000;
+    let query = directory_query(query)?.map(str::to_lowercase);
     let home = home
         .canonicalize()
         .map_err(|e| io::Error::other(format!("Cannot access home directory: {e}")))?;
@@ -266,28 +357,32 @@ fn list_directories_in(home: &Path, path: Option<&Path>) -> io::Result<Directory
     }
     let path = path.canonicalize()?;
     let children = fs::read_dir(&path)?;
-    let mut names = BTreeMap::new();
+    let mut names = BTreeSet::new();
     let mut truncated = false;
     for child in children.flatten() {
         let Ok(name) = child.file_name().into_string() else {
             continue;
         };
-        let child = child.path();
-        if name.starts_with('.')
-            || !child.is_dir()
-            || access(&child, Access::READ_OK | Access::EXEC_OK).is_err()
-        {
+        if name.starts_with('.') {
             continue;
         }
-        names.insert((name.to_lowercase(), name.clone()), name);
+        let lower = name.to_lowercase();
+        if query.as_ref().is_some_and(|query| !lower.contains(query)) {
+            continue;
+        }
+        let child = child.path();
+        if !child.is_dir() || access(&child, Access::READ_OK | Access::EXEC_OK).is_err() {
+            continue;
+        }
+        names.insert((lower, name));
         if names.len() > LIMIT {
             names.pop_last();
             truncated = true;
         }
     }
     let entries = names
-        .into_values()
-        .map(|name| directory_entry(&path, name))
+        .into_iter()
+        .map(|(_, name)| directory_entry(&path, name))
         .collect();
     Ok(DirectoryListResult {
         path: path.display().to_string(),
@@ -299,10 +394,13 @@ fn list_directories_in(home: &Path, path: Option<&Path>) -> io::Result<Directory
     })
 }
 
-pub fn list_directories(path: Option<&Path>) -> io::Result<DirectoryListResult> {
+pub fn list_directories(
+    path: Option<&Path>,
+    query: Option<&str>,
+) -> io::Result<DirectoryListResult> {
     let home = std::env::var_os("HOME")
         .ok_or_else(|| io::Error::other("HOME environment variable is unset"))?;
-    list_directories_in(Path::new(&home), path)
+    list_directories_in(Path::new(&home), path, query)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -330,8 +428,8 @@ fn directory_output<T: Serialize>(result: io::Result<T>) -> Result<()> {
     Ok(())
 }
 
-pub fn list_directories_cli(path: Option<&Path>) -> Result<()> {
-    directory_output(list_directories(path))
+pub fn list_directories_cli(path: Option<&Path>, query: Option<&str>) -> Result<()> {
+    directory_output(list_directories(path, query))
 }
 
 pub fn validate_create_directory(parent: &str, name: &str) -> Result<()> {
@@ -667,7 +765,7 @@ mod tests {
         fs::write(home.join("projects"), "").unwrap();
         fs::create_dir(home.join("Documents")).unwrap();
         for path in [None, Some(Path::new(""))] {
-            let list = list_directories_in(&home, path).unwrap();
+            let list = list_directories_in(&home, path, None).unwrap();
             assert_eq!(Path::new(&list.home), home);
             assert_eq!(list.path, list.home);
             assert_eq!(
@@ -679,15 +777,15 @@ mod tests {
                 ])
             );
         }
-        let list = list_directories_in(&home, Some(&home.join("Code"))).unwrap();
+        let list = list_directories_in(&home, Some(&home.join("Code")), None).unwrap();
         assert_eq!(Path::new(&list.path), home.join("workspace"));
         assert_eq!(list.parent.as_deref(), home.to_str());
         assert!(list.entries.is_empty());
-        let root = list_directories_in(&home, Some(Path::new("/"))).unwrap();
+        let root = list_directories_in(&home, Some(Path::new("/")), None).unwrap();
         assert_eq!(root.path, "/");
         assert!(root.parent.is_none());
-        assert!(list_directories_in(&home, Some(&home.join("missing"))).is_err());
-        assert!(list_directories_in(&home, Some(&home.join("projects"))).is_err());
+        assert!(list_directories_in(&home, Some(&home.join("missing")), None).is_err());
+        assert!(list_directories_in(&home, Some(&home.join("projects")), None).is_err());
     }
 
     #[test]
@@ -716,7 +814,7 @@ mod tests {
         symlink("notes", home.join("Alias")).unwrap();
         symlink("gone", home.join("dangling")).unwrap();
         symlink("file", home.join("file-link")).unwrap();
-        let list = list_directories_in(&home, None).unwrap();
+        let list = list_directories_in(&home, None, None).unwrap();
         assert!(!list.truncated);
         assert_eq!(
             serde_json::json!(list.entries),
@@ -736,18 +834,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         fs::create_dir(home.join(".ignored")).unwrap();
-        for index in (1..=200).rev() {
-            fs::create_dir(home.join(format!("d{index:03}"))).unwrap();
+        for index in (1..=2000).rev() {
+            fs::create_dir(home.join(format!("d{index:04}"))).unwrap();
         }
-        let list = list_directories_in(home, None).unwrap();
-        assert_eq!(list.entries.len(), 200);
+        let list = list_directories_in(home, None, None).unwrap();
+        assert_eq!(list.entries.len(), 2000);
         assert!(!list.truncated);
-        fs::create_dir(home.join("d000")).unwrap();
-        let list = list_directories_in(home, None).unwrap();
+        fs::create_dir(home.join("d0000")).unwrap();
+        let list = list_directories_in(home, None, None).unwrap();
         assert!(list.truncated);
-        assert_eq!(list.entries.len(), 200);
-        assert_eq!(list.entries[0].name, "d000");
-        assert_eq!(list.entries[199].name, "d199");
+        assert_eq!(list.entries.len(), 2000);
+        for (index, entry) in list.entries.iter().enumerate() {
+            assert_eq!(entry.name, format!("d{index:04}"));
+        }
+    }
+
+    #[test]
+    fn list_directories_filters_before_counting_and_truncating_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir(home.join("another")).unwrap();
+        fs::create_dir(home.join(".project")).unwrap();
+        fs::write(home.join("project.txt"), "").unwrap();
+        for index in 0..2000 {
+            fs::create_dir(home.join(format!("MyProject-{index:04}"))).unwrap();
+        }
+        let search = |query| list_directories_in(home, None, Some(query)).unwrap();
+        let last = search("  oJeCt-1999 ");
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].name, "MyProject-1999");
+        assert!(!last.truncated);
+        let exact = search("PROJECT");
+        assert_eq!(exact.entries.len(), 2000);
+        assert!(!exact.truncated);
+        fs::create_dir(home.join("A-project")).unwrap();
+        let more = search("project");
+        assert!(more.truncated);
+        assert_eq!(more.entries.len(), 2000);
+        assert_eq!(more.entries[0].name, "A-project");
+        assert_eq!(more.entries[1999].name, "MyProject-1998");
+        let unfiltered = list_directories_in(home, None, None).unwrap();
+        assert_eq!(
+            serde_json::json!(search("   ")),
+            serde_json::json!(unfiltered)
+        );
+    }
+
+    #[test]
+    fn list_directories_rejects_control_characters_before_trimming() {
+        let dir = tempfile::tempdir().unwrap();
+        for query in ["dir\0name", "a\n", "\t", "\u{85}"] {
+            let error = list_directories_in(dir.path(), None, Some(query)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
@@ -764,7 +903,7 @@ mod tests {
             fs::create_dir(&denied).unwrap();
             fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let list = list_directories_in(home, None).unwrap();
+        let list = list_directories_in(home, None, None).unwrap();
         if denied.exists() {
             fs::set_permissions(denied, fs::Permissions::from_mode(0o700)).unwrap();
         }

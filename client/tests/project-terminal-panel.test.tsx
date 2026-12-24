@@ -214,7 +214,7 @@ test("switching Projects discards the old directory probe before starting the fi
       value: { ...f.session, id: "session:other", name: "Other task", managerId, teamId: "" } } } });
   });
   await press(view.querySelector("aside.sidebar")!, "Focus project: Other project");
-  await press(view.querySelector("aside.sidebar")!, /Other task/);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Other task");
   await act(async () => release());
   assert.deepEqual(f.calls("create"), [{ projectId, sessionId: "session:other", rootId: primary.id }]);
   assert.equal(button(view, "shell 1").getAttribute("aria-selected"), "true");

@@ -3,6 +3,7 @@ import { ProjectInputs, projectConfig } from "./config-editor";
 import type { ControlClient } from "./control-client";
 import type { DesktopPick, PickKind } from "./ipc-types";
 import type { ImportCandidate, ImportMode, ImportSource, ImportTarget, Snapshot } from "./generated/contract";
+import { Icon } from "./icons";
 import { useMachineLabel } from "./machine-label";
 
 export type DesktopFiles = {
@@ -36,31 +37,39 @@ function Candidate({ item, index, snapshot, problem, change }: {
   const { candidate } = item;
   const prefix = `${index}:`;
   return <fieldset className="import-candidate" aria-label={candidate.source.path} disabled={!!item.done}>
-    <legend>{candidate.source.path}</legend>
-    <label>Import as<select value={item.choice} onChange={event => change({ choice: event.target.value as Choice })}>
-      <option value="role">Role</option>
-      <option value="projectRules" disabled={!!problem}>Existing Project rules</option>
-      <option value="newProject" disabled={!!problem}>New Project &amp; rules</option>
-      <option value="skip">Skip</option>
-    </select></label>
+    <legend className="mono">{candidate.source.path}</legend>
+    <div className="import-candidate-grid">
+      <label>Import as<select value={item.choice} onChange={event => change({ choice: event.target.value as Choice })}>
+        <option value="role">Role</option>
+        <option value="projectRules" disabled={!!problem}>Existing Project rules</option>
+        <option value="newProject" disabled={!!problem}>New Project &amp; rules</option>
+        <option value="skip">Skip</option>
+      </select></label>
+      {item.choice === "role" && <label>Role name<input value={item.roleName} required onChange={event => change({ roleName: event.target.value })} /></label>}
+      {item.choice === "projectRules" && <label>Project<select value={item.projectId} required onChange={event => change({ projectId: event.target.value })}>
+        <option value="">Select</option>
+        {snapshot.projects.map(project => <option key={project.id} value={project.id}>{project.config.name}</option>)}
+      </select></label>}
+    </div>
     {problem && <p className="import-blocked">Linking and project rules import are disabled: {problem}</p>}
-    {item.choice === "role" && <label>Role name<input value={item.roleName} required onChange={event => change({ roleName: event.target.value })} /></label>}
-    {item.choice === "projectRules" && <label>Project<select value={item.projectId} required onChange={event => change({ projectId: event.target.value })}>
-      <option value="">Select</option>
-      {snapshot.projects.map(project => <option key={project.id} value={project.id}>{project.config.name}</option>)}
-    </select></label>}
     {item.choice === "newProject" && (item.created
-      ? <p>Created Project "{item.created.name}"; click Import again to attach rules</p>
+      ? <p className="dim-copy">Created Project "{item.created.name}"; click Import again to attach rules</p>
       : <fieldset className="import-project"><legend>New Project (prefilled from file)</legend>
         <label>Project name<input name={prefix + "name"} required defaultValue={candidate.projectFields.name ?? ""} /></label>
         <ProjectInputs values={candidate.projectFields} machines={snapshot.machines} prefix={prefix} />
       </fieldset>)}
     {item.choice !== "skip" && <>
       <fieldset className="import-mode"><legend>Import mode</legend>
-        <label><input type="radio" checked={item.mode === "copy"} onChange={() => change({ mode: "copy" })} />Copy</label>
-        {candidate.linkAllowed
-          ? <label><input type="radio" checked={item.mode === "link"} disabled={!!problem} onChange={() => change({ mode: "link" })} />Replace with symlink</label>
-          : <p className="dim-copy">Remote files can only be copied</p>}
+        <div className="import-mode-pills">
+          <label className={item.mode === "copy" ? "import-mode-pill active" : "import-mode-pill"}>
+            <input type="radio" name={`${prefix}mode`} checked={item.mode === "copy"} onChange={() => change({ mode: "copy" })} />Copy
+          </label>
+          {candidate.linkAllowed
+            ? <label className={item.mode === "link" ? "import-mode-pill active" : "import-mode-pill"}>
+                <input type="radio" name={`${prefix}mode`} checked={item.mode === "link"} disabled={!!problem} onChange={() => change({ mode: "link" })} />Replace with symlink
+              </label>
+            : <p className="dim-copy">Remote files can only be copied</p>}
+        </div>
       </fieldset>
       {candidate.absolutePaths.length > 0 && <fieldset className="import-paths"><legend>Hardcoded absolute paths (check to replace)</legend>
         <ul>{candidate.absolutePaths.map(path => <li key={path}><code>{path}</code>
@@ -76,8 +85,8 @@ function Candidate({ item, index, snapshot, problem, change }: {
   </fieldset>;
 }
 
-export function ImportWizard({ client, snapshot, problem, desktop }: {
-  client: ControlClient; snapshot: Snapshot; problem: string | null; desktop: DesktopFiles;
+export function ImportWizard({ client, snapshot, problem, desktop, embedded = false }: {
+  client: ControlClient; snapshot: Snapshot; problem: string | null; desktop: DesktopFiles; embedded?: boolean;
 }) {
   const [source, setSource] = useState("control");
   const [paths, setPaths] = useState("");
@@ -144,8 +153,8 @@ export function ImportWizard({ client, snapshot, problem, desktop }: {
       target = { kind: "projectRules", projectId: project.id };
       done = `Imported as Project "${project.name}" rules`;
     }
-    const source = item.content === undefined ? item.candidate.source : { ...item.candidate.source, content: item.content };
-    await client.call("config.import", { source, target, mode: item.mode, pathReplacements });
+    const importSource = item.content === undefined ? item.candidate.source : { ...item.candidate.source, content: item.content };
+    await client.call("config.import", { source: importSource, target, mode: item.mode, pathReplacements });
     update(index, { done, error: undefined });
   }
 
@@ -158,27 +167,60 @@ export function ImportWizard({ client, snapshot, problem, desktop }: {
     setBusy(false);
   }
 
-  return <section className="import-wizard" aria-label="Import roles and project rules">
-    <header className="admin-header"><h2>Import roles &amp; project rules</h2><p>Select Markdown files from ~/.agents/team or any folder, preview, and import as Role or Project rules.</p></header>
-    <form onSubmit={event => { event.preventDefault(); void previewPaths(); }}>
+  const sourceForm = <>
+    <form className="import-source-form" onSubmit={event => { event.preventDefault(); void previewPaths(); }}>
       <label>Source<select value={source} disabled={busy} onChange={event => { setSource(event.target.value); setItems([]); setReport(""); }}>
         <option value="control">Control plane machine</option>
         {sshMachines.map(machine => <option key={machine.id} value={machine.id}>
-          SSH Machine: {machine.config.name}{machine.connection === "online" ? "" : " (offline)"}</option>)}
+          SSH Machine: {machineName(machine.id)}{machine.connection === "online" ? "" : " (offline)"}</option>)}
         <option value="desktop">Files on this desktop</option>
       </select></label>
       {source === "desktop" ? <div className="import-desktop">
         <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void previewDesktop("files")}>Select files...</button>
         <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void previewDesktop("directory")}>Select folder...</button>
-      </div> : <><label>Files or folders (one absolute path per line on {source === "control" ? "control plane" : machineName(source)})
-        <textarea value={paths} onChange={event => setPaths(event.target.value)} required /></label>
-      <button className="primary-button" disabled={busy}>Scan Markdown</button></>}
+      </div> : <>
+        <label>Files or folders (one absolute path per line on {source === "control" ? "control plane" : machineName(source)})
+          <textarea value={paths} placeholder="/home/user/.agents/team" onChange={event => setPaths(event.target.value)} required /></label>
+        <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Scan Markdown</button>
+      </>}
     </form>
-    {report && <p role="alert">{report}</p>}
-    {items.length > 0 && <form onSubmit={event => { event.preventDefault(); void apply(new FormData(event.currentTarget)); }}>
-      {items.map((item, index) => <Candidate key={item.candidate.source.path} item={item} index={index} snapshot={snapshot} problem={problem}
-        change={next => update(index, next)} />)}
-      <button className="btn btn-primary" disabled={busy}>Import selected files</button>
-    </form>}
+    {report && <p role="alert" className="import-report">{report}</p>}
+  </>;
+
+  return <section className="import-wizard" aria-label="Import roles and project rules">
+    {embedded ? <>
+      <p className="dim-copy">Scan ~/.agents/team or any folder into Roles or Project rules.</p>
+      {sourceForm}
+    </> : <div className="settings-surface-card">
+      <div className="settings-card-head">
+        <div className="settings-card-head-left">
+          <Icon name="upload" size={14} />
+          <strong>Import Markdown</strong>
+        </div>
+        <span className="settings-xs-copy">Scan ~/.agents/team or any folder into Roles or Project rules</span>
+      </div>
+      <div className="settings-card-body">
+        {sourceForm}
+      </div>
+    </div>}
+
+    {items.length > 0 && <div className="settings-surface-card">
+      <div className="settings-card-head">
+        <div className="settings-card-head-left">
+          <strong>Detected Markdown Files</strong>
+          <span className="badge badge-mono">{items.length}</span>
+        </div>
+        <span className="settings-xs-copy">Choose target, import mode, and path replacements</span>
+      </div>
+      <div className="settings-card-body">
+        <form className="import-candidates-form" onSubmit={event => { event.preventDefault(); void apply(new FormData(event.currentTarget)); }}>
+          {items.map((item, index) => <Candidate key={item.candidate.source.path} item={item} index={index} snapshot={snapshot} problem={problem}
+            change={next => update(index, next)} />)}
+          <div className="form-actions">
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Import selected files</button>
+          </div>
+        </form>
+      </div>
+    </div>}
   </section>;
 }

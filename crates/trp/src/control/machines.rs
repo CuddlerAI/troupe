@@ -52,9 +52,9 @@ impl Client {
         let skill_lock = skill_core
             .as_ref()
             .map(|core| self.state.borrow().skill_sync.operations.for_key(core));
-        let _skills = match &skill_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
+        let skills = match (&skill_core, &skill_lock) {
+            (Some(core), Some(lock)) => Some(super::skills::SyncLock::lock(core, lock).await),
+            _ => None,
         };
         let lock = self.state.borrow().machine_operations.clone();
         let _guard = if matches!(
@@ -206,7 +206,7 @@ impl Client {
                     state.publish_config(catalog)?;
                 }
                 drop(_guard);
-                super::skills::sync_now(&self.state, &m).await?;
+                super::skills::sync_now(&self.state, &m, skills.as_ref()).await?;
                 return Ok(json!(m));
             }
             "machine.delete" => {

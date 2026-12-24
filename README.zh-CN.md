@@ -61,6 +61,8 @@
 3. Manager 发起 **Worktree** 来追踪任务文件、各角色的工作目录（如 `git worktree` 或审查目录）以及交付分支。每个 Role 拥有一个 **Pane**，连接至目标 Machine 上由 [herdr-core](protocol/hc-doc.md) 托管的 **Terminal**（默认运行在 Project 的主 Machine 上，也可按 CLI Profile 绑定至其他 Machine）。
 4. 随时跟进对话、查看 Role 实时终端或 Task Board，并在审查完交付物后对 Session 执行**归档**。
 
+在 **Settings → Interface → Appearance** 选择 **Light**、**Dark** 或 **Auto**，也可按 `⌘K` / `Ctrl+K` 搜索 **Theme** 快速切换。默认的 Auto 跟随系统外观。浅色下 Terminal 和 PCB 默认保持深色，选择 **Match theme** 可让两者随窗口变浅。两项偏好只在本机保存。
+
 macOS 桌面应用通过 SSH stdio 连接至**控制面** `trp`，由控制面在 SQLite 中集中持久化 Project、Session 与 Worktree 的权威状态；即使合上笔记本，团队仍会在后台持续推进。实时终端画面默认经控制面 Machine 上的 `herdr-core` 转发；当本机 Mac 上的 `hc` 已具备到目标 Machine 的连通路由时，客户端会自动切换为本地直连。
 
 ## 运行要求
@@ -141,8 +143,7 @@ open "client/release/Troupe-darwin-$(node -p 'process.arch')/Troupe.app"
 | 环境变量 | 默认值 | 说明 |
 | --- | ---: | --- |
 | `TROUPE_SKILL_PACK_CHECK_SECS` | 600 | 检查 Skill Pack 来源是否有更新的周期。 |
-| `TROUPE_ORG_REGISTRY_CHECK_SECS` | 600 | 检查组织模板库是否有新提交的周期。 |
-| `TROUPE_GIT_TIMEOUT_SECS` | 300 | 单次 Skill Pack Git 命令的超时上限。 |
+| `TROUPE_GIT_TIMEOUT_SECS` | 180 | 单次 Skill Pack Git 命令的超时上限。 |
 | `TROUPE_DELIVERY_CHECK_SECS` | 60 | 刷新代码托管授权状态与交付 PR 的周期。 |
 | `TROUPE_ARCHIVE_WAIT_SECS` | 120 | 归档时等待 Manager 完成当前轮回复的时长。 |
 | `TROUPE_HANDOFF_READY_SECS` | 30 | Handoff 期间等待新 CLI 上报就绪信号的时长。 |
@@ -157,7 +158,7 @@ open "client/release/Troupe-darwin-$(node -p 'process.arch')/Troupe.app"
 
 | 命令 | 浏览器检查场景 |
 | --- | --- |
-| `make layout-check` | [对话流](client/tests/layout/flow-layout.ts)、[控制面切换](client/tests/layout/control-layout.ts)、[Pane 操作](client/tests/layout/pane-layout.ts)、[Project Home 与设置](client/tests/layout/project-home-layout.ts)、[附件预览](client/tests/layout/attachment-layout.ts)、[看板导航](client/tests/layout/board-nav-layout.ts)、[组织模板](client/tests/layout/org-layout.ts)、[多 Project 侧栏](client/tests/layout/sidebar-rail-layout.ts)、[快捷键效率](client/tests/layout/efficiency-layout.ts)、[Catch-up 概览](client/tests/layout/catch-up-layout.ts)、[表单校验](client/tests/layout/form-validation-layout.ts)、[分栏浏览器](client/tests/layout/right-split-browser-layout.ts)、[任务看板回放](client/tests/layout/board-pcb-layout.ts)、[Project 终端](client/tests/layout/project-terminal-layout.ts)、[Explorer 文件浏览](client/tests/layout/right-sidebar-explorer-layout.ts)、[离线状态](client/tests/layout/offline-layout.ts)、[Skills 同步](client/tests/layout/skill-layout.ts)、[Plugins 配置](client/tests/layout/plugin-layout.ts)、[视觉基线](client/tests/layout/ui-baseline-layout.ts) |
+| `make layout-check` | [对话流](client/tests/layout/flow-layout.ts)、[控制面切换](client/tests/layout/control-layout.ts)、[Pane 操作](client/tests/layout/pane-layout.ts)、[Project Home 与设置](client/tests/layout/project-home-layout.ts)、[附件预览](client/tests/layout/attachment-layout.ts)、[看板导航](client/tests/layout/board-nav-layout.ts)、[角色管理与新建 Project](client/tests/layout/roles-layout.ts)、[多 Project 侧栏](client/tests/layout/sidebar-rail-layout.ts)、[快捷键效率](client/tests/layout/efficiency-layout.ts)、[表单校验](client/tests/layout/form-validation-layout.ts)、[分栏浏览器](client/tests/layout/right-split-browser-layout.ts)、[任务看板回放](client/tests/layout/board-pcb-layout.ts)、[Project 终端](client/tests/layout/project-terminal-layout.ts)、[Explorer 文件浏览](client/tests/layout/right-sidebar-explorer-layout.ts)、[离线状态](client/tests/layout/offline-layout.ts)、[Skills 同步](client/tests/layout/skill-layout.ts)、[Plugins 配置](client/tests/layout/plugin-layout.ts)、[设置界面](client/tests/layout/settings-layout.ts)、[浅色与深色主题](client/tests/layout/appearance-layout.ts)、[视觉基线](client/tests/layout/ui-baseline-layout.ts) |
 
 构建完成后，可在仓库根目录使用 `node` 单独复现任意场景：
 
@@ -168,10 +169,9 @@ client/dist/tests/layout/pane-layout.js
 client/dist/tests/layout/project-home-layout.js
 client/dist/tests/layout/attachment-layout.js
 client/dist/tests/layout/board-nav-layout.js
-client/dist/tests/layout/org-layout.js
+client/dist/tests/layout/roles-layout.js
 client/dist/tests/layout/sidebar-rail-layout.js
 client/dist/tests/layout/efficiency-layout.js
-client/dist/tests/layout/catch-up-layout.js
 client/dist/tests/layout/form-validation-layout.js
 client/dist/tests/layout/right-split-browser-layout.js
 client/dist/tests/layout/board-pcb-layout.js
@@ -180,6 +180,8 @@ client/dist/tests/layout/right-sidebar-explorer-layout.js
 client/dist/tests/layout/offline-layout.js
 client/dist/tests/layout/skill-layout.js
 client/dist/tests/layout/plugin-layout.js
+client/dist/tests/layout/settings-layout.js
+client/dist/tests/layout/appearance-layout.js
 client/dist/tests/layout/ui-baseline-layout.js
 ```
 

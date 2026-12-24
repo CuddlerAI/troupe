@@ -1020,7 +1020,7 @@ fn managed_writer(
     worker: &HcSession,
 ) -> Result<(Value, Value, std::path::PathBuf, std::path::PathBuf, String)> {
     let manager = setup(c, primary, "", json!([]));
-    let team = claude_team(c, "role:rd");
+    let team = claude_team(c, &manager["projectId"], "role:rd");
     let session = c.call(
         "session.create",
         json!({"name":"managed","managerId":manager["id"],"teamId":team["id"]}),

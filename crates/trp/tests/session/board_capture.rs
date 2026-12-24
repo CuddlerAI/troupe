@@ -69,7 +69,7 @@ trp report Verified --dispatch "$(cat "$HOME/two")" --file "$path" && touch "$HO
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"replay","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"replay","roles":[
         {"roleId":"role:rd","count":1,"cliOrder":profiles,"overrides":"","skills":[]}]}}),
     );
     let session = call(

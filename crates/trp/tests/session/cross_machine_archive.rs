@@ -98,11 +98,6 @@ fn non_primary_write_machine_dirty_unpushed_and_offline_block_archive() -> Resul
         "cliProfile.create",
         json!({"name":"claude","cli":"claude","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"multi","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -117,6 +112,11 @@ fn non_primary_write_machine_dirty_unpushed_and_offline_block_archive() -> Resul
             "worktreeRoot": primary.root().join("worktrees"),
             "hostingUrl": "https://github.com/team/project.git"
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"multi","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
     );
     assert_eq!(
         call(&mut c, "project.checkHosting", json!({"id": project["id"]}))["hostingAccess"],
@@ -346,11 +346,6 @@ fn offline_readonly_machine_records_debts_cleans_trust_and_runs_cleanup_only_whe
         "cliProfile.create",
         json!({"name":"claude","cli":"claude","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -367,6 +362,11 @@ fn offline_readonly_machine_records_debts_cleans_trust_and_runs_cleanup_only_whe
             "prepareCommand": r#"touch "$HOME/primary-prepared""#,
             "cleanupCommand": r#"touch "$HOME/primary-cleaned""#
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let manager = call(
         &mut c,
@@ -683,11 +683,6 @@ fn abandon_preserves_dirty_leftover_on_non_primary_write_machine_and_delete_left
         "cliProfile.create",
         json!({"name":"claude","cli":"claude","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -701,6 +696,11 @@ fn abandon_preserves_dirty_leftover_on_non_primary_write_machine_and_delete_left
             "integrationBranch": "integration",
             "worktreeRoot": primary.root().join("worktrees")
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
     );
     let manager = call(
         &mut c,
@@ -876,11 +876,6 @@ fn local_only_repo_secondary_write_branch_recovery_archives_without_primary_bloc
         "cliProfile.create",
         json!({"name":"claude","cli":"claude","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"local-multi","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -891,6 +886,11 @@ fn local_only_repo_secondary_write_branch_recovery_archives_without_primary_bloc
             "integrationBranch": "integration",
             "worktreeRoot": primary.root().join("worktrees")
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"local-multi","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":2,"overrides":"","skills":[]}]}}),
     );
     let manager = call(
         &mut c,

@@ -121,7 +121,7 @@ fn refresh(state: &Shared, board: &ProjectBoardState, id: Option<&str>) -> Resul
     Ok(json!({"status":status,"widgets":results}))
 }
 
-pub(in crate::control) fn manager_command(
+pub(in crate::control) async fn manager_command(
     state: &Shared,
     session_id: &SessionId,
     method: &str,
@@ -201,13 +201,7 @@ pub(in crate::control) fn manager_command(
         }
         "project.setTeam" => Edit::Team(manager.id, decode("roles", &input["roles"])?),
         "widget.upsert" => {
-            return upsert(
-                &mut state.borrow_mut(),
-                project,
-                session_id,
-                revision,
-                input,
-            );
+            return upsert(state, project, session_id, revision, input).await;
         }
         "widget.layout" => Edit::Layout(decode("layout", &input["layout"])?),
         "widget.import" => {
@@ -230,12 +224,12 @@ pub(in crate::control) fn manager_command(
         "widget.delete" => Edit::Delete(decode("widgetId", &input["widgetId"])?),
         _ => return Err((-32601, "Unknown Manager command").into()),
     };
-    let board = apply_edit(&mut state.borrow_mut(), project, revision, edit)?;
+    let board = apply_edit(state, project, revision, edit, false).await?;
     Ok(json!({"status":"ok","revision":board.revision}))
 }
 
-fn upsert(
-    state: &mut State,
+async fn upsert(
+    state: &Shared,
     project: ProjectId,
     session: &SessionId,
     revision: u64,
@@ -270,7 +264,9 @@ fn upsert(
         project,
         revision,
         Edit::Upsert(widget, placement, Some(session.clone())),
-    )?;
+        false,
+    )
+    .await?;
     if let Some(approval) = board
         .approvals
         .iter()

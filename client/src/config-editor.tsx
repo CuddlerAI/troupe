@@ -11,20 +11,20 @@ type Kind = keyof typeof titles;
 export type ConfigTarget = { kind: Kind; id?: string; projectId?: string };
 const defaultTarget: ConfigTarget = { kind: "team" };
 const descriptions: Record<Kind, string> = {
-  team: "Configure role composition, counts, and model tier order for a reusable team.",
+  team: "Configure role composition, counts, and model tier order for a project team.",
   project: "Register repository paths and rules for a project.",
   manager: "Assign project scope, default team, and model tier order for a Manager.",
-  role: "Define role instructions and code-write permissions.",
+  role: "Define global role responsibilities and code-write permissions.",
   machineProfile: "Select shared skills to sync onto machines using this profile.",
 };
 type Template = Snapshot["teams" | "projects" | "managers" | "roles" | "machineProfiles"][number];
 type Named = { id: string; config: { name: string } };
 type NonCliProfileNamed = Named & { config: { flags?: never } };
 
-function Options({ rows, value, placeholder = "Select" }: {
-  rows: NonCliProfileNamed[]; value?: string | null; placeholder?: string;
+function Options({ rows, value }: {
+  rows: NonCliProfileNamed[]; value?: string | null;
 }) {
-  return <><option value="">{placeholder}</option>
+  return <><option value="">Select</option>
     {value && !rows.some(r => r.id === value) && <option value={value}>Deleted ({value})</option>}
     {rows.map(row => <option key={row.id} value={row.id}>{row.config.name}</option>)}</>;
 }
@@ -40,7 +40,7 @@ function Members({ roles, snapshot }: { roles: TeamRole[]; snapshot: Snapshot })
       <label>Count<input type="number" min="0" max="65535" name="count" defaultValue={data.count} required /></label>
       <Order profiles={snapshot.cliProfiles} order={data.cliOrder} name={`order-${key}`} />
       <input type="hidden" name="memberKey" value={key} />
-      <label>Team overrides<textarea name="overrides" defaultValue={data.overrides} /></label>
+      <label>Project role rules<textarea name="overrides" defaultValue={data.overrides} /></label>
       <input type="hidden" name="skills" value={JSON.stringify(data.skills)} />
       <SkillPicker packs={snapshot.skillPacks} selected={data.skills} change={skills =>
         setMembers(members.map(m => m.key === key ? { key, data: { ...data, skills } } : m))} />
@@ -111,7 +111,7 @@ export function projectConfig(text: (key: string) => string): Omit<ProjectConfig
     prepareCommand: text("prepareCommand") || null, cleanupCommand: text("cleanupCommand") || null, repositories };
 }
 
-function Fields({ kind, row, snapshot }: { kind: Kind; row?: Template; snapshot: Snapshot }) {
+function Fields({ kind, row, snapshot, projectId }: { kind: Kind; row?: Template; snapshot: Snapshot; projectId?: string | null }) {
   const cfg = row?.config;
   if (kind === "team") return <Members snapshot={snapshot} roles={cfg && "roles" in cfg ? cfg.roles : []} />;
   if (kind === "project") {
@@ -121,8 +121,9 @@ function Fields({ kind, row, snapshot }: { kind: Kind; row?: Template; snapshot:
   }
   if (kind === "manager") {
     const m = cfg && "scope" in cfg ? cfg : undefined;
+    const teams = snapshot.teams.filter(team => projectId && team.projectId === projectId);
     return <><label>Scope<input name="scope" defaultValue={m?.scope} required /></label>
-      <label>Default Team<select name="defaultTeamId" required defaultValue={m?.defaultTeamId ?? ""}><Options rows={snapshot.teams} value={m?.defaultTeamId} /></select></label>
+      <label>Default Team<select key={projectId} name="defaultTeamId" required defaultValue={m?.defaultTeamId ?? ""}><Options rows={teams} /></select></label>
       <Order profiles={snapshot.cliProfiles} order={m?.cliOrder ?? []} name="cliOrder" />
       <label>Handbook<textarea name="handbook" defaultValue={m?.handbook} /></label></>;
   }
@@ -146,12 +147,13 @@ async function save(client: ControlClient, kind: Kind, id: string | undefined, f
   const projectId = text("projectId");
   switch (kind) {
     case "team": {
+      if (!id && !projectId) throw Error("Select a project for this team.");
       const roles = all("memberKey").map((key, i) => ({
         roleId: all("roleId")[i], count: Number(all("count")[i]), cliOrder: order(`order-${key}`),
         overrides: all("overrides")[i], skills: JSON.parse(all("skills")[i]),
       }));
       const config = { name, roles };
-      return id ? client.call("team.update", { id, config }) : client.call("team.create", { projectId: projectId || null, config });
+      return id ? client.call("team.update", { id, config }) : client.call("team.create", { projectId, config });
     }
     case "role": {
       const config = { name, instructions: text("instructions"), writesCode: form.has("writesCode") };
@@ -181,7 +183,7 @@ export function ConfigEditor({ client, snapshot, importLinksProblem = null, init
   const nameInput = useRef<HTMLInputElement>(null);
   const kind = location.kind;
   const select = (id: string) => setLocation({ ...location, id });
-  const rows: Template[] = snapshot[`${kind}s`];
+  const rows: Template[] = kind === "team" ? snapshot.teams.filter(team => team.projectId) : snapshot[`${kind}s`];
   const id = location.id ?? rows[0]?.id ?? "";
   const row = rows.find(r => r.id === id);
   const owner = row && "projectId" in row ? row.projectId : location.projectId;
@@ -213,16 +215,12 @@ export function ConfigEditor({ client, snapshot, importLinksProblem = null, init
           {row && (kind === "role" || kind === "project") && <LinkState problem={importLinksProblem}
             link={"sourceLink" in row ? row.sourceLink : "rulesLink" in row ? row.rulesLink : null} />}
           <label>Name<input ref={nameInput} name="name" required defaultValue={row?.config.name} /></label>
-          {(kind === "team" || kind === "manager") && <label>Project<select name="projectId" disabled={!!row} defaultValue={owner ?? ""} required={kind === "manager"}>
-            <Options rows={snapshot.projects} value={owner} placeholder={kind === "team" ? "Global" : "Select"} /></select></label>}
-          <Fields kind={kind} row={row} snapshot={snapshot} />
+          {(kind === "team" || kind === "manager") && <label>Project<select name="projectId" disabled={!!row} value={owner ?? ""} required
+            onChange={event => setLocation({ ...location, projectId: event.currentTarget.value })}>
+            <Options rows={snapshot.projects} value={owner} /></select></label>}
+          <Fields kind={kind} row={row} snapshot={snapshot} projectId={owner} />
           <button className="config-save" disabled={busy}>Save</button>
         </form>}
-      {kind === "team" && row && !owner && snapshot.projects.length > 0 &&
-        <form onSubmit={event => { event.preventDefault(); const projectId = String(new FormData(event.currentTarget).get("projectId"));
-          void action(async () => { const copy = await client.call("team.copy", { teamId: row.id, projectId }); select(copy.id); report("Copied"); });
-        }}><label>Copy to Project<select name="projectId" required><Options rows={snapshot.projects} /></select></label>
-          <button className="btn btn-sm" disabled={busy}>Create project copy</button></form>}
       {message && <p role="status">{message}</p>}
     </div></div></section>;
 }

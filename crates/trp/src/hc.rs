@@ -372,6 +372,11 @@ pub(crate) fn input_unsettled(e: &anyhow::Error) -> bool {
         .is_some_and(|e| e.input_unsettled)
 }
 
+pub(crate) fn send_finished(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HcError>()
+        .is_some_and(|e| e.method == "terminal.send" && e.kind == "finished")
+}
+
 #[derive(Debug)]
 struct HcError {
     input_unsettled: bool,

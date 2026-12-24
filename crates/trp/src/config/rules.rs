@@ -62,7 +62,7 @@ pub fn compose(layers: &[&str]) -> Result<String, Fault> {
     Ok(layers
         .iter()
         .copied()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n"))
 }

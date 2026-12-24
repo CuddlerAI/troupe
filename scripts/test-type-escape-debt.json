@@ -1,6 +1,5 @@
 {
   "client/tests/answer-flow.test.tsx": 2,
-  "client/tests/catch-up-ui.test.tsx": 1,
   "client/tests/composer-attachments.test.tsx": 4,
   "client/tests/composer-completion.test.tsx": 2,
   "client/tests/composer-editing.test.tsx": 1,
@@ -18,12 +17,8 @@
   "client/tests/layout/pane-layout.ts": 5,
   "client/tests/layout/window-dialogs.ts": 2,
   "client/tests/machine-profile-ui.test.tsx": 1,
-  "client/tests/offline-ui.test.tsx": 1,
-  "client/tests/org-registry-ui.test.tsx": 1,
-  "client/tests/plugin-ui.test.tsx": 3,
   "client/tests/relay.test.ts": 1,
-  "client/tests/skill-ui.test.tsx": 1,
   "client/tests/terminal-dom.test.tsx": 3,
-  "client/tests/v2-orca-ui.test.tsx": 19,
+  "client/tests/v2-orca-ui.test.tsx": 18,
   "client/tests/window-chrome-main.test.ts": 1
 }

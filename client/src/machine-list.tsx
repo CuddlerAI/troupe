@@ -1,3 +1,4 @@
+import { themedTerminal } from "./terminal-theme";
 import { useEffect, useId, useRef, useState } from "react";
 import { useStore } from "zustand";
 import type { ControlClient } from "./control-client";
@@ -113,7 +114,7 @@ function Terminal({
     let cleanup: (() => void) | undefined;
     void import("@xterm/xterm").then(({ Terminal }) => {
       if (disposed || !element.current) return;
-      const term = new Terminal({ cols: 80, rows: 16, convertEol: true });
+      const term = themedTerminal(new Terminal({ cols: 80, rows: 16, convertEol: true }));
       term.open(element.current);
       const p = api.login(
         terminal,
@@ -136,7 +137,7 @@ function Terminal({
       cleanup?.();
     };
   }, [terminal, api]);
-  return <div ref={element} aria-label="SSH login terminal" />;
+  return <div className="inline-login-terminal" ref={element} aria-label="SSH login terminal" />;
 }
 
 type LocalRoutes = Record<string, string>;

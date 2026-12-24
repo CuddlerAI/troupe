@@ -34,6 +34,19 @@ pub struct Update<I, C> {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewProject {
+    #[serde(flatten)]
+    pub config: ProjectConfig,
+    #[serde(default = "use_repo_config_by_default")]
+    pub use_repo_config: bool,
+}
+
+fn use_repo_config_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewManager {
     pub project_id: ProjectId,
     pub config: ManagerConfig,
@@ -42,7 +55,7 @@ pub struct NewManager {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewTeam {
-    pub project_id: Option<ProjectId>,
+    pub project_id: ProjectId,
     pub config: TeamConfig,
 }
 
@@ -198,6 +211,17 @@ pub struct ConversationSend {
     pub mode: ConversationSendMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<ConversationQuote>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationEditAndResend {
+    pub session_id: SessionId,
+    pub entry_id: String,
+    pub text: String,
+    #[serde(default)]
+    #[schemars(length(max = 5))]
+    pub attachment_ids: Vec<AttachmentId>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -390,13 +414,6 @@ pub struct ResolveTeamRole {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CloneTeam {
-    pub team_id: TeamId,
-    pub project_id: ProjectId,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Install {
     pub machine_id: MachineId,
     pub tools: Vec<Tool>,
@@ -441,84 +458,30 @@ pub struct PinPack {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PinOrgRegistry {
-    pub id: OrgRegistryId,
-    #[schemars(regex(pattern = "^([a-f0-9]{40}|[a-f0-9]{64})$"))]
-    pub commit: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum OrgRoleResolution {
-    #[serde(rename_all = "camelCase")]
-    ReuseExisting { role_slug: String, role_id: RoleId },
-    #[serde(rename_all = "camelCase")]
-    CreateCopy { role_slug: String, new_name: String },
-    #[serde(rename_all = "camelCase")]
-    OverwriteExisting { role_slug: String, role_id: RoleId },
+pub struct PreviewPackUpdate {
+    pub pack_id: SkillPackId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgModelBinding {
-    pub role_slug: String,
-    #[schemars(length(min = 1, max = 5))]
-    pub cli_order: Vec<CliProfileId>,
+pub struct StartSkillPackImport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: SkillSource,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgSkillBinding {
-    pub role_slug: String,
-    pub source_url: String,
-    pub skill: String,
-    pub pack_id: Option<SkillPackId>,
+pub struct CancelSkillPackImport {
+    pub id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgImportTeam {
-    pub registry_id: OrgRegistryId,
-    pub team_slug: String,
-    pub target_team_name: Option<String>,
-    pub project_id: Option<ProjectId>,
-    pub role_resolutions: Vec<OrgRoleResolution>,
-    pub model_bindings: Vec<OrgModelBinding>,
-    pub skill_bindings: Vec<OrgSkillBinding>,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgImportResult {
-    pub team: Team,
-    pub created_roles: Vec<Role>,
-    pub updated_roles: Vec<Role>,
-    pub reused_role_ids: Vec<RoleId>,
-    pub missing_skills: Vec<PortableSkillRef>,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgPreviewPublish {
-    pub registry_id: OrgRegistryId,
-    pub team_id: TeamId,
-    pub team_slug: Option<String>,
-    pub description: Option<String>,
-    pub path_replacements: std::collections::BTreeMap<String, String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct OrgPublishTeam {
-    pub registry_id: OrgRegistryId,
-    pub team_id: TeamId,
-    pub team_slug: String,
-    pub description: Option<String>,
-    pub branch_name: Option<String>,
-    pub pr_title: Option<String>,
-    pub pr_body: Option<String>,
-    pub path_replacements: std::collections::BTreeMap<String, String>,
-    pub allow_remaining_paths: bool,
+pub struct CheckPackUpdates {
+    pub pack_id: SkillPackId,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -672,6 +635,37 @@ pub struct DirectoryProbeResult {
     pub kind: Option<DirectoryKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub has_dot_troupe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dot_troupe: Option<DotTroupeSummary>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DotTroupeRoleSummary {
+    pub role: String,
+    pub name: Option<String>,
+    pub writes_code: bool,
+    pub has_global_role: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_role_id: Option<crate::ids::RoleId>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DotTroupeSummary {
+    pub name: Option<String>,
+    pub integration_branch: Option<String>,
+    pub tracker_url: Option<String>,
+    pub role_count: usize,
+    pub roles: Vec<DotTroupeRoleSummary>,
+    pub has_rules: bool,
+    pub has_manager: bool,
+    pub has_dashboard: bool,
+    pub pending_commands_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -680,6 +674,8 @@ pub struct ListDirectoriesParams {
     pub machine_id: MachineId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -744,4 +740,50 @@ pub struct TestModelParams {
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EffectiveSkillsParams {
+    pub machine_id: MachineId,
+    pub cli: Cli,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<TeamId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<RoleId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InspectSkillConflicts {
+    pub machine_id: MachineId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillConflictDecision {
+    pub skill: String,
+    pub resolution: SkillConflictResolution,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolveSkillConflicts {
+    pub machine_id: MachineId,
+    pub decisions: Vec<SkillConflictDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreSkillConflictBackup {
+    pub machine_id: MachineId,
+    pub backup_id: String,
 }

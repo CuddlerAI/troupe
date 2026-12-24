@@ -43,6 +43,7 @@ async def handle(reader, writer):
     status_watch = False
     is_killer = False
     cancelled_launch = False
+    rejected_input = None
     upstream, core = await asyncio.open_unix_connection(target, limit=2**22)
     try:
         while request := await reader.readline():
@@ -214,6 +215,31 @@ async def handle(reader, writer):
             if mode == "uncertain-attachment-send" and method == "terminal.send":
                 writer.close()
                 return
+            if mode == "hold-role-send" and method == "terminal.send" and trace.with_suffix(".arm").exists() and not trace.exists():
+                replace_text(trace, params["terminal"])
+                await asyncio.wait_for(wait_for_release(), timeout=45)
+            if mode == "retry-input" and method in ("terminal.send", "terminal.get"):
+                arm = trace.with_suffix(".arm")
+                if method == "terminal.get" and rejected_input:
+                    if trace.with_suffix(".checked").exists():
+                        replace_text(trace.with_suffix(".polled-again"), params["terminal"])
+                    replace_text(trace.with_suffix(".checked"), params["terminal"])
+                    if trace.with_suffix(".hold").exists():
+                        await asyncio.wait_for(wait_for_release(), timeout=10)
+                if method == "terminal.send" and arm.exists():
+                    if rejected_input:
+                        replace_text(trace.with_suffix(".retried"), params["terminal"])
+                    if not trace.with_suffix(".release").exists():
+                        kind = arm.read_text()
+                        rejected_input = params["terminal"]
+                        replace_text(trace, rejected_input)
+                        error = dict(code=-32000, message=kind, data=dict(kind=kind))
+                        if kind == "unsettled":
+                            error["message"] = f"{rejected_input} is still starting: its output has not settled"
+                            error["data"] = dict(kind="unavailable", hint="nothing was typed; retry after startup")
+                        writer.write(json.dumps(dict(jsonrpc="2.0", id=rpc["id"], error=error)).encode() + b"\n")
+                        await writer.drain()
+                        continue
             if mode == "hold-manager-handoff":
                 if method == "file.write" and "/handoff-manager-" in params["path"]:
                     replace_text(trace, params["path"])
@@ -470,7 +496,7 @@ async def handle(reader, writer):
                     replace_text(trace.with_suffix(".missing"), params["terminal"])
                     return
             if method == "events.subscribe":
-                observe_exit = status_watch and mode in ("hold-exit-screen", "hold-input-ack", "hold-launch-get", "ordered-crash-exits", "checking-screen-read")
+                observe_exit = status_watch and mode in ("hold-exit-screen", "hold-input-ack", "hold-role-send", "hold-launch-get", "ordered-crash-exits", "checking-screen-read")
                 if observe_exit:
                     rows = json.loads(response).get("result", {}).get("terminals", [])
                     for row in rows:
@@ -492,6 +518,8 @@ async def handle(reader, writer):
                             return
                 return
     finally:
+        if rejected_input:
+            replace_text(trace.with_suffix(".closed"), rejected_input)
         if cancelled_launch:
             replace_text(trace.with_suffix(".finished"), "closed")
         core.close()

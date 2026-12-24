@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { archiveTimestampOf, formatBucketArchiveTime, formatCompactArchiveTime, formatFullArchiveTime,
+import { archiveBucketOf, archiveTimestampOf, formatBucketArchiveTime, formatCompactArchiveTime, formatFullArchiveTime,
   groupArchivedByTimeBucket, sortArchivedSessions } from "../src/archive-time";
 import type { ArchiveRecord } from "../src/generated/contract";
 
@@ -25,6 +25,14 @@ test("archive ordering uses instants, then name and ID, leaving missing and inva
   const sorted = sortArchivedSessions(sessions, dates);
   assert.deepEqual(sorted.map(s => s.id), ["b", "z", "x", "y", "a", "c"]);
   assert.equal(sessions[0].id, "c");
+});
+
+test("a single archive uses local calendar days and falls back to Older for unknown dates", () => {
+  assert.equal(archiveBucketOf(local(17, 0), now), "today");
+  assert.equal(archiveBucketOf(local(16, 23), now), "yesterday");
+  assert.equal(archiveBucketOf(local(10), now), "week");
+  assert.equal(archiveBucketOf(local(9), now), "month");
+  for (const time of [local(0), "invalid", null, undefined]) assert.equal(archiveBucketOf(time, now), "older");
 });
 
 test("local calendar boundaries include day seven and omit empty buckets across month and year changes", () => {

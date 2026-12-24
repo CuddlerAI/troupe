@@ -177,7 +177,7 @@ async function checkStandardControlRow(page: Page) {
 
 async function checkControlRow(page: Page, size: string, out: string) {
   await page.locator(".tree-project-row").waitFor();
-  assert.equal(await page.locator(".sidebar-head").count(), 0, "Omit the entire reminder row without Catch up or waiting");
+  assert.equal(await page.locator(".sidebar-head").count(), 0, "Omit the entire reminder row when nothing is waiting");
   const title = await bounds(page.locator(".main .topbar"));
   assert.equal((await bounds(page.locator(".sidebar-workspace-split"))).y, title.y + title.height,
     "Start the Project rail at the main title bar boundary");
@@ -213,55 +213,10 @@ async function checkControlRow(page: Page, size: string, out: string) {
   console.log(size + " passed 44px alignment, outside click focus return and wide/narrow host hints");
 }
 
-async function checkCatchUpRow(page: Page, size: string, out: string) {
-  await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+async function checkNamePriority(page: Page, size: string, out: string) {
   const head = page.locator(".sidebar-head");
-  const catchUp = head.getByRole("button", { name: "Catch up", exact: true });
-  await catchUp.waitFor();
-  assert.equal(await head.locator(".pending-pill").count(), 0);
-  const trigger = page.getByRole("button", { name: "Control plane connection" });
-  const name = trigger.getByRole("status");
-  const host = trigger.getByText("gpu-box-01", { exact: true });
-  assert.equal(await name.textContent(), "GPU1");
-  await checkFullLabel(host);
-  await minimizeSidebar(page);
-  await checkWorkspaceBar(page, true);
-  await page.mouse.move(0, 0);
-  await checkFullLabel(name);
-  await checkHost(host, "hidden");
-  await checkReminderStrip(page);
-  await page.screenshot({ path: join(out, "control-switcher-catchup-200-" + size + ".png") });
-  assert.ok(await catchUp.evaluate(el => parseFloat(getComputedStyle(el).borderTopWidth) >= 1)
-    && await usesColorToken(catchUp, "borderTopColor", "--border"), "Give Catch up a visible border");
-  const durations = () => catchUp.evaluate(el => getComputedStyle(el).transitionDuration.split(", "));
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  assert.ok((await durations()).every(time => time === "0s"), "Disable Catch up transitions for reduced motion");
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  assert.ok((await durations()).every(time => time === "0.14s"), "Match the switcher's 140ms hover transition");
-  await catchUp.hover();
-  await catchUp.evaluate(async el => { await Promise.all(el.getAnimations().map(animation => animation.finished)); });
-  assert.ok(await usesColorToken(catchUp, "backgroundColor", "--secondary")
-    && await usesColorToken(catchUp, "borderTopColor", "--border-strong")
-    && await usesColorToken(catchUp, "color", "--foreground"), "Highlight the Catch up button on hover");
-  await checkUiBaseline(page, size + " Catch up hover");
-  await catchUp.click();
-  await page.getByRole("region", { name: "Catch-up items" }).waitFor();
-  assert.equal(await head.count(), 0, "Reclaim the reminder row when Catch up is reopened");
-  assert.equal((await bounds(page.locator(".sidebar-workspace-split"))).y, 44);
-  console.log(size + " passed 200px macOS sidebar: full GPU1 and independent Catch up row");
-}
-
-async function checkNamePriority(page: Page, size: string, out: string, reminder: "catchup" | "waiting") {
-  const head = page.locator(".sidebar-head");
-  const catchUp = head.getByRole("button", { name: "Catch up", exact: true });
-  if (reminder === "catchup") {
-    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
-    await catchUp.waitFor();
-    assert.equal(await head.locator(".pending-pill").count(), 0);
-  } else {
-    await head.getByRole("button", { name: "1 waiting", exact: true }).waitFor();
-    assert.equal(await catchUp.count(), 0);
-  }
+  await head.getByRole("button", { name: "1 waiting", exact: true }).waitFor();
+  assert.equal(await head.getByRole("button", { name: "Catch up", exact: true }).count(), 0);
   await dragSidebar(page, [200, 240, 255, 265, 270, 272, 273, 276, 277, 308, 340, 260], async width => {
     const trigger = width === 200 ? page.locator(".control-trigger") : await checkStandardControlRow(page);
     const name = trigger.getByRole("status");
@@ -275,9 +230,9 @@ async function checkNamePriority(page: Page, size: string, out: string, reminder
     if (width === 340) await checkFullLabel(host);
     await checkReminderStrip(page);
     await checkOverflow(page);
-    if (width === 200) await page.screenshot({ path: join(out, `control-switcher-development-${reminder}-200-${size}.png`) });
+    if (width === 200) await page.screenshot({ path: join(out, `control-switcher-development-waiting-200-${size}.png`) });
   });
-  console.log(`${size} passed Development with ${reminder}: full name at 270px, whole host at 340px`);
+  console.log(`${size} passed Development with waiting: full name at 270px, whole host at 340px`);
 }
 
 async function checkLongName(page: Page, size: string, out: string) {
@@ -319,9 +274,9 @@ async function checkReminderStrip(page: Page) {
 async function checkHeaderRow(page: Page, waiting: number) {
   const head = page.locator("header.sidebar-head");
   await checkReminderStrip(page);
-  const catchUp = await bounds(head.getByRole("button", { name: "Catch up", exact: true }));
+  assert.equal(await head.getByRole("button", { name: "Catch up", exact: true }).count(), 0);
   const pill = await bounds(head.getByRole("button", { name: waiting + " waiting", exact: true }));
-  assert.ok(catchUp.x <= 12 && pill.x + pill.width >= (await bounds(head)).width - 12, "Align reminders to opposite edges");
+  assert.ok(pill.x + pill.width >= (await bounds(head)).width - 12, "Right-align the waiting reminder");
   return (await bounds(page.locator(".sidebar-window-bar").getByRole("status"))).width;
 }
 
@@ -374,7 +329,7 @@ async function checkSidebarWidthRange(page: Page, size: string) {
 async function checkSettingsBar(page: Page, size: string) {
   await checkWorkspaceBar(page, true);
   const bar = await bounds(page.locator(".sidebar-window-bar"));
-  const search = await bounds(page.getByRole("textbox", { name: "Search settings" }));
+  const search = await bounds(page.getByRole("combobox", { name: "Search settings" }));
   assert.ok(search.y - (bar.y + bar.height) >= 8, "Keep at least 8px above Search settings on the 4px spacing grid");
   await checkUiBaseline(page, size + " Settings sidebar " + bar.width + "px");
 }
@@ -454,11 +409,12 @@ async function check(page: Page, size: string, out: string) {
   await manage.waitFor({ state: "hidden" });
   console.log(size + " passed Tailscale connection and management layouts with no horizontal overflow and clickable actions");
   await checkWindowDialogs(page, size, out);
-  if (size === "1280x800") await checkNamePriority(page, size, out, "waiting");
+  if (size === "1280x800") await checkNamePriority(page, size, out);
   else await dragSidebar(page, [260], () => checkOverflow(page));
-  await page.getByRole("button", { name: "Dismiss", exact: true }).click();
   const head = page.locator("header.sidebar-head");
-  await head.getByRole("button", { name: "Catch up", exact: true }).waitFor();
+  assert.equal(await page.locator(".catch-up").count(), 0);
+  assert.equal(await head.getByRole("button", { name: "Catch up", exact: true }).count(), 0);
+  await head.getByRole("button", { name: "1 waiting", exact: true }).waitFor();
   await checkHost(trigger.getByText("work-node"), "hidden");
   assert.equal((await bounds(page.locator("aside.sidebar"))).width, 260);
   const padding = await head.getByRole("button", { name: "1 waiting", exact: true }).evaluate(el => {
@@ -561,15 +517,6 @@ async function setup(page: Page, loginRequired = true, profileName: string | nul
   }, { loginRequired, profileName, platform });
 }
 
-function deliveredScenario(host = "gpu-box-01") {
-  const scenario = sessionScenario();
-  scenario.control.controlHostName = host;
-  scenario.start();
-  scenario.update({ name: "Manage connections", phase: "delivered" });
-  scenario.updateWorktree({ activity: { kind: "done" } });
-  return scenario.control;
-}
-
 function waitingScenario(count: number) {
   const scenario = sessionScenario();
   scenario.control.controlHostName = "work-node";
@@ -584,11 +531,49 @@ function waitingScenario(count: number) {
   return scenario.control;
 }
 
+function brokenImports(count: number) {
+  const scenario = sessionScenario();
+  scenario.start();
+  for (let i = 1; i <= count; i++) {
+    scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
+      resource: "role", value: { id: `role:import-${i}`, config: { name: `Import ${i}`, instructions: "" },
+        sourceLink: { originalPath: `/team/import-${i}.md`, status: "broken" } },
+    } } });
+  }
+  return scenario.control;
+}
+
+async function checkBrokenImports(page: Page, size: string, count: number) {
+  const wrapper = page.locator(".session-detail .workspace-notices");
+  const notice = wrapper.getByRole("alert", { name: "Import link attention required" });
+  await notice.waitFor();
+  assert.equal(await notice.getByRole("listitem").count(), count);
+  const metrics = await notice.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return {
+      height: rect.height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      maxHeight: Math.ceil(innerHeight * 0.2) + 2,
+      gap: el.closest(".workspace-notices")!.getBoundingClientRect().bottom - rect.bottom,
+    };
+  });
+  const message = `Grid auto rows require definite notice heights such as vh. Avoid percentage max-height (${size}, ${count} broken links, ${JSON.stringify(metrics)})`;
+  if (count === 1) assert.ok(metrics.scrollHeight <= metrics.clientHeight + 1, message);
+  else assert.ok(metrics.height <= metrics.maxHeight, message);
+  assert.ok(metrics.gap <= 2, message);
+  console.log(`${size} passed import notice with ${count} broken link${count === 1 ? "" : "s"}: ${JSON.stringify(metrics)}`);
+}
+
 async function main() {
   function workspace() {
     const task = sessionScenario();
     task.start();
     return showcaseScenario(task, { machine: "gpu-box-01-prod-01-accelerator-remote-machine", model: "gpt-5.4-codex-2026-03-05" });
+  }
+  for (const count of [1, 10]) {
+    await eachWindow(() => brokenImports(count), (page, size) => checkBrokenImports(page, size, count),
+      undefined, ["800x600", "1280x800"]);
   }
   for (const compatible of [false, true]) {
     await eachWindow(() => {
@@ -602,14 +587,11 @@ async function main() {
       await page.addInitScript(() => { Object.assign(window, { desktopVersion: async () => "0.1.1" }); });
     });
   }
-  await eachWindow(() => deliveredScenario("work-node"), (page, size, out) => checkNamePriority(page, size, out, "catchup"),
-    page => setup(page, false), ["1280x800"]);
   await eachWindow(() => {
     const { control } = sessionScenario();
     control.controlHostName = "gpu-box-01";
     return control;
   }, checkLongName, page => setup(page, false, "prod-gpu-cluster-bj-01"), ["1280x800"]);
-  await eachWindow(deliveredScenario, checkCatchUpRow, page => setup(page, false, "GPU1"));
   await eachWindow(() => waitingScenario(1), check, setup);
   await eachWindow(() => {
     const control = workspace();
@@ -626,7 +608,7 @@ async function main() {
   }, page => setup(page, false, "GPU1", "linux"), ["800x600"]);
   for (const [status, count] of [["Development", 12], ["Connected", 1], ["Connected", 12]] as const) {
     await eachWindow(() => waitingScenario(count), async (page, size, out) => {
-      await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+      assert.equal(await page.locator(".catch-up").count(), 0);
       await checkNarrowHeader(page, size, status, count);
       await page.screenshot({ path: join(out, `sidebar-narrow-${status}-${count}-${size}.png`) });
       if (status === "Connected") {

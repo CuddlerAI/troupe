@@ -160,8 +160,10 @@ for (const platform of ["darwin", "linux", "win32"]) {
     await press(help, "Close keyboard shortcuts");
 
     assert.equal(await keydown(document, ",", command), true);
-    const guide = button(required(view, ".sidebar-foot"), /Setup guide/);
-    assert.equal(required(guide, ".settings-shortcut").textContent, "1/2");
+    const settingsFoot = required(view, 'aside[aria-label="Settings navigation"] .sidebar-foot');
+    assert.equal(settingsFoot.querySelectorAll("button").length, 1);
+    assert.ok(required(settingsFoot, ".settings-foot-row"));
+    assert.doesNotMatch(settingsFoot.textContent ?? "", /Setup guide/);
     assert.equal(await keydown(document, ",", command), true);
     required(view, ".sidebar-app-foot .settings-trigger");
   });
@@ -295,7 +297,7 @@ test("palette actions reach their workspace destinations and preserve native dia
   assert.ok(required(view, "dialog[open]").contains(document.activeElement));
   await keydown(document.activeElement!, "Escape");
   await choose("Quick actions", "Settings");
-  required(view, '[aria-label="Settings: Machines & Models"]');
+  required(view, '[aria-label="Settings: Overview"]');
   await choose("Projects", "Troupe");
   required(view, ".project-home");
   await choose("Sessions / Tasks", "Release review");
@@ -435,31 +437,22 @@ test("every visible modal blocks both sidebar shortcuts and guest actions before
   assert.ok(view.querySelector('[aria-label="Explorer panel"]'));
 });
 
-for (const surface of ["Catch-up", "Role configuration"]) {
-  test(`both sidebar shortcuts remain available with ${surface} open`, async t => {
-    const task = draft();
-    if (surface === "Catch-up") task.update({ managerState: { kind: "known", activity: {
-      kind: "blocked", reason: "question", message: "Pick a branch", actions: [],
-    } } });
-    const { view } = await openWorkspace(t, task.control, undefined, undefined, { windowChrome: windowChrome("linux").bridge });
-    if (surface === "Catch-up") await press(view, "Since you were away");
-    else {
-      await press(view, "Show right sidebar");
-      await press(view, "Role config");
-    }
-    const selector = surface === "Catch-up" ? '[aria-label="Catch-up items"]' : '[aria-label="Role configuration"]';
-    const overlayButton = () => required(required(document.body, selector), "button");
-    assert.ok(Number(required(view, ".shell").dataset.overlayCount) > 0);
-    assert.equal(await keydown(overlayButton(), "b", { ctrlKey: true }), true);
-    assertShowInTopbar(view);
-    const wasOpen = Boolean(view.querySelector(".right-sidebar"));
-    assert.equal(await keydown(overlayButton(), "b", { ctrlKey: true, altKey: true }), true);
-    assert.equal(Boolean(view.querySelector(".right-sidebar")), !wasOpen);
-    if (wasOpen) await press(view, "Show right sidebar");
-    assert.equal(await keydown(overlayButton(), "E", { ctrlKey: true, shiftKey: true }), true);
-    assert.ok(view.querySelector('[aria-label="Explorer panel"]'));
-  });
-}
+test("both sidebar shortcuts remain available with Role configuration open", async t => {
+  const task = draft();
+  const { view } = await openWorkspace(t, task.control, undefined, undefined, { windowChrome: windowChrome("linux").bridge });
+  await press(view, "Show right sidebar");
+  await press(view, "Role config");
+  const overlayButton = () => required(required(document.body, '[aria-label="Role configuration"]'), "button");
+  assert.ok(Number(required(view, ".shell").dataset.overlayCount) > 0);
+  assert.equal(await keydown(overlayButton(), "b", { ctrlKey: true }), true);
+  assertShowInTopbar(view);
+  const wasOpen = Boolean(view.querySelector(".right-sidebar"));
+  assert.equal(await keydown(overlayButton(), "b", { ctrlKey: true, altKey: true }), true);
+  assert.equal(Boolean(view.querySelector(".right-sidebar")), !wasOpen);
+  if (wasOpen) await press(view, "Show right sidebar");
+  assert.equal(await keydown(overlayButton(), "E", { ctrlKey: true, shiftKey: true }), true);
+  assert.ok(view.querySelector('[aria-label="Explorer panel"]'));
+});
 
 test("macOS full screen releases and restores traffic-light space on the active window bar", async t => {
   const chrome = windowChrome("darwin", true);
@@ -480,51 +473,68 @@ test("macOS full screen releases and restores traffic-light space on the active 
 test("each Settings section keeps the sidebar toggle in the top row", async t => {
   const { view } = await openWorkspace(t, draft().control);
   await press(view, /Settings/);
-  for (const tab of ["Machines & Models", "Templates", "Plugins", "Skills & Import"]) {
-    await press(required(view, '[aria-label="Settings sections"]'), new RegExp(tab));
+  for (const [navLabel, heading] of [
+    ["Overview", "Overview"],
+    ["Machines & Models", "Machines & Models"],
+    ["Control Plane", "Control Plane & Updates"],
+    ["Roles", "Roles"],
+    ["Plugins", "Plugins"],
+    ["Skills", "Skills"],
+    ["Appearance", "Appearance"],
+    ["Browser", "Browser"],
+  ]) {
+    await press(required(view, '[aria-label="Settings sections"]'), new RegExp(navLabel));
     assertExpanded(view);
     await press(view, "Hide sidebar");
     assertShowInTopbar(view);
-    assert.equal(required(view, ".main > .topbar:first-child strong").textContent, tab);
+    assert.equal(required(view, ".main > .topbar:first-child strong").textContent, heading);
     await press(view, "Show sidebar");
   }
   await press(view, /Back to app/);
   assert.ok(view.querySelector('[aria-label="App sidebar"]'));
 });
 
-test("a collapsed sidebar keeps Catch-up below the Session topbar until dismissed", async t => {
+test("a waiting task keeps the reminder pill in sidebar-head across sidebar collapse without Catch-up", async t => {
   const task = draft();
   task.update({ managerState: { kind: "known", activity: {
     kind: "blocked", reason: "question", message: "Pick a branch", actions: [],
   } } });
   const { view } = await openWorkspace(t, task.control);
   const reminders = () => required(view, ".sidebar-window-bar + header.sidebar-head");
+  assert.ok(!view.querySelector(".catch-up"), "Catch-up bar must not render");
   button(reminders(), "1 waiting");
   assert.equal(reminders().querySelectorAll("button").length, 1);
   await press(view, "Hide sidebar");
-  assertNoticeBelowTopbar(view, ".catch-up");
-  await press(view, "Dismiss");
   assertShowInTopbar(view);
+  assert.ok(!view.querySelector(".catch-up"), "Catch-up bar must not render when sidebar is collapsed");
   await press(view, "Show sidebar");
   const header = reminders();
   required(view, '.sidebar-window-bar > [aria-label="Control plane connection"]');
   assert.equal(header.querySelector(".conn-badge"), null);
-  button(header, "Catch up");
+  assert.equal(header.querySelectorAll("button").length, 1);
   button(header, "1 waiting");
 });
 
-test("reopening Catch up removes the last reminder without replacing the connection status", async t => {
+test("clearing the last waiting task removes sidebar-head without replacing the connection status", async t => {
   const task = draft();
   task.start();
   task.update({ phase: "delivered" });
   task.updateWorktree({ activity: { kind: "done" } });
   const { view } = await openWorkspace(t, task.control);
   assertExpanded(view);
+  assert.ok(!view.querySelector(".catch-up"), "Catch-up bar must not render");
   const status = required(view, ".sidebar-window-bar .conn-badge");
-  await press(view, "Dismiss");
+  await act(async () => {
+    task.update({ managerState: { kind: "known", activity: {
+      kind: "blocked", reason: "question", message: "Pick a branch", actions: [],
+    } } });
+  });
   const header = required(view, ".sidebar-window-bar + header.sidebar-head");
-  assert.equal(header.querySelector(".pending-pill"), null);
-  await press(header, "Catch up");
+  button(header, "1 waiting");
+  assert.equal(header.querySelectorAll("button").length, 1);
+  await act(async () => {
+    task.update({ managerState: { kind: "known", activity: { kind: "idle" } } });
+  });
   assertExpanded(view);
   assert.equal(required(view, ".sidebar-window-bar .conn-badge"), status);
 });

@@ -1,7 +1,11 @@
 use super::*;
 use crate::config::{Catalog, primary_repository};
 use crate::prepare::DirectoryResponse;
-use troupe_contract::config::ProjectConfig;
+use troupe_contract::{
+    config::ProjectConfig,
+    domain::Entity,
+    params::{DotTroupeRoleSummary, DotTroupeSummary},
+};
 
 fn archived_sessions(
     state: &State,
@@ -164,13 +168,18 @@ pub(super) async fn list_directories(
     input: ListDirectoriesParams,
 ) -> Result<DirectoryListResult, Fault> {
     let mut argv = vec!["trp", "list-directories"];
-    if let Some(path) = input.path.as_deref() {
+    if let Some(path) = input.path.as_deref().filter(|path| !path.is_empty()) {
         if path.chars().any(char::is_control) {
             return Err(Fault::invalid(
                 "Directory path cannot contain control characters".into(),
             ));
         }
         argv.push(path);
+    }
+    if let Some(query) = crate::prepare::directory_query(input.query.as_deref())
+        .map_err(|error| Fault::invalid(error.to_string()))?
+    {
+        argv.extend(["--query", query]);
     }
     browser_command(state, &input.machine_id, &argv).await
 }
@@ -189,6 +198,14 @@ pub(super) async fn probe(
     state: &Shared,
     input: ProbeDirectoryParams,
 ) -> Result<DirectoryProbeResult, Fault> {
+    probe_directory(state, input, true).await
+}
+
+async fn probe_directory(
+    state: &Shared,
+    input: ProbeDirectoryParams,
+    include_repo_config: bool,
+) -> Result<DirectoryProbeResult, Fault> {
     if input.path.trim().is_empty() || input.path.chars().any(char::is_control) {
         return Err(Fault::invalid(
             "Directory path cannot be empty or contain control characters".into(),
@@ -204,7 +221,10 @@ pub(super) async fn probe(
         }
         identity(&state, &input.machine_id).with_context(offline)?
     };
-    let argv = ["trp", "probe-directory", &input.path, "probe"];
+    let mut argv = vec!["trp", "probe-directory", &input.path, "probe"];
+    if !include_repo_config {
+        argv.push("--skip-repo-config");
+    }
     let probed: crate::prepare::DirectoryProbe =
         directory_command(state, &input.machine_id, &core, &argv).await?;
     crate::db::record_directory_kind(
@@ -214,11 +234,79 @@ pub(super) async fn probe(
         probed.kind,
     )?;
     let kind = probed.kind.existing();
+    let dot_troupe = probed
+        .dot_troupe
+        .as_ref()
+        .map(|raw| dot_troupe_summary(state, raw));
     Ok(DirectoryProbeResult {
         exists: kind.is_some(),
         kind,
         branch: probed.branch,
+        has_dot_troupe: probed.dot_troupe.is_some(),
+        dot_troupe,
     })
+}
+
+fn dot_troupe_summary(state: &Shared, raw: &Value) -> DotTroupeSummary {
+    let error = raw["error"].as_str().map(str::to_owned);
+    let role_values = raw["roles"].as_array().cloned().unwrap_or_default();
+    let globals = state
+        .borrow()
+        .accepted
+        .entities()
+        .filter_map(|entry| match entry.ok()?.1 {
+            Entity::Role { value } => Some(value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let roles = role_values
+        .iter()
+        .filter_map(|role| {
+            let slug = role["role"].as_str()?.to_owned();
+            let name = role["name"].as_str().map(str::to_owned);
+            let matched = globals
+                .iter()
+                .find(|global| global.id.0 == format!("role:{slug}"))
+                .or_else(|| {
+                    let name = name.as_deref().unwrap_or(&slug);
+                    globals
+                        .iter()
+                        .find(|global| global.config.name.eq_ignore_ascii_case(name))
+                });
+            Some(DotTroupeRoleSummary {
+                role: slug,
+                name,
+                writes_code: role["writesCode"].as_bool().unwrap_or(true),
+                has_global_role: matched.is_some(),
+                matched_role_id: matched.map(|role| role.id.clone()),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut error = error;
+    let mut seen = std::collections::BTreeMap::new();
+    for role in &roles {
+        if let Some(id) = &role.matched_role_id
+            && let Some(previous) = seen.insert(id.0.clone(), role.role.clone())
+            && previous != role.role
+        {
+            error = Some(format!(
+                "Repository Role slugs '{}' and '{}' both map to global Role {}",
+                previous, role.role, id.0
+            ));
+        }
+    }
+    DotTroupeSummary {
+        name: raw["name"].as_str().map(str::to_owned),
+        integration_branch: raw["integrationBranch"].as_str().map(str::to_owned),
+        tracker_url: raw["trackerUrl"].as_str().map(str::to_owned),
+        role_count: raw["roleCount"].as_u64().unwrap_or(roles.len() as u64) as usize,
+        roles,
+        has_rules: raw["hasRules"].as_bool().unwrap_or(false),
+        has_manager: raw["hasManager"].as_bool().unwrap_or(false),
+        has_dashboard: raw["hasDashboard"].as_bool().unwrap_or(false),
+        pending_commands_count: raw["pendingCommandsCount"].as_u64().unwrap_or(0) as usize,
+        error,
+    }
 }
 
 pub(in crate::control) async fn ensure_board_directory(
@@ -246,7 +334,7 @@ pub(in crate::control) async fn ensure_board_directory(
             path: repo.path.clone(),
         }
     };
-    let result = probe(state, input)
+    let result = probe_directory(state, input, false)
         .await
         .map_err(|fault| anyhow::anyhow!(fault.message))?;
     if result.exists {
@@ -264,10 +352,12 @@ pub(in crate::control) async fn probe_project_change(
     req: &Value,
 ) -> Result<(), Fault> {
     let (id, config): (Option<ProjectId>, ProjectConfig) = if method == "project.update" {
-        let update: Update<ProjectId, ProjectConfig> = super::super::params(req)?;
+        let update: troupe_contract::repo_config::RepoConfigUpdate<ProjectId, ProjectConfig> =
+            super::super::params(req)?;
         (Some(update.id), update.config)
     } else {
-        (None, super::super::params(req)?)
+        let create: troupe_contract::params::NewProject = super::super::params(req)?;
+        (None, create.config)
     };
     let Some(repo) = primary_repository(&config) else {
         return Ok(());
@@ -299,7 +389,7 @@ pub(in crate::control) async fn probe_project_change(
         machine_id: repo.machine_id.clone(),
         path: repo.path.clone(),
     };
-    if let Err(fault) = probe(state, input).await {
+    if let Err(fault) = probe_directory(state, input, false).await {
         eprintln!(
             "Directory probe failed while saving Project: {}",
             fault.message

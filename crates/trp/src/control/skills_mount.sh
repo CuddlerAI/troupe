@@ -13,14 +13,7 @@ for dir in "$mount/.claude/skills" "$mount/.agents/skills"; do
 done
 case "$cli" in
   claude) target="$mount/.claude/skills" ;;
-  agy) target="$mount/.agents/skills" ;;
-  codex)
-    if [ "$scope" = chosen ]; then
-      for name do
-        [ -d "$skills/$name" ] || printf '%s\n' "$name"
-      done
-    fi
-    exit 0 ;;
+  agy|codex) target="$mount/.agents/skills" ;;
   *) exit 0 ;;
 esac
 if [ "$scope" = all ]; then

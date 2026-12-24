@@ -5,10 +5,11 @@ import { resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { controlStorage } from "../src/control-storage";
 import type { Entity, Pane, Project, Session } from "../src/generated/contract";
 import { Icon } from "../src/icons";
 import { offlineScenario } from "./offline-scenario";
-import { click, fill } from "./org-dom";
+import { click, fill } from "./dom";
 import { sessionScenario, startingManager } from "./session-scenario";
 import { pane } from "./terminal-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
@@ -46,11 +47,12 @@ function checkFocus(sidebar: Element, project: string | null, count: number) {
   assert.equal(button(sidebar, "All " + count).getAttribute("aria-pressed"), "true", "Reset the status filter on Project changes");
 }
 
-test("the filter toolbar creates tasks for the focused Project even when another Session is selected", async t => {
+test("the filter toolbar creates tasks for the Project selected on the rail", async t => {
   const { control, draft } = projects();
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const sidebar = view.querySelector("aside.sidebar")!;
   await press(sidebar, "Focus project: Docs");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Release guide");
   const create = button(sidebar, "New task in Docs");
   assert.ok(create.matches(".tree-filter > :first-child"), "Place New task first in the filter toolbar");
   assert.equal(create.title, "New task in Docs");
@@ -58,6 +60,312 @@ test("the filter toolbar creates tasks for the focused Project even when another
   assert.ok(button(sidebar.querySelector(".project-focus-header")!, "Project actions: Docs"));
   await click(create);
   assert.ok(view.querySelector('dialog[aria-label="New task for Editor"]'), "Use the Docs Manager");
+});
+
+const recentKey = "troupe.lastSessionByProject";
+
+async function deleteTask(view: Element, task: Session) {
+  const archived = task.phase === "archived";
+  await press(view, "Task actions: " + task.name);
+  await press(document.querySelector('[role="menu"]')!, archived ? "Delete archived task..." : "Delete draft...");
+  await press(document.querySelector(".confirm-dialog")!, archived ? "Delete archived session" : "Delete draft");
+}
+
+test("deleting the selected draft restores the last visit in the same Project before a blocked task", async t => {
+  const { control, guide, publish, docs } = projects();
+  const notes = { ...guide, id: "session:notes", name: "Notes" };
+  publish({ resource: "session", value: notes });
+  publish({ resource: "session", value: { ...guide, id: "session:blocked", name: "Blocked",
+    managerState: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Ready?", actions: [] } } } });
+  const storage = controlStorage(window.localStorage, "delete-recent");
+  const { view } = await openWorkspace(t, control, undefined, notes.id, { storage });
+  await press(view, /^Release guide/);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  await deleteTask(view, guide);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, notes.name);
+  checkFocus(view, "Docs", 2);
+  assert.equal(JSON.parse(storage.getItem(recentKey)!)[docs.id][0], notes.id);
+  await deleteTask(view, notes);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Blocked");
+  checkFocus(view, "Docs", 1);
+});
+
+test("immediately deleting the initial draft uses cold priority within its Project", async t => {
+  const { control, guide, publish } = projects();
+  publish({ resource: "session", value: { ...guide, id: "session:idle", name: "Idle" } });
+  publish({ resource: "session", value: { ...guide, id: "session:running", name: "Running", conversationState: { kind: "replying" } } });
+  const storage = controlStorage(window.localStorage, "delete-cold");
+  const { view } = await openWorkspace(t, control, undefined, guide.id, { storage });
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  await deleteTask(view, guide);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Running");
+  checkFocus(view, "Docs", 2);
+});
+
+for (const phase of ["draft", "archived"] as const) {
+  test(`deleting the selected ${phase} task opens its Project Home when only archives remain`, async t => {
+    const { control, draft, guide, publish } = projects();
+    const selected = { ...guide, phase };
+    publish({ resource: "session", value: selected });
+    publish({ resource: "session", value: { ...guide, id: "session:old", name: "Old", phase: "archived" } });
+    const { view } = await openWorkspace(t, control, undefined, draft.id);
+    await press(view, "Focus project: Docs");
+    if (phase === "archived") await press(view, /^Release guide/);
+    assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+    await deleteTask(view, selected);
+    assert.ok(view.querySelector(".project-home"));
+    assert.ok(view.querySelector('.tree-project-row[aria-current="page"]'));
+    checkFocus(view, "Docs", 0);
+  });
+}
+
+test("deleting a selected archive returns to its Project's active task without a visit for the archive", async t => {
+  const { control, guide, publish } = projects();
+  const archived: Session = { ...guide, id: "session:old", name: "Old", phase: "archived" };
+  publish({ resource: "session", value: archived });
+  const storage = controlStorage(window.localStorage, "delete-archive");
+  const { view } = await openWorkspace(t, control, undefined, archived.id, { storage });
+  assert.equal(storage.getItem(recentKey), null);
+  await deleteTask(view, archived);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  checkFocus(view, "Docs", 1);
+});
+
+for (const hasTasks of [true, false]) {
+  test(`reloading a deleted Session restores its open Project with ${hasTasks ? "a remaining task" : "no tasks and another closed Project"}`, async t => {
+    const { control, draft, docs, guide, publish } = projects();
+    const storage = controlStorage(window.localStorage, "deleted-on-reload-" + hasTasks);
+    storage.setItem(recentKey, JSON.stringify({ [docs.id]: ["session:deleted", guide.id] }));
+    if (!hasTasks) {
+      for (const { id } of [draft, guide]) {
+        control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "session", id } } });
+      }
+      publish({ resource: "project", value: { ...docs, id: "project:old", closed: true, config: { ...docs.config, name: "Old" } } });
+    }
+    const { view } = await openWorkspace(t, control, undefined, "session:deleted", { storage });
+    if (hasTasks) assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+    else assert.ok(view.querySelector(".project-home"));
+    checkFocus(view, "Docs", hasTasks ? 1 : 0);
+  });
+}
+
+test("deleting an unselected draft preserves the current Session and its open split", async t => {
+  const { control, guide, publish } = projects();
+  const notes = { ...guide, id: "session:notes", name: "Notes" };
+  publish({ resource: "session", value: notes });
+  const { view } = await openWorkspace(t, control, undefined, guide.id);
+  await press(view, "Show right sidebar");
+  assert.ok(view.querySelector(".right-split"));
+  await deleteTask(view, notes);
+  assert.ok(view.querySelector(".right-split"));
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  checkFocus(view, "Docs", 1);
+});
+
+test("removing the selected Project falls back even if its archive is still in the snapshot", async t => {
+  const { control, draft, guide, docs, publish } = projects();
+  publish({ resource: "session", value: { ...guide, phase: "archived" } });
+  const { view } = await openWorkspace(t, control, undefined, guide.id);
+  await act(async () => control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "project", id: docs.id } } }));
+  assert.equal(view.querySelector(".topbar-task")?.textContent, draft.name);
+  checkFocus(view, "Troupe", 1);
+});
+
+for (const reopen of [false, true]) {
+  test(`deleting an explicitly selected archive after ${reopen ? "reopening" : "closing"} its Project respects the current owner`, async t => {
+    const { control, draft, guide, docs, publish } = projects();
+    const archived: Session = { ...guide, phase: "archived" };
+    publish({ resource: "session", value: archived });
+    publish({ resource: "project", value: { ...docs, closed: true } });
+    const { view } = await openWorkspace(t, control, undefined, draft.id);
+    await press(view, "All projects overview");
+    await click(view.querySelector<HTMLElement>(".closed-projects summary")!);
+    await click(view.querySelector<HTMLButtonElement>(".closed-project-row")!);
+    await press(view, /^Release guide/);
+    assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+    if (reopen) await act(async () => publish({ resource: "project", value: docs }));
+    await deleteTask(view, archived);
+    if (reopen) assert.ok(view.querySelector(".project-home"));
+    else assert.equal(view.querySelector(".topbar-task")?.textContent, draft.name);
+    checkFocus(view, reopen ? "Docs" : "Troupe", reopen ? 0 : 1);
+  });
+}
+
+test("Project Home ignores a Session with the same ID and the rail restores the previous task", async t => {
+  const { control, draft, projectId, publish } = projects();
+  publish({ resource: "session", value: { ...draft, id: projectId, name: "Same ID" } });
+  const storage = controlStorage(window.localStorage, "same-id");
+  const { view } = await openWorkspace(t, control, undefined, draft.id, { storage });
+  await click(view.querySelector<HTMLButtonElement>(".tree-project-row")!);
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(storage.getItem("troupe.selectedSession"), draft.id, "A Project ID must not select a matching Session on Project Home");
+  assert.deepEqual(JSON.parse(storage.getItem(recentKey)!), { [projectId]: [draft.id] });
+  await press(view, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, draft.name);
+});
+
+test("rail and All cards resume each Project's task and view without opening drawers or carrying a Role split", async t => {
+  const { control, draft, guide, publish } = projects();
+  publish({ resource: "session", value: { ...draft, id: "session:plan", name: "Plan" } });
+  publish({ resource: "session", value: { ...guide, id: "session:notes", name: "Notes" } });
+  const { view } = await openWorkspace(t, control, undefined, draft.id, { storage: controlStorage(window.localStorage, "views") });
+  const sidebar = view.querySelector("aside.sidebar")!;
+  const check = (name: string, mode: string) => {
+    assert.equal(view.querySelector(".topbar-task")?.textContent, name);
+    assert.equal(view.querySelector(".stage-split")?.getAttribute("data-active-view"), mode);
+  };
+  await press(sidebar, /^Plan/);
+  await press(view.querySelector(".topbar")!, "Board");
+  await press(view, "Show right sidebar");
+  assert.ok(view.querySelector(".right-split"));
+  await press(sidebar, "Run 0");
+  await press(sidebar, "Focus project: Troupe");
+  checkFocus(sidebar, "Troupe", 2);
+  check("Plan", "board");
+  assert.ok(view.querySelector(".right-split"));
+  await press(sidebar, "Focus project: Docs");
+  check("Release guide", "chat");
+  assert.equal(view.querySelector(".right-split"), null);
+  await press(sidebar, /^Notes/);
+  await press(sidebar, "All projects overview");
+  check("Notes", "chat");
+  await click(sidebar.querySelector<HTMLButtonElement>('.overview-project button[title="Troupe"]')!);
+  checkFocus(sidebar, "Troupe", 2);
+  check("Plan", "board");
+  checkDrawer(sidebar, "Plan", false);
+  await press(sidebar, "Focus project: Docs");
+  check("Notes", "chat");
+  await press(sidebar, "Focus project: Troupe");
+  check("Plan", "board");
+});
+
+test("archive, static breadcrumb, sidebar header and command palette preserve the last active task", async t => {
+  const { control, draft, projectId, publish } = projects();
+  const plan = { ...draft, id: "session:plan", name: "Plan" };
+  publish({ resource: "session", value: plan });
+  publish({ resource: "session", value: { ...draft, id: "session:old", name: "Old", phase: "archived" } });
+  const storage = controlStorage(window.localStorage, "visits");
+  const { view } = await openWorkspace(t, control, undefined, plan.id, { storage });
+  const sidebar = view.querySelector("aside.sidebar")!;
+  const initial = JSON.stringify({ [projectId]: [plan.id] });
+  assert.equal(storage.getItem(recentKey), initial);
+  await click(sidebar.querySelector<HTMLButtonElement>(".archived-sessions .tree-task-row")!);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Old");
+  assert.equal(storage.getItem(recentKey), initial);
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan");
+  await click(view.querySelector<HTMLElement>(".topbar-project")!);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan");
+  assert.equal(storage.getItem(recentKey), initial);
+  await click(sidebar.querySelector<HTMLButtonElement>(".tree-project-row")!);
+  assert.ok(view.querySelector(".project-home"));
+  assert.equal(storage.getItem(recentKey), initial);
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan");
+  await press(sidebar, "Focus project: Docs");
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true })); });
+  await click(view.querySelector<HTMLElement>('.palette-group[aria-label="Projects"] [title="Troupe"]')!);
+  assert.ok(view.querySelector(".project-home"));
+  checkFocus(sidebar, "Troupe", 2);
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan");
+});
+
+test("switching skips an archived last task, then opens Project Home when the last active task is gone", async t => {
+  const { control, draft, guide, publish, update } = projects();
+  const plan = { ...draft, id: "session:plan", name: "Plan" };
+  publish({ resource: "session", value: plan });
+  const { view } = await openWorkspace(t, control, undefined, plan.id, { storage: controlStorage(window.localStorage, "archive") });
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await press(sidebar, /^Review/);
+  await act(async () => { update({ phase: "archived" }); });
+  const waiting: Session = { ...draft, id: "session:waiting", name: "Urgent",
+    managerState: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Ready?", actions: [] } } };
+  await act(async () => publish({ resource: "session", value: waiting }));
+  await press(sidebar, "Focus project: Docs");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan", "Use prior history before the Waiting lane");
+  await press(sidebar, "Focus project: Docs");
+  await act(async () => {
+    publish({ resource: "session", value: { ...plan, phase: "archived" } });
+    publish({ resource: "session", value: { ...waiting, phase: "archived" } });
+  });
+  await press(sidebar, "Focus project: Troupe");
+  assert.ok(view.querySelector(".project-home"));
+  assert.ok(sidebar.querySelector('.tree-project-row[aria-current="page"]'));
+  await press(sidebar, "Focus project: Troupe");
+  assert.ok(view.querySelector(".project-home"));
+});
+
+test("cold switching picks running and then delivered tasks ahead of an idle task in Waiting", async t => {
+  const { control, draft, guide, publish } = projects();
+  const running: Session = { ...draft, id: "session:running", name: "Implement", conversationState: { kind: "replying" } };
+  publish({ resource: "session", value: { ...draft, id: "session:done", name: "Delivered", phase: "delivered" } });
+  publish({ resource: "session", value: running });
+  const storage = controlStorage(window.localStorage, "cold-switch");
+  const { view } = await openWorkspace(t, control, undefined, guide.id, { storage });
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await press(sidebar, "Focus project: Troupe");
+  assert.deepEqual(taskNames(sidebar), ["Review", "Implement", "Delivered"]);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Implement");
+  await press(sidebar, "Wait 1");
+  assert.deepEqual(taskNames(sidebar), ["Review"]);
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Implement");
+  await press(sidebar, "Focus project: Docs");
+  await act(async () => publish({ resource: "session", value: { ...running, phase: "archived" } }));
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Delivered");
+});
+
+test("without storage, project switching prioritizes blocked tasks until a task is visited in memory", async t => {
+  const { control, draft, guide, publish } = projects();
+  publish({ resource: "session", value: { ...draft, id: "session:running", name: "Running", conversationState: { kind: "replying" } } });
+  publish({ resource: "session", value: { ...draft, id: "session:waiting", name: "Waiting",
+    managerState: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Ready?", actions: [] } } } });
+  const deny = () => { throw new Error("Storage unavailable"); };
+  const { view } = await openWorkspace(t, control, undefined, guide.id, { storage: { getItem: deny, setItem: deny } });
+  await press(view, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Waiting");
+  await press(view, /^Review/);
+  await press(view, "Focus project: Docs");
+  await press(view, "Focus project: Troupe");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, "Review");
+});
+
+test("rebuilding the workspace restores tasks from control storage and isolates a second control plane", async t => {
+  const { control, draft, guide, projectId, docs, publish } = projects();
+  const plan = { ...draft, id: "session:plan", name: "Plan" };
+  const notes = { ...guide, id: "session:notes", name: "Notes" };
+  for (const value of [plan, notes]) publish({ resource: "session", value });
+  const windowStorage = controlStorage(window.localStorage, "preferences");
+  const open = async (context: TestContext, scope: string) => {
+    const storage = controlStorage(window.localStorage, scope);
+    const selected = storage.getItem("troupe.selectedSession") ?? draft.id;
+    return (await openWorkspace(context, control, undefined, selected, { storage, windowStorage })).view;
+  };
+  await t.test("visit two tasks in each Project", async context => {
+    const view = await open(context, "office");
+    await press(view, /^Plan/);
+    await press(view, "Focus project: Docs");
+    await press(view, /^Notes/);
+    assert.deepEqual(JSON.parse(controlStorage(window.localStorage, "office").getItem(recentKey)!), {
+      [projectId]: [plan.id, draft.id], [docs.id]: [notes.id, guide.id],
+    });
+  });
+  await t.test("restore both remembered tasks", async context => {
+    const view = await open(context, "office");
+    assert.equal(view.querySelector(".topbar-task")?.textContent, "Notes");
+    await press(view, "Focus project: Troupe");
+    assert.equal(view.querySelector(".topbar-task")?.textContent, "Plan");
+    await press(view, "Focus project: Docs");
+    assert.equal(view.querySelector(".topbar-task")?.textContent, "Notes");
+  });
+  const view = await open(t, "home");
+  await press(view, "Focus project: Docs");
+  assert.equal(view.querySelector(".topbar-task")?.textContent, guide.name);
+  assert.equal(JSON.parse(controlStorage(window.localStorage, "office").getItem(recentKey)!)[docs.id][0], notes.id);
+  assert.equal(windowStorage.getItem(recentKey), null);
 });
 
 test("the filter field keeps workspace search and clear separate with a Manager, without one and in All", async t => {
@@ -85,7 +393,7 @@ test("the filter field keeps workspace search and clear separate with a Manager,
   }
 });
 
-test("an open PR with all Roles done stays in Draft / Idle until delivery", async t => {
+test("an open PR with all Roles done stays in calm Waiting until delivery without a Draft / Idle lane", async t => {
   const scenario = sessionScenario();
   scenario.start();
   const session = scenario.update({ name: "Review" });
@@ -95,10 +403,15 @@ test("an open PR with all Roles done stays in Draft / Idle until delivery", asyn
     deliveryBranches: [{ branch: "rd/review", state: "open", prUrl: "https://example.org/pull/42" }] });
   const { view } = await openWorkspace(t, scenario.control, undefined, session.id);
   const sidebar = view.querySelector("aside.sidebar")!;
-  const lane = button(sidebar, "Toggle Draft / Idle tasks").closest(".task-lane")!;
+  const lane = button(sidebar, "Toggle Waiting tasks").closest(".task-lane")!;
+  assert.ok(lane.querySelector(".task-lane-header.progress-wait-calm"));
+  assert.equal(lane.querySelector(".lane-sub-badge"), null);
   assert.deepEqual(taskNames(lane), ["Review"]);
   assert.equal(lane.querySelector(".task-pr.open")?.textContent, "#42");
   assert.equal(sidebar.querySelector(".sidebar-progress-heading strong")?.textContent, "0/1 done · 0%");
+  const waitTile = button(sidebar, "Wait 1");
+  assert.ok(waitTile.querySelector("strong.progress-wait-calm"));
+  assert.equal(waitTile.querySelector(".wait-alert-dot"), null);
   assert.ok(button(sidebar, "Done 0"));
   assert.ok(button(sidebar, "Run 0"));
 });
@@ -112,24 +425,24 @@ test("a delivered task stays Done during Manager activity and runs for Role work
   updatePane({ kind: "known", activity: { kind: "done" } });
   const { view } = await openWorkspace(t, scenario.control, undefined, session.id);
   const sidebar = view.querySelector("aside.sidebar")!;
-  const check = (lane: "Done" | "Running", catchUpCount?: string) => {
+  const check = (lane: "Done" | "Running") => {
     const done = lane === "Done" ? 1 : 0;
     assert.deepEqual(taskNames(button(sidebar, `Toggle ${lane} tasks`).closest(".task-lane")!), ["Review"]);
     assert.ok(button(sidebar, "Run " + (1 - done)));
     assert.ok(button(sidebar, "Done " + done));
     assert.equal(sidebar.querySelector(".sidebar-progress-heading strong")?.textContent, `${done}/1 done · ${done * 100}%`);
-    assert.equal(view.querySelector(".catch-up-counts")?.textContent, catchUpCount, "End the round when its last item disappears");
+    assert.ok(!view.querySelector(".catch-up"), "Catch-up bar must not render");
   };
   const switching = { kind: "switching", cause: "manual", from: "cli-profile:a", to: "cli-profile:b" } as const;
-  check("Done", "1 ready to archive");
+  check("Done");
   await act(async () => { scenario.update({ conversationState: { kind: "replying" } }); });
-  check("Done", "1 ready to archive");
+  check("Done");
   await act(async () => {
     scenario.update({ conversationState: { kind: "ready" }, managerState: { kind: "known", activity: { kind: "working" } } });
   });
-  check("Done", "1 ready to archive");
+  check("Done");
   await act(async () => { scenario.update({ managerState: switching }); });
-  check("Done", "1 ready to archive");
+  check("Done");
   await act(async () => { scenario.update({ managerState: { kind: "known", activity: { kind: "idle" } } }); });
   await act(async () => updatePane({ kind: "known", activity: { kind: "working" } }));
   check("Running");
@@ -188,10 +501,10 @@ test("lane labels do not collapse tasks and each Project remembers its own caret
   publish({ resource: "session", value: { ...draft, id: "session:build", name: "Build", conversationState: { kind: "replying" } } });
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const sidebar = view.querySelector("aside.sidebar")!;
-  const caret = () => button(sidebar, "Toggle Draft / Idle tasks");
+  const caret = () => button(sidebar, "Toggle Waiting tasks");
   assert.ok(caret().matches(".task-lane-header .tree-caret-btn"));
   await click(caret().parentElement!.querySelector("span")!);
-  assert.deepEqual(taskNames(sidebar), ["Build", "Review"]);
+  assert.deepEqual(taskNames(sidebar), ["Review", "Build"]);
   await click(caret());
   assert.equal(caret().getAttribute("aria-expanded"), "false");
   assert.deepEqual(taskNames(sidebar), ["Build"]);
@@ -201,7 +514,7 @@ test("lane labels do not collapse tasks and each Project remembers its own caret
   await press(sidebar, "Focus project: Troupe");
   assert.deepEqual(taskNames(sidebar), ["Build"]);
   await click(caret());
-  assert.deepEqual(taskNames(sidebar), ["Build", "Review"]);
+  assert.deepEqual(taskNames(sidebar), ["Review", "Build"]);
 });
 
 for (const operation of ["close", "delete"]) {
@@ -225,14 +538,16 @@ for (const operation of ["close", "delete"]) {
           : { operation: "delete", key: { resource: "project", id: project.id } } });
       });
       checkFocus(sidebar, project === docs ? "Troupe" : null, 0);
+      assert.ok(view.querySelector(project === docs ? ".project-home" : ".empty-workspace"));
     }
     assert.equal(sidebar.querySelector(".overview-heading")?.textContent, "All Projects");
     assert.equal(sidebar.querySelectorAll(".rail-projects button").length, 0);
   });
 }
 
-for (const source of ["command palette", "Catch-up", "waiting shortcut"]) {
-  test(`${source} reveals the exact blocked instance across Projects through both filters`, async t => {
+for (const source of ["command palette Pane", "command palette Role", "waiting shortcut"]) {
+  const grid = source === "command palette Role";
+  test(`${source} reveals the ${grid ? "Role grid" : "exact blocked instance"} across Projects through both filters`, async t => {
     const task = projects();
     task.start();
     const panes: Pane[] = ["builder", "reviewer"].map(agent => ({
@@ -241,7 +556,9 @@ for (const source of ["command palette", "Catch-up", "waiting shortcut"]) {
     }));
     task.arrange(panes, { kind: "split", direction: "horizontal", ratio: 0.5,
       first: { kind: "leaf", paneId: panes[0].id }, second: { kind: "leaf", paneId: panes[1].id } });
+    const storage = controlStorage(window.localStorage, source);
     const { view } = await openWorkspace(t, task.control, undefined, task.guide.id, {
+      storage,
       windowChrome: { platform: "darwin", isFullScreen: async () => false, onFullScreenChange: () => () => {} },
     });
     const sidebar = view.querySelector("aside.sidebar")!;
@@ -256,22 +573,22 @@ for (const source of ["command palette", "Catch-up", "waiting shortcut"]) {
     await press(sidebar, "Done 0");
     await fill(filter, "guide");
     assert.ok(sidebar.querySelector(".tree-filter-empty"));
-    if (source === "command palette") {
+    if (source !== "waiting shortcut") {
       await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true })); });
-      await click(view.querySelector<HTMLElement>('[aria-label="Roles & Panes"] .palette-option-name[title="reviewer"]')!);
-    } else if (source === "Catch-up") {
-      await press(view, "Since you were away");
-      await press(document.querySelector('[aria-label="Catch-up items"]')!, /Resume reviewer/);
+      const title = grid ? "RD frontend" : "reviewer";
+      await click(view.querySelector<HTMLElement>(`[aria-label="Roles & Panes"] .palette-option-name[title="${title}"]`)!);
     } else {
       await press(sidebar, "2 waiting");
     }
     checkFocus(sidebar, "Troupe", 1);
+    assert.deepEqual(JSON.parse(storage.getItem(recentKey) ?? "{}")[task.projectId], [task.draft.id]);
     assert.equal(filter.value, "");
     checkDrawer(sidebar, "Review", true);
-    const instance = sidebar.querySelector('.instance-pill[aria-current="true"]');
-    assert.match(instance?.getAttribute("aria-label") ?? "", /^reviewer \(Blocked/);
-    assert.equal(view.querySelector("section.right-split")?.getAttribute("aria-label"), "Pane reviewer");
-    assert.ok(scroll.mock.calls.some(call => call.this === instance), "Scroll the selected instance into view");
+    const current = sidebar.querySelector(grid ? '.role-grid-button[aria-current="true"]' : '.instance-pill[aria-current="true"]');
+    assert.match(current?.getAttribute("aria-label") ?? "", grid ? /^Open RD frontend terminals grid$/ : /^reviewer \(Blocked/);
+    assert.equal(view.querySelector("section.right-split")?.getAttribute("aria-label"), grid ? "RD frontend Terminals Grid" : "Pane reviewer");
+    assert.ok(sidebar.querySelector('.role-summary-pill[aria-current="true"]'));
+    assert.ok(scroll.mock.calls.some(call => call.this === current), "Scroll the selected Role or Pane into view");
   });
 }
 
@@ -291,13 +608,13 @@ function progressTasks() {
 }
 
 test("Wait, Run and Done intersect a keyword and toggle back to All without losing the keyword", async t => {
-  const { control, draft, statuses } = progressTasks();
+  const { control, draft } = progressTasks();
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const sidebar = view.querySelector("aside.sidebar")!;
   const input = sidebar.querySelector<HTMLInputElement>(".tree-filter input")!;
   await fill(input, "api");
-  for (const label of Object.keys(statuses)) {
-    const tile = button(sidebar, label + " 2");
+  for (const [label, count] of [["Wait", 3], ["Run", 2], ["Done", 2]] as const) {
+    const tile = button(sidebar, `${label} ${count}`);
     await click(tile);
     assert.equal(tile.getAttribute("aria-pressed"), "true");
     assert.deepEqual(taskNames(sidebar), ["API " + label]);
@@ -477,17 +794,184 @@ test("sidebar summaries show a single icon and suppress native disclosure marker
   }
 });
 
-test("lane chevrons inherit their status heading color in all four lanes", async t => {
+test("lane chevrons inherit their status heading color in all three lanes", async t => {
   const { control, draft } = progressTasks();
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const rules = railStyles(t);
-  for (const [label, status] of [["Waiting", "blocked"], ["Running", "working"], ["Done", "done"], ["Draft / Idle", "idle"]]) {
+  assert.deepEqual([...view.querySelectorAll(".task-lane-header > span:first-of-type")].map(el => el.textContent),
+    ["Waiting", "Running", "Done"]);
+  for (const [label, status] of [["Waiting", "blocked"], ["Running", "working"], ["Done", "done"]]) {
     const toggle = button(view, `Toggle ${label} tasks`);
     assert.ok(toggle.matches(`.task-lane-header.progress-${status} > .tree-caret-btn`), `Keep the ${label} toggle inside its status heading`);
     assert.ok(rules.some(rule => rule instanceof window.CSSStyleRule && rule.style.color === "inherit" &&
       toggle.matches(rule.selectorText)), `Inherit the ${label} heading color on the lane toggle`);
     assert.equal(toggle.querySelector("svg.troupe-icon")?.getAttribute("stroke"), "currentColor", `Use currentColor for the ${label} chevron`);
   }
+  await press(view, "Focus project: Docs");
+  const calmToggle = button(view, "Toggle Waiting tasks");
+  assert.ok(calmToggle.matches(".task-lane-header.progress-wait-calm > .tree-caret-btn"));
+  assert.ok(rules.some(rule => rule instanceof window.CSSStyleRule && rule.style.color === "inherit" &&
+    calmToggle.matches(rule.selectorText)));
+});
+
+test("calm waiting tasks use muted styling without alert dots, Draft tags, rail badges or Needs input", async t => {
+  const { control, draft, publish } = projects();
+  publish({ resource: "session", value: { ...draft, id: "session:plan", name: "Plan scope" } });
+  publish({ resource: "session", value: { ...draft, id: "session:run", name: "Build", conversationState: { kind: "replying" } } });
+  publish({ resource: "session", value: { ...draft, id: "session:done", name: "Ship", phase: "delivered" } });
+  const { view } = await openWorkspace(t, control, undefined, draft.id);
+  const sidebar = view.querySelector("aside.sidebar")!;
+  const waitTile = button(sidebar, "Wait 2");
+  assert.ok(waitTile.querySelector("strong.progress-wait-calm"));
+  assert.equal(waitTile.querySelector(".wait-alert-dot"), null);
+  assert.equal(waitTile.title, "Wait: 2 (0 needing input, 2 waiting for you)");
+  const bar = sidebar.querySelector(".sidebar-progress-bar")!;
+  assert.equal(bar.querySelector(".progress-blocked"), null);
+  assert.ok(bar.querySelector(".progress-idle"));
+  assert.equal(bar.getAttribute("aria-label"), "2 waiting (0 needing input, 2 waiting for you), 1 running, 1 done");
+  assert.deepEqual([...sidebar.querySelectorAll(".task-lane-header > span:first-of-type")].map(el => el.textContent),
+    ["Waiting", "Running", "Done"]);
+  const waitingHeader = button(sidebar, "Toggle Waiting tasks").closest(".task-lane-header")!;
+  assert.ok(waitingHeader.classList.contains("progress-wait-calm"));
+  assert.equal(waitingHeader.querySelector(".lane-sub-badge"), null);
+  assert.equal(sidebar.querySelector(".row-blocked-tint"), null);
+  assert.equal(sidebar.querySelector(".task-reason-chip"), null);
+  assert.equal([...sidebar.querySelectorAll(".task-indicators span")].some(el => el.textContent === "Draft"), false);
+  assert.equal(sidebar.querySelector(".rail-blocked"), null);
+  assert.equal(sidebar.querySelector(".pending-pill"), null);
+  await press(sidebar, "All projects overview");
+  assert.equal(sidebar.querySelector(".overview-blocked"), null);
+  const chips = [...sidebar.querySelectorAll(".overview-project .overview-wait-chip")];
+  assert.equal(chips.length, 2);
+  for (const chip of chips) {
+    assert.ok(chip.classList.contains("progress-wait-calm"));
+    assert.equal(chip.querySelector(".wait-alert-dot"), null);
+  }
+});
+
+test("mixed waiting state pins blocked tasks with tint and reason chips, keeps Flat order, and limits badges to blocked", async t => {
+  const scenario = projects();
+  const { control, draft, publish } = scenario;
+  publish({ resource: "session", value: { ...draft, id: "session:idle-second", name: "Idle second" } });
+  publish({ resource: "session", value: {
+    ...draft, id: "session:perm", name: "Permission task",
+    managerState: { kind: "known", activity: { kind: "blocked", reason: "permission", message: "Approve?", actions: [] } },
+  } });
+  publish({ resource: "session", value: {
+    ...draft, id: "session:err", name: "Error task", worktreeId: "wt:err", phase: "executing",
+  } });
+  publish({ resource: "worktree", value: {
+    ...scenario.updateWorktree({}), id: "wt:err", sessionId: "session:err",
+    activity: { kind: "idle" }, archiveProgress: { status: "notStarted" },
+  } });
+  publish({ resource: "pane", value: {
+    ...pane("pane:err", "rd-err", "primary/err"), sessionId: "session:err", worktreeId: "wt:err",
+    role: { roleId: "role:rd", agent: "rd-err" },
+    state: { kind: "known", activity: { kind: "blocked", reason: "error", message: "Exit 1", actions: [] } },
+  } });
+  publish({ resource: "session", value: { ...draft, id: "session:run", name: "Run task", conversationState: { kind: "replying" } } });
+  publish({ resource: "project", value: { id: "project:ship", hostingAccess: "ready",
+    config: { name: "Ship", primaryMachineId: "machine:primary", repositories: [] } } });
+  publish({ resource: "manager", value: { id: "manager:ship", projectId: "project:ship",
+    config: { name: "Release", scope: "", handbook: "", defaultTeamId: "", cliOrder: ["cli-profile:dev"] } } });
+  publish({ resource: "session", value: { ...draft, id: "session:shipped", managerId: "manager:ship", name: "Shipped task",
+    teamId: "", phase: "delivered", managerTerminal: null, managerState: { kind: "closed" }, conversationState: { kind: "stopped" } } });
+  const { view } = await openWorkspace(t, control, undefined, draft.id);
+  const sidebar = view.querySelector("aside.sidebar")!;
+
+  const waitTile = button(sidebar, "Wait 4");
+  assert.ok(waitTile.querySelector("strong.progress-blocked .wait-alert-dot"));
+  assert.equal(waitTile.title, "Wait: 4 (2 needing input, 2 waiting for you)");
+  const waitingLane = button(sidebar, "Toggle Waiting tasks").closest(".task-lane")!;
+  assert.ok(waitingLane.querySelector(".task-lane-header.progress-blocked"));
+  assert.equal(waitingLane.querySelector(".lane-sub-badge")?.textContent, "2 blocked");
+  assert.deepEqual(taskNames(waitingLane), ["Permission task", "Error task", "Review", "Idle second"]);
+
+  const permRow = button(waitingLane, /Permission task/).closest(".sidebar-task")!;
+  assert.ok(permRow.classList.contains("row-blocked-tint"));
+  assert.equal(permRow.querySelector(".task-reason-chip")?.textContent, "Permission");
+  assert.equal(permRow.querySelector(".task-reason-chip.is-error"), null);
+
+  const errRow = button(waitingLane, /Error task/).closest(".sidebar-task")!;
+  assert.ok(errRow.classList.contains("row-blocked-tint"));
+  assert.equal(errRow.querySelector(".task-reason-chip.is-error")?.textContent, "Error");
+  assert.equal(errRow.querySelector(".mini-role-dots"), null, "Replace mini-role-dots with reason chip on blocked rows");
+
+  const idleRow = button(waitingLane, /Review/).closest(".sidebar-task")!;
+  assert.equal(idleRow.classList.contains("row-blocked-tint"), false);
+  assert.equal(idleRow.querySelector(".task-reason-chip"), null);
+  assert.equal([...idleRow.querySelectorAll(".task-indicators span")].some(el => el.textContent === "Draft"), false);
+
+  assert.equal(button(sidebar, "Focus project: Troupe").querySelector(".rail-blocked")?.textContent, "2");
+  assert.equal(button(sidebar, "Focus project: Docs").querySelector(".rail-blocked"), null);
+  assert.equal(button(sidebar, "All projects overview").querySelector(".rail-blocked")?.textContent, "2");
+  assert.equal(sidebar.querySelector(".pending-pill")?.textContent, "2 waiting");
+
+  await click(waitTile);
+  assert.deepEqual(taskNames(sidebar), ["Permission task", "Error task", "Review", "Idle second"]);
+  await click(waitTile);
+
+  await press(sidebar, "Flat");
+  assert.deepEqual(taskNames(sidebar), ["Review", "Idle second", "Permission task", "Error task", "Run task"]);
+  await press(sidebar, "Grouped");
+
+  await press(sidebar, "All projects overview");
+  assert.deepEqual([...sidebar.querySelectorAll(".overview-blocked .tree-task-name")].map(el => el.textContent),
+    ["Permission task", "Error task"]);
+  const list = sidebar.querySelector(".session-sidebar")!;
+  const troupeCard = button(list, /^Troupe/).closest(".overview-project")!;
+  const docsCard = button(list, /^Docs/).closest(".overview-project")!;
+  assert.ok(troupeCard.querySelector(".overview-wait-chip.progress-blocked .wait-alert-dot"));
+  assert.equal(troupeCard.querySelector(".overview-wait-chip")?.textContent, "4 wait");
+  assert.ok(docsCard.querySelector(".overview-wait-chip.progress-wait-calm"));
+  assert.equal(docsCard.querySelector(".overview-wait-chip .wait-alert-dot"), null);
+  assert.equal(docsCard.querySelector(".overview-wait-chip")?.textContent, "1 wait");
+  assert.deepEqual([...list.querySelectorAll(".overview-project .tree-project-name")].map(el => el.textContent),
+    ["Troupe", "Docs", "Ship"]);
+  const overviewWaitTile = button(sidebar, "Wait 5");
+  await click(overviewWaitTile);
+  assert.equal(overviewWaitTile.getAttribute("aria-pressed"), "true");
+  assert.ok(overviewWaitTile.querySelector("strong.progress-blocked .wait-alert-dot"));
+  assert.deepEqual([...list.querySelectorAll(".overview-project .tree-project-name")].map(el => el.textContent),
+    ["Troupe", "Docs"]);
+  assert.deepEqual([...sidebar.querySelectorAll(".overview-blocked .tree-task-name")].map(el => el.textContent),
+    ["Permission task", "Error task"]);
+});
+
+test("all-blocked Waiting lane omits the redundant blocked sub-badge", async t => {
+  const { control, draft } = projects();
+  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
+    resource: "session",
+    value: { ...draft, managerState: { kind: "known", activity: { kind: "blocked", reason: "auth", message: "Sign in", actions: [] } } },
+  } } });
+  const { view } = await openWorkspace(t, control, undefined, draft.id);
+  const sidebar = view.querySelector("aside.sidebar")!;
+  assert.ok(button(sidebar, "Wait 1").querySelector("strong.progress-blocked .wait-alert-dot"));
+  const waitingHeader = button(sidebar, "Toggle Waiting tasks").closest(".task-lane-header")!;
+  assert.ok(waitingHeader.classList.contains("progress-blocked"));
+  assert.equal(waitingHeader.querySelector(".lane-sub-badge"), null);
+  assert.equal(sidebar.querySelector(".task-reason-chip")?.textContent, "Sign in");
+});
+
+test("revealing a calm idle task clears conflicting filters and expands a collapsed Waiting lane", async t => {
+  const { control, guide } = projects();
+  const { view } = await openWorkspace(t, control, undefined, guide.id, {
+    windowChrome: { platform: "darwin", isFullScreen: async () => false, onFullScreenChange: () => () => {} },
+  });
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await press(sidebar, "Focus project: Troupe");
+  await press(sidebar, "Toggle Waiting tasks");
+  assert.deepEqual(taskNames(sidebar), []);
+  await press(sidebar, "Done 0");
+  await fill(sidebar.querySelector<HTMLInputElement>(".tree-filter input")!, "missing");
+  await act(async () => {
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+  });
+  await click(view.querySelector<HTMLElement>('[aria-label="Sessions / Tasks"] .palette-option-name[title="Review"]')!);
+  assert.equal(button(sidebar, "All 1").getAttribute("aria-pressed"), "true");
+  assert.equal(sidebar.querySelector<HTMLInputElement>(".tree-filter input")?.value, "");
+  assert.equal(button(sidebar, "Toggle Waiting tasks").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(taskNames(sidebar), ["Review"]);
 });
 
 test("each task keeps its progress status on the drawer across grouping and expansion", async t => {
@@ -574,7 +1058,16 @@ test("the rail owns Settings and keyboard shortcuts while Setup guide stays in t
   const navigation = view.querySelector('aside[aria-label="Settings navigation"]');
   assert.ok(navigation, "Open Settings from the rail");
   assert.equal(navigation.querySelector(".project-rail, .sidebar-app-foot"), null);
-  assert.match(navigation.querySelector(".sidebar-foot .settings-trigger")?.textContent ?? "", /Setup guide/);
+  const infraGroup = [...navigation.querySelectorAll(".settings-nav-group")]
+    .find(group => group.querySelector(".settings-nav-heading")?.textContent === "Infrastructure");
+  assert.deepEqual(
+    [...(infraGroup?.querySelectorAll(".settings-nav-item .settings-nav-label") ?? [])].map(el => el.textContent),
+    ["Control Plane", "Machines & Models"],
+  );
+  const settingsFoot = navigation.querySelector(".sidebar-foot");
+  assert.equal(settingsFoot?.querySelectorAll("button").length, 1);
+  assert.ok(settingsFoot?.querySelector(".settings-foot-row"));
+  assert.doesNotMatch(settingsFoot?.textContent ?? "", /Setup guide/);
   await press(navigation, "Back to app");
   assert.ok(view.querySelector(".project-rail > .sidebar-app-foot"), "Restore the rail footer on return to the app");
 });

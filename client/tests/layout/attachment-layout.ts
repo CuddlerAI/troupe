@@ -7,6 +7,7 @@ import { sessionScenario } from "../session-scenario";
 import { eachWindow, insideOf } from "./browser";
 import { checkComposerLayout, checkQueuedComposerWindows } from "./composer-layout";
 import { checkComposerPanorama, populateComposerPanorama } from "./composer-panorama";
+import { checkMessageEditWindows } from "./message-edit";
 
 const failedFilename = "failed-upload.txt";
 
@@ -157,4 +158,5 @@ eachWindow(scenario, async (page, size, out) => {
   await check(page, size, out);
   await checkComposerLayout(page, size, out);
 }).then(checkQueuedComposerWindows).then(() => eachWindow(() => scenario(populateComposerPanorama), checkComposerPanorama))
+  .then(checkMessageEditWindows)
   .catch(error => { console.error(error); process.exitCode = 1; });

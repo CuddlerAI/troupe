@@ -1,9 +1,15 @@
-import { page } from "./dom";
+import "./dom";
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { act } from "react";
-import { FakeRpcError } from "./fake-control";
+import type { Activity, Entity, Pane } from "../src/generated/contract";
+import type { StreamEvents } from "../src/hc-link";
+import { TerminalPool } from "../src/terminal-pool";
+import type { Terminals } from "../src/terminal-view";
+import { FakeControl, FakeRpcError } from "./fake-control";
 import { offlineScenario } from "./offline-scenario";
+import { sessionScenario, startingManager } from "./session-scenario";
+import { pane } from "./terminal-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
 
 function banner(view: Element) {
@@ -12,9 +18,22 @@ function banner(view: Element) {
   return region;
 }
 
+function mockClipboard(t: TestContext) {
+  const copied: string[] = [];
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => { copied.push(text); } },
+  });
+  t.after(() => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+  return copied;
+}
+
 test("sign-in on the unregistered control plane names the machine and copies the local login command", async t => {
-  t.mock.getter(globalThis, "navigator", () => page.navigator as unknown as Navigator);
-  const copy = t.mock.method(page.navigator.clipboard, "writeText", async () => {});
+  const copied = mockClipboard(t);
   const task = offlineScenario();
   task.control.controlMachineId = "machine:control";
   task.publish({ resource: "pane", value: { ...task.reviewer, machineId: task.control.controlMachineId,
@@ -23,7 +42,7 @@ test("sign-in on the unregistered control plane names the machine and copies the
   const region = banner(view);
   assert.match(region.textContent!, /Sign in on Control plane\./, "Resolve the sign-in machine through useMachineLabel");
   await press(region, "Copy login command");
-  assert.deepEqual(copy.mock.calls[0].arguments, ["codex login"]);
+  assert.deepEqual(copied, ["codex login"]);
 });
 
 test("the offline task keeps its conversation and offers a move only for its read-only Pane", async t => {
@@ -176,8 +195,15 @@ test("after the last offline Pane moves, its sign-in actions remain available un
   assert.ok(button(feedback, "Open terminal"));
   assert.ok(button(feedback, "Copy login command"));
   assert.ok(button(feedback, "Switch to next tier"));
+  task.control.handle("pane.resume", () => blocked);
+  await press(feedback, "Retry after sign-in");
+  assert.deepEqual(
+    task.control.requests.filter(r => r.method === "pane.resume").map(r => r.params.input),
+    [{ id: blocked.id }],
+  );
+  assert.equal(task.control.requests.some(r => r.method === "pane.relaunch"), false);
   await act(async () => task.publish({ resource: "pane", value: { ...blocked, state: { kind: "known", activity: { kind: "working" } } } }));
-  assert.equal(view.querySelector("[aria-label='Move feedback']"), null);
+  assert.ok(!view.querySelector("[aria-label='Move feedback']"), "Hide Move feedback once the moved Pane unblocks");
 });
 
 for (const status of ["Closed", "Worktree archived"]) {
@@ -206,3 +232,254 @@ for (const status of ["Closed", "Worktree archived"]) {
     }
   });
 }
+
+function publish(control: FakeControl, entity: Entity) {
+  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });
+}
+
+function rolePane(name: string, activity: Activity): Pane {
+  return { ...pane("pane:" + name, name, "primary/" + name), role: { roleId: "role:rd", agent: name },
+    state: { kind: "known", activity } };
+}
+
+function terminalView() {
+  const streams = new Map<string, StreamEvents>();
+  const screens = new Map<string, HTMLTextAreaElement>();
+  const terminals: Terminals = {
+    pool: new TerminalPool({
+      screen: () => ({ write() {}, resize() {}, accelerate() {}, dispose() {} }),
+      attach(target, _cols, _rows, _history, events) {
+        streams.set(target.paneId, events);
+        return { input() {}, resize() {}, focus() {}, credit() {}, resync() {}, close() {} };
+      },
+    }),
+    storage: window.localStorage,
+    mount(terminal, container, handlers) {
+      const input = container.appendChild(document.createElement("textarea"));
+      screens.set(terminal.target.paneId, input);
+      input.addEventListener("focus", handlers.focused);
+      input.addEventListener("blur", handlers.blurred);
+      terminal.fitted(80, 24);
+      return () => { screens.delete(terminal.target.paneId); input.remove(); };
+    },
+    focus(terminal) { screens.get(terminal.target.paneId)?.focus(); },
+  };
+  return { terminals, streams };
+}
+
+test("a starting Manager cannot switch away from an offline Machine until startup settles", async t => {
+  const task = offlineScenario();
+  task.publish({ resource: "cliProfile", value: { id: "desk", config: { name: "Desk", cli: "codex",
+    model: "desk", machineId: task.target.id, flags: [] } } });
+  task.update({ ...startingManager, phase: "draft", worktreeId: null });
+  const { view } = await openWorkspace(t, task.control);
+  const region = banner(view);
+  assert.match(region.textContent!, /Machine offline/);
+  assert.doesNotMatch(region.textContent!, /Switch Manager/, "Wait for startup before offering an offline Machine switch.");
+  assert.ok(!view.querySelector(".tree-task-row [title='Machine recovery available']"), "Hide unavailable recovery during startup.");
+  assert.equal(button(view, "Switch CLI Profile for Manager").disabled, true);
+  await act(async () => task.update({ managerState: { kind: "known", activity: {
+    kind: "blocked", actions: ["relaunch"], message: "Connection lost", reason: "error",
+  } } }));
+  assert.ok(view.querySelector(".tree-task-row [title='Machine recovery available']"));
+  assert.equal(button(view, "Switch CLI Profile for Manager").disabled, false);
+});
+
+test("offline banner confirms a writer restart twice and switches Manager and reviewer in one click", async t => {
+  const task = offlineScenario();
+  task.publish({ resource: "cliProfile", value: { id: "desk", config: { name: "Desk", cli: "codex",
+    model: "desk", machineId: task.target.id, flags: [] } } });
+  task.publish({ resource: "pane", value: { ...pane("pane:writer", "writer", "primary/one"),
+    role: { roleId: "role:writer", agent: "writer" }, state: { kind: "unknown", reason: "offline", lastLines: [] } } });
+  task.control.handle("cliProfile.switch", () => null);
+  const { view } = await openWorkspace(t, task.control);
+  const region = banner(view);
+  assert.ok(button(region, /Reopen writer on Desk B/));
+  assert.ok(button(region, "Switch reviewer to Desk B"));
+  assert.equal(view.querySelectorAll("[aria-label='Move reviewer to Machine']").length, 0);
+  const requests = () => task.control.requests.filter(r => r.method === "cliProfile.switch").map(r => r.params.input);
+  await press(region, /Reopen writer on Desk B/);
+  assert.match(region.textContent!, /unsynced changes/i);
+  await press(region, "I understand the risk");
+  assert.deepEqual(requests(), []);
+  await press(region, "Confirm restart");
+  assert.deepEqual(requests(), [{ target: { kind: "pane", paneId: "pane:writer" }, profileId: "desk", restartOfflineTerminal: "primary/one" }]);
+  await press(region, "Switch Manager to Desk B");
+  assert.deepEqual(requests()[1], { target: { kind: "manager", sessionId: "session:demo" }, profileId: "desk" });
+  await press(region, "Switch reviewer to Desk B");
+  assert.deepEqual(requests()[2], { target: { kind: "pane", paneId: task.reviewer.id }, profileId: "desk" });
+});
+
+test("offline recovery uses the Worktree primary and hides writers without an instance", async t => {
+  const task = offlineScenario();
+  task.updateWorktree({ primaryMachineId: task.target.id });
+  const { view } = await openWorkspace(t, task.control);
+  const region = banner(view);
+  assert.ok(button(region, "Switch reviewer to Desk B"));
+  assert.doesNotMatch(region.textContent!, /writer/i);
+});
+
+test("LeftoverRecovery inspects and deletes a retained checkout and PaneHandoff opens source or retries", async t => {
+  const task = offlineScenario();
+  task.publish({ resource: "machine", value: { ...task.source, connection: "online" } });
+  task.publish({ resource: "pane", value: { ...task.reviewer, transferProgress: {
+    sourceMachineId: task.source.id, targetMachineId: task.target.id, targetProfileId: "desk",
+    stage: "transferChanges", pauseReason: "Untracked files exceed 50 MiB" } } });
+  task.updateWorktree({ wakeLeftovers: [{ id: "kept", path: "/rd.leftover", branch: "troupe/kept",
+    machineId: task.source.id, canDelete: true }] });
+  task.control.handle("explorer.list", input => ({ rootId: input.rootId!, path: "", truncated: false,
+    entries: [{ name: "draft.txt", path: "draft.txt", kind: "file", hidden: false }] }));
+  task.control.handle("worktree.deleteLeftover", () => null);
+  task.control.handle("cliProfile.switch", () => null);
+  task.control.handle("pane.create", () => task.reviewer);
+  const { view } = await openWorkspace(t, task.control);
+  assert.ok(view.querySelector(".tree-task-row [title='Machine recovery available']"));
+  const region = view.querySelector(".offline-machine-banner")!;
+  await press(region, "View leftover");
+  assert.match(region.textContent!, /draft\.txt/);
+  await press(region, "Delete leftover");
+  assert.ok(!task.control.requests.some(r => r.method === "worktree.deleteLeftover"));
+  await press(region, "Confirm deletion");
+  await press(view, "Toggle Code review team");
+  const row = view.querySelector<HTMLButtonElement>(`button[title^='${task.reviewer.name} ·']`);
+  assert.ok(row);
+  await act(async () => row.click());
+  const split = view.querySelector('[aria-label="Pane reviewer"]')!;
+  await press(split, "Retry Handoff");
+  await press(split, "Open source terminal");
+  const deleteRequest = task.control.requests.find(r => r.method === "worktree.deleteLeftover");
+  const switchRequest = task.control.requests.find(r => r.method === "cliProfile.switch");
+  const createRequest = task.control.requests.find(r => r.method === "pane.create");
+  assert.deepEqual(deleteRequest?.params.input, { sessionId: "session:demo", leftoverId: "kept" });
+  assert.deepEqual(switchRequest?.params.input, { target: { kind: "pane", paneId: task.reviewer.id }, profileId: "desk" });
+  assert.equal(createRequest?.params.input.sourcePaneId, task.reviewer.id);
+});
+
+test("an offline Pane shows its saved screen until the attached terminal is live", async t => {
+  const task = sessionScenario();
+  task.start();
+  const worker = { ...rolePane("reader", { kind: "blocked", reason: "permission", message: "Approve the review", actions: [] }),
+    lastScreen: "Review is ready for handoff." };
+  task.arrange([worker], { kind: "leaf", paneId: worker.id });
+  publish(task.control, { resource: "machine", value: {
+    id: worker.machineId, config: { name: "Laptop A", canSleep: true }, address: { kind: "ssh", host: "laptop" },
+    setup: { kind: "ready" }, connection: "offline", cliHealth: [], toolHealth: [], hcVersionStatus: "supported",
+  } });
+  const { terminals, streams } = terminalView();
+  const { view } = await openWorkspace(t, task.control, terminals);
+  await press(view, "Toggle Workspace team");
+  const row = view.querySelector<HTMLButtonElement>("button[title^='reader ·']");
+  assert.ok(row);
+  await act(async () => row.click());
+  const split = view.querySelector('[aria-label="Pane reader"]')!;
+  assert.match(split.textContent!, /Machine offline · Last saved terminal screen/);
+  assert.equal(split.querySelector("pre")?.textContent, worker.lastScreen);
+  assert.ok(split.querySelector("[data-pane-input][inert]"), "the saved screen must not accept terminal input");
+  assert.doesNotMatch(split.textContent!, /Connecting terminal/);
+
+  await act(async () => publish(task.control, { resource: "pane", value: {
+    ...worker, machineId: "machine:another", lastScreen: null,
+    state: { kind: "unknown", reason: "offline", lastLines: ["Recent output", "Awaiting approval"] },
+  } }));
+  assert.equal(split.querySelector("pre")?.textContent, "Recent output\nAwaiting approval");
+  const stream = streams.get(worker.id);
+  assert.ok(stream, "the terminal can receive a live screen while the saved screen is visible");
+  await act(async () => stream.paint(80, 24));
+  assert.doesNotMatch(split.textContent!, /Last saved terminal screen|Awaiting approval/);
+  assert.ok(split.querySelector("[data-pane-input]:not([inert])"));
+});
+
+test("the Pane inspector offers local sign-in, a login terminal, retry after sign-in, and the next frozen tier", async t => {
+  const copied = mockClipboard(t);
+  const task = sessionScenario();
+  task.start();
+  const worker: Pane = { ...rolePane("reader", {
+    kind: "blocked", reason: "auth", message: "Sign in on the worker", actions: ["openTerminal", "relaunch", "nextLevel"],
+  }), terminal: null, currentProfileId: "profile:codex" };
+  const machine = { id: worker.machineId, config: { name: "Worker B", canSleep: false }, address: { kind: "ssh" as const, host: "worker-b" },
+    setup: { kind: "ready" as const }, connection: "online" as const, cliHealth: [], toolHealth: [], hcVersionStatus: "supported" as const };
+  publish(task.control, { resource: "machine", value: machine });
+  const { frozenTeam } = task.updateWorktree({});
+  task.updateWorktree({ frozenTeam: { ...frozenTeam, team: { ...frozenTeam.team, config: { ...frozenTeam.team.config,
+    roles: [{ ...frozenTeam.team.config.roles[0], cliOrder: ["profile:codex", "profile:claude"] }] } },
+    cliProfiles: [{ id: "profile:codex", config: { name: "Local", model: "m", cli: "codex", flags: [] } }],
+  } });
+  task.arrange([worker], { kind: "leaf", paneId: worker.id });
+  const shell = pane("pane:shell", "login-shell", "primary/shell");
+  task.control.handle("pane.create", () => { publish(task.control, { resource: "pane", value: shell }); return shell; });
+  task.control.handle("pane.nextLevel", () => worker);
+  task.control.handle("pane.relaunch", () => worker);
+  const { terminals } = terminalView();
+  const { view } = await openWorkspace(t, task.control, terminals);
+  await press(view, "Toggle Workspace team");
+  const openReader = async () => {
+    const row = view.querySelector<HTMLButtonElement>("button[title^='reader ·']");
+    assert.ok(row);
+    await act(async () => row.click());
+  };
+  await openReader();
+  const split = view.querySelector('[aria-label="Pane reader"]')!;
+  const guidance = /CLI login stays local to each machine and cannot be borrowed across machines/i;
+  assert.match(split.textContent!, guidance);
+  await press(split, "Copy login command");
+  assert.deepEqual(copied, ["ssh -t worker-b codex login"]);
+  await press(split, "Retry after sign-in");
+  assert.ok(task.control.requests.some(r => r.method === "pane.relaunch" && r.params.input.id === worker.id));
+  await press(split, "Switch to next tier");
+  assert.ok(task.control.requests.some(r => r.method === "pane.nextLevel" && r.params.input.id === worker.id));
+  await press(split, "Open terminal");
+  assert.ok(view.querySelector('[aria-label="Pane login-shell"]'));
+  assert.ok(task.control.requests.some(r => r.method === "pane.create" && r.params.input.machineId === worker.machineId
+    && r.params.input.worktreeId === worker.worktreeId && r.params.input.role === null));
+  await openReader();
+  await press(view.querySelector('[aria-label="Pane reader"]')!, "Open terminal");
+  assert.ok(view.querySelector('[aria-label="Pane login-shell"]'));
+  assert.equal(task.control.requests.filter(r => r.method === "pane.create").length, 1);
+  await openReader();
+  await act(async () => publish(task.control, { resource: "pane", value: { ...worker, state: { kind: "known", activity: { kind: "working" } } } }));
+  assert.doesNotMatch(view.querySelector('[aria-label="Pane reader"]')!.textContent!, guidance);
+});
+
+test("waiting, delivered, and offline tasks do not render Catch-up across initial connect and long reconnect while N waiting and offline banner work", async t => {
+  const task = offlineScenario();
+  const current = task.update({
+    managerState: { kind: "known", activity: { kind: "blocked", reason: "question", message: "Approve deploy?", actions: [] } },
+  });
+  const delivered = { ...current, id: "session:delivered", name: "Delivered release", phase: "delivered" as const, worktreeId: "wt:delivered",
+    managerState: { kind: "known" as const, activity: { kind: "idle" as const } } };
+  task.publish({ resource: "session", value: delivered });
+  task.publish({ resource: "worktree", value: { ...task.updateWorktree({}), id: delivered.worktreeId, sessionId: delivered.id,
+    activity: { kind: "done" } } });
+  const { view, client } = await openWorkspace(t, task.control, undefined, delivered.id);
+  const assertNoCatchUp = () => {
+    assert.ok(!view.querySelector('[aria-label="Since you were away"]'), "Catch-up region must not render");
+    assert.ok(!view.querySelector(".catch-up"), "Catch-up bar must not render");
+    assert.ok(!document.querySelector(".catch-up-list"), "Catch-up list portal must not render");
+    const sidebarButtons = [...view.querySelectorAll("aside.sidebar button")].map(item => item.textContent?.trim());
+    assert.ok(!sidebarButtons.includes("Catch up"), "Sidebar Catch up button must not render");
+  };
+  assertNoCatchUp();
+  const head = view.querySelector("aside.sidebar header.sidebar-head")!;
+  assert.ok(head);
+  assert.equal(head.querySelectorAll("button").length, 1);
+  await press(head, "1 waiting");
+  assert.ok(view.querySelector('[aria-label="Session Code review"]'));
+  const region = banner(view);
+  assert.match(region.textContent!, /Laptop A/);
+  assert.ok(button(region, /Desk B.*Ready/));
+
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await act(async () => task.control.disconnect());
+  now += 30_001;
+  await act(async () => client.retryNow());
+  await act(() => task.control.until(() => client.store.getState().status === "connected"));
+  assertNoCatchUp();
+  const reconnectedHead = view.querySelector("aside.sidebar header.sidebar-head")!;
+  assert.ok(reconnectedHead);
+  assert.equal(reconnectedHead.querySelectorAll("button").length, 1);
+  assert.ok(button(reconnectedHead, "1 waiting"));
+  const reconnectedRegion = banner(view);
+  assert.match(reconnectedRegion.textContent!, /Laptop A/);
+  assert.ok(button(reconnectedRegion, /Desk B.*Ready/));
+});

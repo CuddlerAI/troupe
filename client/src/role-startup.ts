@@ -2,8 +2,8 @@ export function formatRoleStartup(count: number): string {
   return count === 0 ? "On-demand" : `Pre-start ×${count}`;
 }
 
-export function formatRoleCountCompact(count: number): string {
-  return count === 0 ? "On-demand" : `× ${count}`;
+export function formatRoleCountBadge(count: number): string {
+  return `×${count}`;
 }
 
 export function roleStartupCounts(current: number): number[] {

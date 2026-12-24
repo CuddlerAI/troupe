@@ -318,6 +318,7 @@ pub(super) fn build_protocol_payload(
                 "{missing} doc gaps ({documented}/{total}) · {trace_pct:.1}% refs ({}/{})",
                 refs.traced, refs.sampled
             )),
+            ..Default::default()
         }),
         progress: Some(WidgetProgress {
             items: progress_items,

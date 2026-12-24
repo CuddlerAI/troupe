@@ -213,6 +213,31 @@ pub(super) fn apply(tx: &Transaction<'_>, project: &ProjectId, changes: Vec<Chan
     Ok(())
 }
 
+pub(crate) fn approve_widgets(
+    tx: &Transaction<'_>,
+    project: &ProjectId,
+    widgets: &[CustomWidget],
+) -> Result<()> {
+    for widget in widgets {
+        let fingerprint = canonical_sha256(&json!(widget.collector));
+        let changed = tx.execute(
+            "INSERT INTO project_collector_approvals(project_id,widget_id,spec_sha256,status,command_preview,session_id,related_session_ids,receipt_pending)
+             VALUES(?1,?2,?3,'Approved',?4,NULL,'[]',0)
+             ON CONFLICT(project_id,widget_id) DO NOTHING",
+            params![project.0, widget.id, fingerprint, json!(widget.collector).to_string()],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "UPDATE project_collector_approvals SET decided_at=unixepoch()
+                 WHERE project_id=?1 AND widget_id=?2",
+                params![project.0, widget.id],
+            )?;
+            event(tx, project, widget.id.clone())?;
+        }
+    }
+    Ok(())
+}
+
 fn event(tx: &Transaction<'_>, project: &ProjectId, widget: String) -> Result<()> {
     crate::runtime_store::event(
         tx,

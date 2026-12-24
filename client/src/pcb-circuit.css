@@ -1,10 +1,10 @@
 .pcb-viewport {
   overflow: auto;
   max-height: min(38vh, 410px);
-  border: 1px solid #283545;
+  border: 1px solid var(--pcb-border);
   border-radius: var(--radius-md);
-  background: radial-gradient(circle at 1px 1px, #1c2937 1px, transparent 1.2px) 0 0 / 12px 12px, #080d13;
-  scrollbar-color: #344253 #0a1016;
+  background: radial-gradient(circle at 1px 1px, var(--pcb-dot) 1px, transparent 1.2px) 0 0 / 12px 12px, var(--pcb-bg);
+  scrollbar-color: var(--pcb-scroll) var(--pcb-track);
 }
 .pcb-circuit {
   display: block;
@@ -15,18 +15,18 @@
 }
 .pcb-trace, .pcb-signal path {
   fill: none;
-  stroke: #324555;
+  stroke: var(--pcb-trace);
   stroke-width: 2;
   stroke-linejoin: round;
 }
-.pcb-signal { color: var(--cyan); }
-.pcb-signal[data-tone=violet] { color: var(--violet); }
-.pcb-signal[data-tone=amber] { color: var(--amber); }
-.pcb-signal[data-tone=red] { color: var(--red); }
-.pcb-signal[data-tone=green] { color: var(--green); }
+.pcb-signal { color: var(--pcb-cyan); }
+.pcb-signal[data-tone=violet] { color: var(--pcb-violet); }
+.pcb-signal[data-tone=amber] { color: var(--pcb-amber); }
+.pcb-signal[data-tone=red] { color: var(--pcb-red); }
+.pcb-signal[data-tone=green] { color: var(--pcb-green); }
 .pcb-signal path { stroke: currentColor; stroke-width: 2.6; }
 .pcb-packet {
-  fill: #f1f5f9;
+  fill: var(--pcb-packet-fill);
   stroke: currentColor;
   stroke-width: 2;
   filter: drop-shadow(0 0 3px currentColor);
@@ -34,28 +34,28 @@
 }
 
 .pcb-chip {
-  --pcb-stroke: #465570;
-  --pcb-fill: #121b29;
-  color: #94a3b8;
+  --pcb-stroke: var(--pcb-chip-stroke);
+  --pcb-fill: var(--pcb-chip-fill);
+  color: var(--pcb-chip-text);
 }
-.pcb-chip[data-kind=manager], .pcb-chip[data-state=working] { --pcb-stroke: #4f9cb5; color: #7dd3fc; }
-.pcb-circuit[data-draft=true] .pcb-chip[data-kind=manager] { --pcb-stroke: #38bdf8; --pcb-fill: #112238; }
-.pcb-chip[data-state=blocked] { --pcb-stroke: #e5a646; --pcb-fill: #241d13; color: #fbbf24; }
-.pcb-chip[data-state=switching] { --pcb-stroke: #9477bc; --pcb-fill: #1a1426; color: #c4b5fd; }
-.pcb-chip[data-state=done] { --pcb-stroke: #428d79; --pcb-fill: #10211c; color: #6ee7b7; }
-.pcb-chip[data-state=offline], .pcb-chip[data-state=unknown], .pcb-chip[data-state=closed] { --pcb-fill: #14191f; color: #9ca3af; }
-.pcb-chip[data-state=standby] { --pcb-stroke: #495666; --pcb-fill: #0e151f; color: #748298; }
+.pcb-chip[data-kind=manager], .pcb-chip[data-state=working] { --pcb-stroke: var(--pcb-chip-working-stroke); color: var(--pcb-chip-working-text); }
+.pcb-circuit[data-draft=true] .pcb-chip[data-kind=manager] { --pcb-stroke: var(--pcb-cyan); --pcb-fill: var(--pcb-chip-working-fill); }
+.pcb-chip[data-state=blocked] { --pcb-stroke: var(--pcb-chip-blocked-stroke); --pcb-fill: var(--pcb-chip-blocked-fill); color: var(--pcb-chip-blocked-text); }
+.pcb-chip[data-state=switching] { --pcb-stroke: var(--pcb-chip-switching-stroke); --pcb-fill: var(--pcb-chip-switching-fill); color: var(--pcb-chip-switching-text); }
+.pcb-chip[data-state=done] { --pcb-stroke: var(--pcb-chip-done-stroke); --pcb-fill: var(--pcb-chip-done-fill); color: var(--pcb-chip-done-text); }
+.pcb-chip[data-state=offline], .pcb-chip[data-state=unknown], .pcb-chip[data-state=closed] { --pcb-fill: var(--pcb-chip-offline-fill); color: var(--pcb-chip-offline-text); }
+.pcb-chip[data-state=standby] { --pcb-stroke: var(--pcb-chip-standby-stroke); --pcb-fill: var(--pcb-chip-standby-fill); color: var(--pcb-chip-standby-text); }
 .pcb-chip-body { fill: var(--pcb-fill); stroke: var(--pcb-stroke); stroke-width: 1.6; }
 .pcb-chip[data-state=standby] .pcb-chip-body { stroke-dasharray: 4 3; }
-.pcb-chip:has(button:is(:hover, :focus-visible)) .pcb-chip-body { stroke: #f1f5f9; stroke-width: 2.5; }
+.pcb-chip:has(button:is(:hover, :focus-visible)) .pcb-chip-body { stroke: var(--pcb-name); stroke-width: 2.5; }
 .pcb-pins { stroke: var(--pcb-stroke); stroke-width: 5; }
 .pcb-led { fill: currentColor; }
-.pcb-chip-id { fill: #9baabe; font-size: var(--text-xs); }
+.pcb-chip-id { fill: var(--pcb-id); font-size: var(--text-xs); }
 .pcb-chip-name, .pcb-chip-state, .pcb-bubble text { text-anchor: middle; }
-.pcb-chip-name { fill: #f1f5f9; font-size: var(--text-base); font-weight: 650; }
+.pcb-chip-name { fill: var(--pcb-name); font-size: var(--text-base); font-weight: 650; }
 .pcb-chip-state { fill: currentColor; font-size: var(--text-xs); }
-.pcb-bubble rect { fill: #0e1725; stroke: var(--pcb-stroke); }
-.pcb-bubble text { font-size: var(--text-xs); fill: #e2e8f0; }
+.pcb-bubble rect { fill: var(--pcb-bubble-fill); stroke: var(--pcb-stroke); }
+.pcb-bubble text { font-size: var(--text-xs); fill: var(--pcb-bubble-text); }
 button.pcb-hit {
   width: 100%;
   height: 100%;

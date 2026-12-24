@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { WidgetMode, WidgetPayload } from "../src/generated/contract";
+import { ciHealth } from "./ci-health";
 import { WidgetChart } from "../src/widget-chart";
 
 async function renderChart(t: TestContext, mode: WidgetMode, payload?: WidgetPayload, wrap = (chart: ReactNode) => chart) {
@@ -69,6 +70,16 @@ test("progress mode shows empty notice when items are missing", async t => {
 
 const series = { unit: "modules", points: [{ x: "First week", y: 5 / 3 }, { x: "Second week", y: 0.125 }] };
 const heatmap = { cols: ["First week", "Second week"], rows: [{ name: "Full module name", vals: [0, 12] }] };
+
+test("heatmap clamps negative values to the first color and keeps the original values", async t => {
+  const host = await renderChart(t, "heatmap", { status: "ok", heatmap: {
+    cols: ["Negative", "Zero", "Mid", "Max"], rows: [{ name: "Changes", vals: [-4, 0, 8, 12] }],
+  } });
+  const cells = [...host.querySelectorAll<HTMLElement>(".widget-heatmap td span")];
+  assert.deepEqual(cells.map(cell => cell.textContent), ["-4", "0", "8", "12"]);
+  assert.deepEqual(cells.map(cell => cell.style.backgroundColor),
+    ["var(--heatmap-1)", "var(--heatmap-1)", "var(--heatmap-3)", "var(--heatmap-4)"]);
+});
 
 for (const { mode, payload, labels } of [
   { mode: "line", payload: { status: "ok", series }, labels: ["First week · 1.6667 modules", "Second week · 0.125 modules"] },
@@ -191,4 +202,64 @@ test("chart tooltips stay below headers and dismiss beyond a clipping ancestor o
   rect = new window.DOMRect(220, 130, 10, 16);
   await hover();
   assert.equal(tooltip(), null, "Respect horizontal clipping independently on an outer ancestor");
+});
+
+test("CI bars keep execution visible under queue spikes and expose actual waits on hover and focus", async t => {
+  const points = ciHealth.series.points.map((point, i) => i ? point : {
+    ...point, stack: 900, detail: "Run 51026075698 · Passed · rd/ci-health · Exec 13.1m · Queue 900.0m · Total 913.1m",
+  });
+  const host = await renderChart(t, "bar", { ...ciHealth, series: { ...ciHealth.series, points } });
+  const bars = [...host.querySelectorAll<HTMLElement>('.widget-stacks .widget-point[tabindex="0"]')];
+  assert.equal(bars.length, points.length);
+  assert.deepEqual(bars.map(bar => bar.dataset.tone), points.map(point => point.tone));
+  assert.deepEqual(bars.map(bar => bar.getAttribute("aria-label")), points.map(point => point.detail));
+  assert.equal(bars[1].querySelector(".widget-stack"), null);
+  const height = (bar: HTMLElement, selector: string) => parseFloat(bar.querySelector<HTMLElement>(selector)!.style.height);
+  assert.ok(height(bars[1], ".widget-exec") > 25);
+  assert.ok(height(bars[0], ".widget-stack") > 0);
+  assert.ok(height(bars[0], ".widget-exec") + height(bars[0], ".widget-stack") <= 100);
+  await act(async () => bars[0].dispatchEvent(new window.MouseEvent("mouseover", { bubbles: true })));
+  assert.equal(document.querySelector('[role="tooltip"]')?.textContent, points[0].detail);
+  await act(async () => bars[1].focus());
+  assert.equal(document.querySelector('[role="tooltip"]')?.textContent, points[1].detail);
+  await act(async () => bars[1].blur());
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
+});
+
+test("CI bars retain failed results without a timing baseline or queue timestamps", async t => {
+  const series = { unit: "minutes", points: [{ x: "7", y: 0.5, tone: "error" as const }] };
+  const kpi = { label: "Pass rate", headline: "0.0%", sub: "No passed runs" };
+  const host = await renderChart(t, "bar", { status: "error", kpi, series });
+  assert.ok(host.querySelector('.widget-stacks [data-tone="error"]'));
+  assert.match(host.textContent!, /No passed runs/);
+  assert.doesNotMatch(host.textContent!, /Queue|P90/);
+});
+
+for (const mode of ["kpi", "bar", "line"] as const) {
+  test("CI " + mode + " keeps both metrics and the passed-only timing summary", async t => {
+    const host = await renderChart(t, mode, ciHealth);
+    const summary = host.querySelector(".widget-metrics")!;
+    assert.ok(summary);
+    assert.deepEqual([...summary.querySelectorAll("strong")].map(el => el.textContent), ["73.1%", "14.6m"]);
+    assert.match(summary.textContent!, /Pass rate/);
+    assert.match(summary.textContent!, /P90 21.4m · queue avg 19.6m/);
+    if (mode === "line") {
+      assert.ok(host.querySelector(".widget-line polyline"));
+      assert.equal(host.querySelector(".widget-line circle"), null);
+      const point = host.querySelector<HTMLElement>(".widget-line .widget-point")!;
+      await act(async () => point.focus());
+      assert.equal(document.querySelector('[role="tooltip"]')?.textContent, ciHealth.series.points[0].detail);
+    }
+  });
+}
+
+test("ordinary single KPIs and series keep their original views", async t => {
+  const payload = { status: "neutral", kpi: { headline: "42", sub: "Items" }, series } as const;
+  for (const mode of ["kpi", "bar", "line"] as const) {
+    const host = await renderChart(t, mode, payload);
+    assert.equal(host.querySelector(".widget-metrics, .widget-stacks"), null);
+    if (mode === "kpi") assert.equal(host.querySelector(".widget-kpi")?.textContent, "42Items");
+    if (mode === "bar") assert.equal(host.querySelectorAll(".widget-bars li").length, 2);
+    if (mode === "line") assert.equal(host.querySelectorAll(".widget-line circle").length, 2);
+  }
 });

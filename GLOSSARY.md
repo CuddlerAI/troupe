@@ -60,13 +60,13 @@ _Avoid_ Delete, Close and Package.
 
 **Team**
 
-A reusable staffing template specifying the Roles, instance counts and one to five ordered CLI model levels per Role. Teams are shared globally. A Project may customize its own copy. Each Worktree freezes its Team at launch.
+A Project's private roster of Roles. It specifies each Role's startup count, one to five ordered CLI model levels, instructions and Skills. Each Worktree freezes its Team at launch.
 
 _Avoid_ Crew, Squad and Group.
 
 **Role**
 
-A reusable definition of a bot's responsibilities, limits and conduct in `roles/*.md`. Examples include RD, Reviewer, Expert, Auditor, QA and Proto.
+A global definition of a bot's responsibilities, limits and conduct in `roles/*.md`. Examples include RD, Reviewer, Expert, Auditor, QA and Proto.
 
 _Avoid_ Persona and Prompt Template.
 
@@ -86,7 +86,7 @@ _Avoid_ Host, Server, Node and Runner.
 
 **Control plane**
 
-The Troupe program on an always-on Machine. It manages Machines, CLI Profiles, Roles, global Teams, Projects and Managers. It schedules CLI processes through herdr-core and stores authoritative copies of each Session's task files, Role results, attachments and Handoff files.
+The Troupe program on an always-on Machine. It manages Machines, CLI Profiles, global Roles, Projects, their Teams and Managers. It schedules CLI processes through herdr-core and stores authoritative copies of each Session's task files, Role results, attachments and Handoff files.
 
 _Avoid_ Server, trouped and Daemon.
 

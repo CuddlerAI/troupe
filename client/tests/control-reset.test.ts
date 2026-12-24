@@ -158,3 +158,99 @@ test("editing cancels scheduled retries until the user resumes or retries explic
   t.mock.timers.tick(50);
   assert.equal(attempts, 5);
 });
+
+function rewindHistory(t: TestContext) {
+  const scenario = sessionScenario();
+  const { control } = scenario;
+  const sessionId = scenario.update({}).id;
+  const client = new ControlClient(control.open, "desktop");
+  t.after(() => client.stop());
+  const entry = (id: string) => ({
+    sessionId, id, turnId: id, createdAt: "2026-12-01T00:00:00Z", content: { kind: "user" as const, text: id },
+  });
+  const append = (id: string) => control.emit({ kind: "conversationAppended", entry: entry(id) });
+  const rewind = () => {
+    control.emit({ kind: "conversationRewound", sessionId, beforeEntryId: "target" });
+    append("replacement");
+  };
+  const ids = () => client.store.getState().conversations[sessionId]?.map(item => item.id);
+  const reads = () => control.requests.flatMap(r => r.method === "conversation.read" ? [r.params.input.cursor] : []);
+  return { client, control, entry, append, rewind, ids, reads };
+}
+
+test("conversationRewound buffered during the handshake keeps the first history fetch", async t => {
+  const { client, control, append, rewind, ids, reads } = rewindHistory(t);
+  append("retained");
+  append("target");
+  const release = control.holdOnce("events.resume");
+  client.start();
+  await control.until(() => control.requests.some(r => r.method === "events.resume"));
+  rewind();
+  release();
+  await control.until(() => client.store.getState().status === "connected");
+  assert.deepEqual(reads(), [null], "Fetch the retained prefix after applying the buffered rewind");
+  assert.deepEqual(ids(), ["retained", "replacement"]);
+});
+
+for (const stale of ["first", "older"] as const) {
+  test(`conversationRewound discards the in-flight ${stale} page and reloads the retained prefix`, async t => {
+    const { client, control, entry, rewind, ids, reads } = rewindHistory(t);
+    let release: (() => void) | undefined;
+    let reload: (() => void) | undefined;
+    control.handle("conversation.read", ({ cursor }) => {
+      if (release) {
+        reload = control.holdOnce("conversation.read");
+        return { entries: [entry("retained"), entry("replacement")], nextCursor: null };
+      }
+      if (stale === "older" && !cursor) return { entries: [entry("later")], nextCursor: "older" };
+      release = control.holdOnce("conversation.read");
+      return { entries: [entry("retained"), entry("target")], nextCursor: null };
+    });
+    client.start();
+    await control.until(() => !!release);
+    rewind();
+    await control.until(() => !!ids()?.includes("replacement"));
+    assert.ok(release);
+    release();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(reads(), stale === "older" ? [null, "older", null] : [null, null],
+      "Restart from the newest page after a rewind invalidates an in-flight response");
+    assert.deepEqual(ids(), ["replacement"], "Reject stale pages even when both cursors are null");
+    assert.ok(reload);
+    reload();
+    await control.until(() => !!ids()?.includes("retained"));
+    assert.deepEqual(ids(), ["retained", "replacement"]);
+  });
+}
+
+test("conversationRewound keeps each reloaded page in order when the target is already in partial history", async t => {
+  const { client, control, entry, rewind, ids, reads } = rewindHistory(t);
+  let releaseOld: (() => void) | undefined;
+  control.handle("conversation.read", ({ cursor }) => {
+    if (cursor === null) return { entries: [entry("target")], nextCursor: "target" };
+    if (cursor === "target") return { entries: [entry("e1"), entry("e2")], nextCursor: "older" };
+    releaseOld = control.holdOnce("conversation.read");
+    return { entries: [entry("e0")], nextCursor: null };
+  });
+  client.start();
+  await control.until(() => !!releaseOld);
+  assert.deepEqual(reads(), [null, "target", "older"]);
+  assert.deepEqual(ids(), ["e1", "e2", "target"]);
+
+  let releaseNext: (() => void) | undefined;
+  control.handle("conversation.read", ({ cursor }) => {
+    if (cursor === null) return { entries: [entry("e2"), entry("replacement")], nextCursor: "e2" };
+    releaseNext = control.holdOnce("conversation.read");
+    return { entries: [entry("e0"), entry("e1")], nextCursor: null };
+  });
+  rewind();
+  await control.until(() => !!releaseNext);
+  assert.deepEqual(reads().slice(-2), [null, "e2"]);
+  assert.deepEqual(ids(), ["e2", "replacement"], "Do not append older entries from partial history after the replacement");
+  assert.ok(releaseOld);
+  releaseOld();
+  assert.ok(releaseNext);
+  releaseNext();
+  await control.until(() => !!ids()?.includes("e1"));
+  assert.deepEqual(ids(), ["e0", "e1", "e2", "replacement"]);
+});

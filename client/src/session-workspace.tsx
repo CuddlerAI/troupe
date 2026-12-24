@@ -1,4 +1,5 @@
 import { useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useStore } from "zustand";
 import { requiredText, useFormValidation } from "./form-validation";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand-mark";
@@ -9,11 +10,8 @@ import { ArchiveSummaryBar } from "./archive-record";
 import { ArchiveProgressView } from "./archive-progress";
 import { archiveSteps } from "./archive-steps";
 import { parseBoardRev, type BoardSessionDetail, type BoardSummaryRecord } from "./board-sync";
-import type { CatchUpItem } from "./catch-up";
-import { CatchUpBar } from "./catch-up-bar";
 import { TaskClosureStrip } from "./task-closure-strip";
 import { ChatExecCard } from "./chat-exec-card";
-import { useCatchUp } from "./use-catch-up";
 import type { WorkspaceStorage } from "./control-storage";
 import type { ControlClient, Status } from "./control-client";
 import { ConnectionShell, ConnectionStatus } from "./connection-status";
@@ -29,7 +27,6 @@ import type {
   ConversationEntry,
   ConversationQuote,
   Manager,
-  Pane,
   Project,
   Session,
   Snapshot,
@@ -47,11 +44,15 @@ import {
   type ReadManagerTerminal,
 } from "./conversation-flow";
 import { SelectionQuote } from "./composer-quote";
-import { appendFileMention, setDraftQuote } from "./conversation-drafts";
+import { canEditMessage, rewindHint } from "./message-edit";
+import { createMessageEditor, createPendingRewinds, MessageEditor } from "./message-editor";
+import { appendFileMention, clearRewoundQuote, setDraftQuote } from "./conversation-drafts";
 import { normalizeQueuedMessages } from "./composer-queue-data";
 import { ConversationDropArea, ConversationInput, type ManagerStatus, type UnsentMessage } from "./conversation-input";
 import { localConversationSuggestions } from "./conversation-suggestion-data";
 import { useEscapeHandler } from "./escape-stack";
+import { notifyResolvePathFailure, type ExplorerNavigationTarget } from "./explorer-store";
+import type { ParsedFileLink } from "./file-link";
 import { renderImportLinkNotice } from "./import-links";
 import type { DesktopFiles } from "./import-wizard";
 import { leaves } from "./layout";
@@ -62,12 +63,16 @@ import { useMachineRoutes } from "./machine-routes";
 import { SessionCollectorApprovals } from "./collector-approvals";
 import { ProjectHome } from "./project-home";
 import { useProjectActions } from "./project-actions";
-import { closedManagerIds, isManagerStarting } from "./project-sessions";
+import { loadRecentSessions, rememberSession, resolveProjectSwitchTarget, saveRecentSessions } from "./project-navigation";
+import { closedManagerIds, isManagerStarting, resolveSessionTeam } from "./project-sessions";
 import { HandoffProgress, ProfileSwitcher } from "./profile-switcher";
 import { buildModelOptions, formatModelOptionText, profileMachine, profileToOption, type ModelVerification } from "./model-spec";
 import { focusOfflineMove, OfflineMachineBanner } from "./offline-machine-banner";
 import { Onboarding } from "./onboarding";
 import { OverlayGuardContext } from "./overlay-guard";
+import { appearance } from "./appearance";
+import { browserPreference } from "./browser-preference";
+import { MarkdownLinks } from "./markdown-link";
 import { CommandPalette } from "./command-palette";
 import { ShortcutsModal } from "./shortcuts-modal";
 import type { DesktopUpdaterApi } from "./desktop-updater-api";
@@ -95,12 +100,14 @@ import {
 } from "./pane-resize";
 import { ProjectTerminalStore } from "./project-terminal-store";
 import { PreparationFailure, type ReadTerminal } from "./preparation-failure";
+import type { RepoConfigEdit } from "./repo-config";
 import { EditProjectModal, RenameTaskModal } from "./project-task-modals";
 import { canRenderSplitTarget, RightSplitPane, type InspectorTab } from "./right-split";
 import { RightSidebarBar } from "./right-sidebar-bar";
 import { rightSidebarShortcut, type RightSidebarTabId } from "./right-sidebar-tabs";
 import type { BrowserShortcut } from "./browser-api";
-import { SettingsView, type SettingsTab } from "./settings-view";
+import { SettingsView, type SettingsJumpTarget, type SettingsTab } from "./settings-view";
+import { openPluginJump } from "./plugins";
 import { RightSidebarToggle, SidebarToggle, useTrafficLights } from "./sidebar-toggle";
 import { SkillsUnavailable } from "./skill-packs";
 import { TaskBoardView, type BoardLinkTarget, type BoardRoleTarget } from "./task-board-view";
@@ -111,7 +118,6 @@ import type { WindowChrome } from "./window-chrome";
 import {
   boardLinksToOptions,
   phaseLabels,
-  resolveSessionTeam,
   sessionRolesAndPanes,
   WorkspaceSidebar,
   type BrowserSplitTarget,
@@ -147,7 +153,7 @@ function managerStatus(session: Session, worktree?: Worktree): ManagerStatus {
 }
 
 function ProjectTeams({ teams, projectId }: { teams: Team[]; projectId: string }) {
-  return teams.filter(team => !team.projectId || team.projectId === projectId).map(team =>
+  return teams.filter(team => team.projectId === projectId).map(team =>
     <option key={team.id} value={team.id}>{team.config.name}</option>);
 }
 
@@ -168,6 +174,7 @@ function NewTaskModal({
   const [name, setName] = useState("");
   const validation = useFormValidation({ name: requiredText(name, "Enter a task name.") });
   const project = snapshot.projects.find(item => item.id === manager.projectId);
+  const hasDefaultTeam = snapshot.teams.some(team => team.id === manager.config.defaultTeamId && team.projectId === manager.projectId);
   return <ModalDialog aria-label={`New task for ${manager.config.name}`} className="sm" initialFocus="#new-task-name" onDismiss={onCancel} dismissOnBackdrop>
     <div className="modal-head">
       <strong>New task · {manager.config.name}</strong>
@@ -179,11 +186,10 @@ function NewTaskModal({
       clearError();
       if (!validation.validate(event.currentTarget)) return;
       const form = event.currentTarget;
-      const data = new FormData(form);
+      const teamId = String(new FormData(form).get("teamId") ?? "") || null;
       void run(async () => {
-        const session = await client.createSession({
-          managerId: manager.id, name: name.trim(), teamId: String(data.get("teamId")) || null,
-        });
+        if (!teamId && !hasDefaultTeam) throw Error("Select a team in this project before creating a task.");
+        const session = await client.createSession({ managerId: manager.id, name: name.trim(), teamId });
         if (form.isConnected) onCreated(session);
       });
     }}>
@@ -196,7 +202,7 @@ function NewTaskModal({
       <div className="field">
         <label htmlFor="new-task-team">Team</label>
         <select id="new-task-team" className="input" name="teamId" defaultValue="">
-          <option value="">Manager default Team</option>
+          <option value="" disabled={!hasDefaultTeam}>{hasDefaultTeam ? "Manager default Team" : "Select a project team"}</option>
           <ProjectTeams teams={snapshot.teams} projectId={manager.projectId} />
         </select>
       </div>
@@ -235,7 +241,6 @@ function saveRoleDefaults(defaults: Record<string, string>, storage?: WorkspaceS
 function NewProjectModal({
   client,
   snapshot,
-  initialTemplate,
   roleDefaultModels,
   desktopFiles,
   onCreated,
@@ -245,7 +250,6 @@ function NewProjectModal({
 }: {
   client: ControlClient;
   snapshot: Snapshot;
-  initialTemplate?: Team;
   roleDefaultModels: Record<string, string>;
   desktopFiles?: DesktopFiles;
   onCreated(sessionId: string): void;
@@ -254,7 +258,7 @@ function NewProjectModal({
   onGoToModels(): void;
 }) {
   const formId = useId();
-  const [draft, setDraft] = useState<ProjectDraftState>(() => initialProjectDraft(snapshot, initialTemplate, roleDefaultModels));
+  const [draft, setDraft] = useState<ProjectDraftState>(() => initialProjectDraft(snapshot));
   const [busy, setBusy] = useState(false);
 
   const controlMachineId = useControlMachineId(client);
@@ -409,6 +413,7 @@ function SessionDetail({
   entries,
   storage,
   unsent,
+  pendingRewinds,
   terminals,
   projectTerminals,
   managerTerminals,
@@ -417,7 +422,6 @@ function SessionDetail({
   activeView,
   hasBoard,
   onSelectView,
-  onOpenProject,
   onRenameTask,
   onOpenArchive,
   splitTarget,
@@ -465,6 +469,7 @@ function SessionDetail({
   entries?: ConversationEntry[];
   storage?: WorkspaceStorage;
   unsent?: UnsentMessage;
+  pendingRewinds: ReturnType<typeof createPendingRewinds>;
   terminals?: Terminals;
   projectTerminals: ProjectTerminalStore;
   managerTerminals?: Terminals;
@@ -473,7 +478,6 @@ function SessionDetail({
   activeView: SessionView;
   hasBoard: boolean;
   onSelectView(view: SessionView, focus?: "composer"): void;
-  onOpenProject(id: string): void;
   onRenameTask(): void;
   onOpenArchive(): void;
   splitTarget: SplitTarget | null;
@@ -515,6 +519,23 @@ function SessionDetail({
   const [draftTeamBusy, setDraftTeamBusy] = useState(false);
   const [draftTeamError, setDraftTeamError] = useState("");
   const [terminalOpened, setTerminalOpened] = useState(false);
+  const [fileLinkGuard] = useState(() => {
+    const guard = {
+      seq: 0,
+      active: false,
+      sessionId: session.id,
+      subscribe: () => {
+        guard.active = true;
+        return () => {
+          guard.active = false;
+          guard.seq++;
+        };
+      },
+      snapshot: () => 0,
+    };
+    return guard;
+  });
+  useSyncExternalStore(fileLinkGuard.subscribe, fileLinkGuard.snapshot, fileLinkGuard.snapshot);
   const needsBoardItems = activeView === "board" || (splitTarget?.kind === "browser" && !!splitTarget.itemId);
 
   useEffect(() => {
@@ -585,23 +606,91 @@ function SessionDetail({
     ? session.managerState.activity.actions.find(action => action === "resume" || action === "relaunch") : undefined;
 
   const status = managerStatus(session, worktree);
+  const [editor] = useState(createMessageEditor);
+  const draftId = useStore(editor, state => state.draft?.entryId);
+  const editingId = draftId && !archived && arrived.some(entry => entry.id === draftId) ? draftId : undefined;
+  const rewinding = useStore(pendingRewinds, state => !!state[session.id]);
+  const editable = canEditMessage(session, snapshot, project?.config.primaryMachineId, controlMachineId, {
+    connected: chatVisible, frozen, switchingModel, busy: rewinding || !!unsent?.sending,
+  });
+  function finishEdit(entryId: string) {
+    clearRewoundQuote(session.id, arrived, entryId);
+    if (!scroll.current) return;
+    jumpToLatest();
+    window.requestAnimationFrame(() => {
+      if (!scroll.current || editor.getState().draft || document.activeElement !== document.body) return;
+      stage.current?.querySelector<HTMLTextAreaElement>("[data-manager-input]")?.focus({ preventScroll: true });
+    });
+  }
   const replyToEntry = useCallback((quote: ConversationQuote) => {
     setDraftQuote(session.id, quote);
     stage.current?.querySelector<HTMLTextAreaElement>("[data-manager-input]")?.focus();
   }, [session.id, stage]);
-  const onQuote = chatVisible && status.canSend && !archived && !archiveFrozen && !unsent?.sending ? replyToEntry : undefined;
-  const onMention = connected && status.canSend && !isSessionFrozen(session, worktree) && !unsent?.sending
+  const canWrite = connected && !frozen && status.canSend && !rewinding;
+  const canEditDraft = canWrite && !unsent?.sending;
+  const onQuote = chatVisible && canEditDraft ? replyToEntry : undefined;
+  const onMention = canEditDraft
     ? (path: string) => {
       appendFileMention(session.id, path);
       onSelectView("chat", "composer");
     } : undefined;
   const queuedMessages = useMemo(() => normalizeQueuedMessages(session.queuedMessages), [session.queuedMessages]);
-  const send = session.phase !== "archived" && status.canSend
+  const send = canWrite
     ? (text: string) => void run(() => client.call("conversation.send", { sessionId: session.id, text })) : undefined;
 
-  const onSendQuickPrompt = connected && !frozen && status.canSend
+  const onSendQuickPrompt = canWrite
     ? async (text: string) => { await client.call("conversation.send", { sessionId: session.id, text }); }
     : undefined;
+
+  async function handleOpenFileLink(link: ParsedFileLink) {
+    if (!fileLinkGuard.active || fileLinkGuard.sessionId !== session.id) return;
+    const targetSessionId = session.id;
+    const seq = ++fileLinkGuard.seq;
+    try {
+      const resolved = await client.call("explorer.resolvePath", {
+        sessionId: targetSessionId,
+        target: link.target,
+      });
+      if (!fileLinkGuard.active || fileLinkGuard.sessionId !== targetSessionId || seq !== fileLinkGuard.seq) return;
+      if (resolved.status === "file" || resolved.status === "directory" || resolved.status === "archiveFile") {
+        let target: ExplorerNavigationTarget;
+        if (resolved.status === "file") {
+          target = {
+            kind: "file",
+            rootId: resolved.rootId,
+            path: resolved.path,
+            startLine: link.startLine,
+            endLine: link.endLine,
+          };
+        } else if (resolved.status === "directory") {
+          target = { kind: "directory", rootId: resolved.rootId, path: resolved.path };
+        } else {
+          target = {
+            kind: "archiveFile",
+            fileId: resolved.fileId,
+            path: resolved.path,
+            sizeBytes: resolved.sizeBytes,
+            startLine: link.startLine,
+            endLine: link.endLine,
+          };
+        }
+        onSelectSplit({ kind: "explorer", request: { seq, target } });
+        return;
+      }
+      notifyResolvePathFailure(
+        resolved,
+        snapshot.machines,
+        controlMachineId,
+        onNotify,
+        () => { void handleOpenFileLink(link); },
+      );
+    } catch (err) {
+      if (!fileLinkGuard.active || fileLinkGuard.sessionId !== targetSessionId || seq !== fileLinkGuard.seq) return;
+      onNotify(err instanceof Error ? err.message : "Could not open path.", "error", undefined, {
+        copyPath: link.target,
+      });
+    }
+  }
 
   function syncScroll(view: HTMLElement, top?: number) {
     if (top !== undefined) view.scrollTop = top;
@@ -624,17 +713,17 @@ function SessionDetail({
       setLeftAt(null);
       return;
     }
-    if (userScrollPending(view)) return;
+    if (editingId || userScrollPending(view)) return;
     syncScroll(view, atEnd.current ? view.scrollHeight : lastScroll.current.top);
     if (!atEnd.current) setLeftAt(previous => previous ?? { message: lastMessage });
-  }, [entries, replying, chatVisible, recovery, lastMessage]);
+  }, [entries, replying, chatVisible, recovery, lastMessage, editingId]);
 
   useLayoutEffect(() => {
     const view = scroll.current;
     const content = view?.firstElementChild;
     if (!view || !content || !chatVisible || !window.ResizeObserver) return;
     const observer = new window.ResizeObserver(() => {
-      if (userScrollPending(view)) return;
+      if (editingId || userScrollPending(view)) return;
       if (!atEnd.current && view.scrollHeight - view.clientHeight - view.scrollTop <= 64) {
         atEnd.current = true;
         setLeftAt(null);
@@ -644,7 +733,7 @@ function SessionDetail({
     observer.observe(view);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [chatVisible]);
+  }, [chatVisible, editingId]);
 
   function jumpToLatest() {
     scrollInputUntil.current = 0;
@@ -657,7 +746,7 @@ function SessionDetail({
     if (!chatVisible) return;
     const resized = view.scrollHeight !== lastScroll.current.height || view.clientHeight !== lastScroll.current.viewport;
     const nearEnd = view.scrollHeight - view.clientHeight - view.scrollTop <= 64;
-    const followResize = !nearEnd && atEnd.current && resized && performance.now() >= scrollInputUntil.current;
+    const followResize = !editingId && !nearEnd && atEnd.current && resized && performance.now() >= scrollInputUntil.current;
     atEnd.current = nearEnd || followResize;
     syncScroll(view, followResize ? view.scrollHeight : undefined);
     if (atEnd.current) setLeftAt(null);
@@ -689,7 +778,7 @@ function SessionDetail({
           ? "Draft was archived. Team can no longer be changed."
           : (() => {
               const frozenName = latestWorktree?.frozenTeam.team.config.name
-                ?? latestStore.teams.find(team => team.id === latestSession.teamId)?.config.name;
+                ?? resolveSessionTeam(latestStore, latestSession).team?.config.name;
               return frozenName
                 ? `Work already started. Team is locked to ${frozenName}.`
                 : "Work already started. Team is locked.";
@@ -724,7 +813,9 @@ function SessionDetail({
   const toggleArchive = () => onSelectSplit(archiveSplitOpen ? null : { kind: "archive" });
   const activeTab = rightSplitVisible && splitTarget ? tabForSplit(splitTarget) : null;
   const closing = progress?.status === "running" || progress?.status === "blocked" || session.phase === "abandoning";
-  const showClosureStrip = chatVisible && !archived && !closing && (draft || hasBoard || !!worktree);
+  const showingTerminal = activeView === "chat" && !!terminal;
+  const showClosureStrip = connected && !showingTerminal && !archived && !closing && (draft || hasBoard || !!worktree);
+  const openChat = () => onSelectView("chat", "composer");
   const closureSummary = boardDetail && boardSummary && parseBoardRev(boardSummary.rev) > parseBoardRev(boardDetail.rev)
     ? boardSummary.summary : boardDetail?.summary ?? boardSummary?.summary;
   const viewShortcut = shortcutLabels(mac).command + "\\";
@@ -735,7 +826,6 @@ function SessionDetail({
   }
   if (!frozen) taskItems.push({ id: "rename", label: "Rename task...", onSelect: onRenameTask });
   if (session.managerTerminal) {
-    const showingTerminal = activeView === "chat" && !!terminal;
     taskItems.push({
       id: "manager-terminal", label: showingTerminal ? "Return to conversation" : "Open Manager terminal",
       disabled: showingTerminal && fallbackReason !== undefined,
@@ -759,6 +849,7 @@ function SessionDetail({
 
   const managerMachineId = session.managerTerminal?.machineId ?? session.managerMachineId
     ?? modelOptions.find(option => option.id === activeManagerProfileId)?.machineId ?? project?.config.primaryMachineId;
+  if (!connected && splitTarget?.kind !== "browser") return null;
   const header = <header className="topbar session-topbar">
     <div className="topbar-left">
       {sidebarToggle}
@@ -766,9 +857,9 @@ function SessionDetail({
         {project?.closed ? <strong className="topbar-project closed-project-crumb" title={`${project.config.name} · Closed project`}>
           <span className="closed-project-name">{project.config.name}</span>
           <span className="closed-project-label">Closed</span>
-        </strong> : project ? <button type="button" className="topbar-project" title={project.config.name} onClick={() => onOpenProject(project.id)}>
+        </strong> : project ? <strong className="topbar-project" title={project.config.name}>
           {project.config.name}
-        </button> : <strong className="topbar-project">{manager?.config.name ?? "Troupe"}</strong>}
+        </strong> : <strong className="topbar-project">{manager?.config.name ?? "Troupe"}</strong>}
         <span className="topbar-sep" aria-hidden="true">/</span>
         <span className="topbar-task" title={session.name}>{session.name}</span>
       </div>
@@ -819,12 +910,33 @@ function SessionDetail({
       worktree={worktree} activity={worktree.activity} readTerminal={readTerminal}
       retry={() => void run(() => client.call("worktree.retryPrepare", { id: worktree.id }))}
       abandon={() => actions.abandonTask(worktree.id)} />}
+    {showClosureStrip && <TaskClosureStrip disabled={busy} session={session} info={info} summary={closureSummary}
+      onOpenBoard={hasBoard ? () => onSelectView("board") : undefined}
+      onBackToChat={activeView === "board" ? openChat : undefined}
+      viewShortcut={viewShortcut} onOpenLink={onOpenLink} onOpenRole={onOpenRole}
+      onArchive={active && readyToArchive ? () => actions.archiveTask(worktree.id, onNotify) : undefined}
+      onArchiveDraft={actions.archiveDraft}
+      onReply={status.canSend && !frozen ? openChat : undefined}>
+      {draft && manager && <label className="draft-controls" data-view={activeView}>
+        <span className="draft-team-label">Draft Team</span>
+        <span className="btn btn-xs draft-compact" aria-hidden="true">Team<Icon name="caret-down" size={14} /></span>
+        <select className="input" aria-label="Draft Team" value={resolvedDraftTeam.effectiveTeamId} disabled={draftTeamBusy}
+          title={resolvedDraftTeam.team?.config.name ?? resolvedDraftTeam.effectiveTeamId}
+          onChange={event => void handleChangeDraftTeam(event.currentTarget.value)}>
+          {resolvedDraftTeam.isMissing && <option value={resolvedDraftTeam.effectiveTeamId} disabled>
+            {snapshot.teams.some(team => team.id === resolvedDraftTeam.effectiveTeamId)
+              ? "Team unavailable" : "Deleted Team (" + resolvedDraftTeam.effectiveTeamId + ")"}
+          </option>}
+          <ProjectTeams teams={snapshot.teams} projectId={manager.projectId} />
+        </select>
+      </label>}
+    </TaskClosureStrip>}
+    {connected && draftTeamError && <p role="alert" className="inline-alert">{draftTeamError}</p>}
     <div className="stage-split" data-active-view={activeView}>
       {!connected ? null : activeView === "board" ? <TaskBoardView
         client={client}
         snapshot={snapshot}
         session={session}
-        manager={manager}
         project={project}
         worktree={worktree}
         archive={archive}
@@ -832,10 +944,7 @@ function SessionDetail({
         summary={boardSummary}
         detail={boardDetail}
         canSendPrompt={!!onSendQuickPrompt}
-        draftTeamBusy={draftTeamBusy}
-        draftTeamError={draftTeamError}
-        onChangeDraftTeam={teamId => void handleChangeDraftTeam(teamId)}
-        onOpenChat={() => onSelectView("chat", "composer")}
+        onOpenChat={openChat}
         onOpenArchive={onOpenArchive}
         onOpenRole={onOpenRole}
         onOpenLink={onOpenLink}
@@ -845,22 +954,8 @@ function SessionDetail({
         })}
         onReloadBoard={() => void client.loadBoard(session.id, { force: true })}
         onLoadOlderEvents={() => void client.loadOlderBoardEvents(session.id)}
-      /> : <ConversationDropArea client={client} sessionId={session.id} enabled={!!send && !unsent?.sending}>
+      /> : <ConversationDropArea client={client} sessionId={session.id} enabled={canEditDraft}>
         <fieldset disabled={busy} className="session-body">
-          {showClosureStrip && <TaskClosureStrip session={session} info={info} summary={closureSummary}
-            onOpenBoard={hasBoard ? () => onSelectView("board") : undefined}
-            viewShortcut={viewShortcut} onOpenLink={onOpenLink} onOpenRole={onOpenRole}
-            onArchive={active && readyToArchive ? () => actions.archiveTask(worktree.id, onNotify) : undefined}
-            onArchiveDraft={actions.archiveDraft}
-            onReply={status.canSend && !frozen ? () => stage.current?.querySelector<HTMLElement>("[data-manager-input]")?.focus() : undefined}>
-            {draft && manager && <label className="draft-controls"><span>Draft Team</span>
-              <select className="input" aria-label="Draft Team" value={resolvedDraftTeam.effectiveTeamId} disabled={draftTeamBusy}
-                onChange={event => void handleChangeDraftTeam(event.currentTarget.value)}>
-                {resolvedDraftTeam.isMissing && <option value={resolvedDraftTeam.effectiveTeamId}>Deleted Team ({resolvedDraftTeam.effectiveTeamId})</option>}
-                <ProjectTeams teams={snapshot.teams} projectId={manager.projectId} />
-              </select>
-            </label>}
-          </TaskClosureStrip>}
           {closing && worktree && <ArchiveProgressView
             key={worktree.id} client={client} worktree={worktree} abandoning={session.phase === "abandoning"} onNotify={onNotify} />}
           {authBlock && <div className="info-strip" role="status">
@@ -934,7 +1029,14 @@ function SessionDetail({
                   client={client}
                   sessionId={session.id}
                   entryId={item.entry.id}
-                  onQuote={onQuote}
+                  createdAt={item.entry.createdAt}
+                  onEdit={editable && content.kind === "user" ? () => editor.setState({
+                    draft: { entryId: item.entry.id, text: content.text, files: [...(content.attachments ?? [])] },
+                  }) : undefined}
+                  editor={editingId === item.entry.id && content.kind === "user"
+                    ? <MessageEditor client={client} sessionId={session.id} hint={rewindHint(arrived, editingId, queuedMessages.length)}
+                        editor={editor} pending={pendingRewinds} allowed={editable} onSent={finishEdit} />
+                    : undefined}
                   content={content}
                   send={unanswered.has(item.entry.id) ? send : undefined}
                   openTerminal={session.managerTerminal ? () => setTerminalOpened(true) : undefined}
@@ -950,6 +1052,7 @@ function SessionDetail({
                     onSelectSplit({ kind: "instance", paneId });
                     onInspectorTab("terminal");
                   }}
+                  onOpenFileLink={link => { void handleOpenFileLink(link); }}
                 />;
               })}
               {project && !archived && <SessionCollectorApprovals client={client} projectId={project.id} sessionId={session.id} />}
@@ -974,14 +1077,14 @@ function SessionDetail({
             Jump to latest{replying ? <span> · Replying</span> : lastMessage !== leftAt.message && <span> · New messages</span>}
           </button>
         </div>}
-        {(error || switchError || draftTeamError) && <p role="alert" className="inline-alert">{error || switchError || draftTeamError}</p>}
+        {(error || switchError) && <p role="alert" className="inline-alert">{error || switchError}</p>}
 
         {session.phase !== "archived" && <ConversationInput
           client={client}
           sessionId={session.id}
           entries={entries}
           storage={storage}
-          active={chatVisible && overlayCount === 0}
+          active={chatVisible && overlayCount === 0 && !editingId}
           unsent={unsent}
           replying={replying}
           mac={mac}
@@ -992,7 +1095,7 @@ function SessionDetail({
           onOpenManagerTerminal={session.managerTerminal ? () => setTerminalOpened(true) : undefined}
           onInterrupt={() => client.call("conversation.interrupt", { sessionId: session.id })}
           status={status}
-          frozen={archiveFrozen}
+          frozen={archiveFrozen || rewinding}
           placeholder={archiveFrozen ? progress?.status === "blocked"
             ? "Archive paused — resolve the blocker above, then click Retry archive." : "Archiving in progress..." : undefined}
           managerModelId={activeManagerProfileId}
@@ -1008,7 +1111,7 @@ function SessionDetail({
     </div>
   </div>;
 
-  return <>
+  return <MarkdownLinks.Provider value={{ onSelectSplit, notify: onNotify }}>
     {header}
     {mainColumn}
     {activeTab && splitTarget && <>
@@ -1050,16 +1153,23 @@ function SessionDetail({
             onNotify={onNotify}
             boardDetail={boardDetail}
             onMention={onMention}
+            onOpenFileLink={link => { void handleOpenFileLink(link); }}
             overlayCount={overlayCount}
             isDraggingSplit={isDraggingSplit}
           />
         </div>
       </aside>
     </>}
-  </>;
+  </MarkdownLinks.Provider>;
 }
 
 const SETUP_CHECKLIST_DISMISSED_KEY = "troupe.setupChecklistDismissed";
+
+type WorkspaceSelection =
+  | { kind: "session"; id: string; projectId?: string }
+  | { kind: "project" | "closedArchive"; id: string }
+  | { kind: "initial"; id: string | null }
+  | { kind: "empty"; id: null };
 
 export function SessionWorkspace({
   client,
@@ -1103,7 +1213,9 @@ export function SessionWorkspace({
   onOverlayStateChange?(state: { overlayCount: number; isDraggingSplit: boolean }): void;
 }) {
   const projectShells = useMemo(() => new ProjectTerminalStore(client, projectTerminals), [client, projectTerminals]);
-  const [settings, setSettings] = useState<{ editRoleId?: string } | null>(null);
+  const [pendingRewinds] = useState(createPendingRewinds);
+  const [settings, setSettings] = useState<{ editRoleId?: string; roleSeq?: number } | null>(null);
+  const [openProjectTeamRequest, setOpenProjectTeamRequest] = useState<{ projectId: string; roleId?: string; nonce: number } | null>(null);
   const [workspaceDialog, setWorkspaceDialog] = useState<WorkspaceDialog | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
@@ -1126,10 +1238,15 @@ export function SessionWorkspace({
     } catch {
     }
   }, [windowStorage, sidebarCollapsed]);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("machines");
-  const [selected, setSelected] = useState<{ kind: "session"; id: string | null } | { kind: "project" | "closedArchive"; id: string }>({
-    kind: "session", id: initialSessionId ?? null,
-  });
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("overview");
+  const [selectedMachineId, setSelectedMachineId] = useState<string | undefined>(undefined);
+  const [settingsJump, setSettingsJump] = useState<{ target: SettingsJumpTarget; seq: number } | null>(null);
+  const settingsJumpSeq = useRef(0);
+  const settingsOpenRef = useRef(false);
+  settingsOpenRef.current = settings !== null;
+  const recentByProject = useRef<ReturnType<typeof loadRecentSessions>>(null);
+  const getRecent = useCallback(() => recentByProject.current ??= loadRecentSessions(storage), [storage]);
+  const [selected, setSelected] = useState<WorkspaceSelection>({ kind: "initial", id: initialSessionId ?? null });
   const homeProject = selected.kind === "project" ? snapshot.projects.find(project => project.id === selected.id && !project.closed) : undefined;
   const mode = settings ? "settings" : homeProject ? "project" : "session";
   const [viewBySession, setViewBySession] = useState<Record<string, SessionView>>({});
@@ -1152,12 +1269,19 @@ export function SessionWorkspace({
       return false;
     }
   });
-  const [newProjectModal, setNewProjectModal] = useState<{ open: boolean; template?: Team }>({ open: false });
+  const [newProjectModal, setNewProjectModal] = useState(false);
   const [creatingForManagerId, setCreatingForManagerId] = useState<string | null>(null);
-  const [treeEditor, setTreeEditor] = useState<{ kind: "project" | "task"; id: string } | null>(null);
+  const [treeEditor, setTreeEditor] = useState<{ kind: "project" | "task"; id: string; repoEdit?: RepoConfigEdit } | null>(null);
   const [verifications, setVerifications] = useState<Record<string, ModelVerification>>({});
   const [roleDefaultModels, setRoleDefaultModels] = useState<Record<string, string>>(() => loadRoleDefaults(storage));
-  const { notify, toastStack } = useToastStack();
+  const openBrowserSettings = useCallback(() => {
+    setOpenProjectTeamRequest(null);
+    setSettingsJump(null);
+    setSettingsTab("browser");
+    setSettings({});
+  }, []);
+  const linkNotices = useCallback((notify: Notify) => browserPreference.onOpenFailure(notify, openBrowserSettings), [openBrowserSettings]);
+  const { notify, toastStack } = useToastStack(undefined, linkNotices);
   const controlUpdates = useControlUpdates(client, updater, notify);
   const routes = useMachineRoutes(desktop?.machines, snapshot.machines, status, storage);
 
@@ -1209,23 +1333,45 @@ export function SessionWorkspace({
     () => client.store.getState().snapshotVersion,
   );
 
-  const catchUp = useCatchUp(client, snapshot);
   const connected = status === "connected";
   const closedManagers = closedManagerIds(snapshot);
-  const candidate = snapshot.sessions.find(item => item.id === selected.id);
-  const inClosedProject = candidate && closedManagers.has(candidate.managerId);
-  const selectedSession = !inClosedProject || (selected.kind === "closedArchive" && candidate.phase === "archived")
-    ? candidate : undefined;
-  if (connected && ((selected.kind === "project" && !homeProject)
-    || (selected.kind === "session" && inClosedProject)
-    || (selected.kind === "closedArchive" && !selectedSession))) {
-    setSelected({ kind: "session", id: null });
-  } else if (connected && selected.kind === "closedArchive" && selectedSession && !inClosedProject) {
-    setSelected({ kind: "session", id: selectedSession.id });
+  const openProjects = useMemo(() => new Set(snapshot.projects.filter(project => !project.closed).map(project => project.id)), [snapshot.projects]);
+  const availableManagers = snapshot.managers.filter(manager => openProjects.has(manager.projectId));
+  let candidate = selected.kind === "project" || selected.kind === "empty"
+    ? undefined
+    : snapshot.sessions.find(item => item.id === selected.id);
+  const missingInitialId = selected.kind === "initial" && !candidate ? selected.id : null;
+  const rememberedProject = missingInitialId
+    ? snapshot.projects.find(project => !project.closed && getRecent()[project.id]?.includes(missingInitialId))
+    : undefined;
+  const useInitialDefault = selected.kind === "initial" && !candidate && !rememberedProject;
+  if (useInitialDefault) {
+    candidate = snapshot.sessions.find(item => item.phase !== "archived" && !closedManagers.has(item.managerId))
+      ?? snapshot.sessions.find(item => !closedManagers.has(item.managerId));
   }
-  const activeSession = homeProject ? undefined : selectedSession
-    ?? snapshot.sessions.find(item => item.phase !== "archived" && !closedManagers.has(item.managerId))
-    ?? snapshot.sessions.find(item => !closedManagers.has(item.managerId));
+  const owner = snapshot.managers.find(item => item.id === candidate?.managerId);
+  const activeProject = snapshot.projects.find(item => item.id === owner?.projectId);
+  const preferredProjectId = activeProject?.id ?? (selected.kind === "session" ? selected.projectId : rememberedProject?.id);
+  const unavailable = preferredProjectId && !openProjects.has(preferredProjectId);
+  const activeSession = !unavailable || (selected.kind === "closedArchive" && candidate?.phase === "archived")
+    ? candidate : undefined;
+  if (connected && useInitialDefault && !candidate) {
+    if (snapshot.projects.some(project => project.closed)) setSelected({ kind: "empty", id: null });
+  } else if (connected && selected.kind !== "empty" && !homeProject && !activeSession) {
+    const projectId = preferredProjectId && !unavailable ? preferredProjectId : snapshot.projects.find(project => !project.closed)?.id;
+    if (projectId) {
+      const target = resolveProjectSwitchTarget(snapshot, projectId, getRecent());
+      setSelected(target.kind === "session" ? { ...target, projectId } : target);
+    } else {
+      setSelected({ kind: "empty", id: null });
+    }
+    setSplitState(null);
+    setNavigation(null);
+    setExpandSessionRequest(null);
+  } else if (connected && activeSession && activeProject && !activeProject.closed
+    && (selected.kind !== "session" || selected.projectId !== activeProject.id)) {
+    setSelected({ kind: "session", id: activeSession.id, projectId: activeProject.id });
+  }
   const activeSessionInfo = activeSession ? sessionRolesAndPanes(snapshot, activeSession) : undefined;
   const selectedSplit = activeSession && splitState?.sessionId === activeSession.id ? splitState.target : null;
   const effectiveSplitTarget = activeSession && activeSessionInfo && selectedSplit && (selectedSplit.kind === "roles"
@@ -1245,16 +1391,25 @@ export function SessionWorkspace({
   }, [activeSessionId, selectedSplit]);
   const activeSessionPhase = activeSession?.phase;
   const activeHasTeam = activeSessionInfo?.hasTeam;
+  const openProjectId = activeProject?.closed ? undefined : activeProject?.id;
+  if (connected && openProjectId && activeSessionId && rawActiveView !== activeView) {
+    setViewBySession({ ...viewBySession, [activeSessionId]: activeView });
+  }
   useEffect(() => {
-    if (!activeSessionId || activeSessionPhase === "archived") return;
-    if (activeHasTeam === false && viewBySession[activeSessionId] === "board") {
-      setViewBySession(prev => (prev[activeSessionId] === "board" ? { ...prev, [activeSessionId]: "chat" } : prev));
+    if (!connected || !openProjectId || !activeSessionId) return;
+    try {
+      const key = "troupe.selectedSession";
+      if (storage && storage.getItem(key) !== activeSessionId) storage.setItem(key, activeSessionId);
+    } catch {
     }
-  }, [activeSessionId, activeSessionPhase, activeHasTeam, viewBySession]);
-  const owner = snapshot.managers.find(item => item.id === activeSession?.managerId);
-  const activeProject = snapshot.projects.find(item => item.id === owner?.projectId);
-  const openProjects = useMemo(() => new Set(snapshot.projects.filter(project => !project.closed).map(project => project.id)), [snapshot.projects]);
-  const availableManagers = snapshot.managers.filter(manager => openProjects.has(manager.projectId));
+    if (activeSessionPhase === "archived") return;
+    const recent = getRecent();
+    const next = rememberSession(recent, openProjectId, activeSessionId);
+    if (next !== recent) {
+      recentByProject.current = next;
+      saveRecentSessions(storage, next);
+    }
+  }, [connected, openProjectId, activeSessionId, activeSessionPhase, getRecent, storage]);
   const newTaskManager = homeProject ? availableManagers.find(manager => manager.projectId === homeProject.id)
     : availableManagers.find(manager => manager.id === owner?.id) ?? availableManagers[0];
   const activeArchive = snapshot.archives.find(item => item.sessionId === activeSessionId);
@@ -1267,6 +1422,9 @@ export function SessionWorkspace({
     : undefined;
   const creatingManager = availableManagers.find(item => item.id === creatingForManagerId);
   if (connected && creatingForManagerId && !creatingManager) setCreatingForManagerId(null);
+  if (openProjectTeamRequest && (mode === "settings" || homeProject?.id !== openProjectTeamRequest.projectId)) {
+    setOpenProjectTeamRequest(null);
+  }
   const { onProjectAction, projectBusy, dialog: projectDialog } = useProjectActions(client, snapshot, notify,
     id => setTreeEditor(current => current?.kind === "project" && current.id === id ? null : current), selectTarget);
   const editingProject = treeEditor?.kind === "project" && snapshot.projects.find(item => item.id === treeEditor.id);
@@ -1288,7 +1446,7 @@ export function SessionWorkspace({
   const autoOnboarding = connected
     && !onboardingDismissed
     && mode === "session"
-    && !newProjectModal.open
+    && !newProjectModal
     && snapshot.projects.length === 0
     && snapshot.sessions.length === 0;
   const onboardingOpen = onboardingManual || autoOnboarding;
@@ -1308,7 +1466,10 @@ export function SessionWorkspace({
       && pool.terminal(shell.id)?.target.hcTerminalId === shell.terminal.hcTerminalId).map(shell => shell.id)));
   }, [terminals, snapshot.worktrees, projectTerminals, snapshot.projectTerminals, openProjects]);
 
-  useEscapeHandler(mode === "settings", () => setSettings(null));
+  useEscapeHandler(mode === "settings", () => {
+    setSettingsJump(null);
+    setSettings(null);
+  });
 
   const browser = typeof window === "undefined" ? undefined : window.troupe?.browser;
   const runWorkspaceShortcut = useRef<(action: BrowserShortcut | "left") => boolean>(null);
@@ -1344,7 +1505,15 @@ export function SessionWorkspace({
         event.preventDefault();
         setOnboardingManual(false);
         setOnboardingDismissed(true);
-        setSettings(prev => prev ? null : {});
+        setOpenProjectTeamRequest(null);
+        if (settingsOpenRef.current) {
+          setSettingsJump(null);
+          setSettings(null);
+        } else {
+          setSettingsJump(null);
+          setSettingsTab("overview");
+          setSettings({});
+        }
       }
     };
     const unsubscribe = browser?.onRightSidebarShortcut((action, source) => {
@@ -1440,8 +1609,9 @@ export function SessionWorkspace({
     const targetHasTeam = targetSession ? sessionRolesAndPanes(snapshot, targetSession).hasTeam : true;
     const closed = targetSession && closedManagers.has(targetSession.managerId);
     if (closed && (targetSession.phase !== "archived" || (source !== "sidebar" && !sameSession))) return;
-    if (!closed) storage?.setItem("troupe.selectedSession", target.id);
-    setSelected({ kind: closed ? "closedArchive" : "session", id: target.id });
+    const projectId = snapshot.managers.find(manager => manager.id === targetSession?.managerId)?.projectId ?? target.projectId;
+    setSelected(closed ? { kind: "closedArchive", id: target.id }
+      : { kind: "session", id: target.id, projectId: projectId && openProjects.has(projectId) ? projectId : undefined });
     if (target.view !== undefined) {
       const resolvedView: SessionView = target.view === "board" && targetSession && targetSession.phase !== "archived" && !targetHasTeam
         ? "chat"
@@ -1450,7 +1620,7 @@ export function SessionWorkspace({
     }
     const paneTarget = target.split?.kind === "instance" || target.split?.kind === "role-grid" || target.split?.kind === "idle-role";
     if (source === "created" || (source === "external" && (target.view || paneTarget))) {
-      revealSession(target.id, target.projectId, source === "created" || paneTarget);
+      revealSession(target.id, target.projectId, paneTarget);
     }
     if (!sameSession && source === "sidebar" && selectedSplit?.kind === "terminal" && !target.split) {
       applySplitForSession(target.id, selectedSplit);
@@ -1461,18 +1631,24 @@ export function SessionWorkspace({
     }
     if (target.split?.kind === "instance") setInspectorTab(target.inspectorTab ?? "terminal");
     setNavigation(target.focus || target.managerTerminal !== undefined ? target : null);
+    setOpenProjectTeamRequest(null);
+    setSettingsJump(null);
     setSettings(null);
   }
 
-  function openCatchUpItem(item: CatchUpItem, terminalPane?: Pane) {
-    catchUp.markReviewed(item.id);
-    const session = snapshot.sessions.find(candidate => candidate.id === item.sessionId);
-    if (!session) return notify("This task is no longer available.", "error");
-    const pane = terminalPane ?? (item.paneId && snapshot.panes.find(candidate => candidate.id === item.paneId &&
-      candidate.sessionId === session.id && candidate.state.kind !== "closed"));
-    selectTarget(pane
-      ? { id: session.id, split: { kind: "instance", paneId: pane.id }, inspectorTab: "terminal", focus: "terminal" }
-      : { id: session.id, view: "chat", split: null, managerTerminal: false });
+  function openProjectHome(id: string) {
+    setOpenProjectTeamRequest(null);
+    setSelected({ kind: "project", id });
+    setSettingsJump(null);
+    setSettings(null);
+  }
+
+  function switchProject(projectId: string) {
+    setExpandSessionRequest(null);
+    if (activeProject?.id === projectId && activeSession && activeSession.phase !== "archived") return;
+    const target = resolveProjectSwitchTarget(snapshot, projectId, getRecent());
+    if (target.kind === "project") openProjectHome(projectId);
+    else selectTarget({ id: target.id, projectId, managerTerminal: false }, "sidebar");
   }
 
   function handleSelectViewForActive(view: SessionView, focus?: "composer") {
@@ -1537,6 +1713,31 @@ export function SessionWorkspace({
     }
   }
 
+  function selectSettingsTab(tab: SettingsTab) {
+    setSettingsTab(tab);
+    setSettingsJump(null);
+    if (tab !== "roles") setSettings(prev => (prev?.editRoleId ? {} : prev));
+  }
+
+  function navigateSettings(target: SettingsJumpTarget) {
+    settingsJumpSeq.current += 1;
+    setSettingsTab(target.tab);
+    if (target.machineId !== undefined) setSelectedMachineId(target.machineId);
+    if (target.tab === "plugins" && target.entityId && desktop) {
+      openPluginJump(client, snapshot, {
+        entityId: target.entityId,
+        pluginTab: target.pluginTab,
+        pluginLogin: target.pluginLogin,
+      });
+    }
+    setSettingsJump({ target, seq: settingsJumpSeq.current });
+    if (target.tab === "roles" && target.roleId) {
+      setSettings(prev => ({ editRoleId: target.roleId, roleSeq: (prev?.roleSeq ?? 0) + 1 }));
+    } else {
+      setSettings(prev => (prev ? (prev.editRoleId ? {} : prev) : {}));
+    }
+  }
+
   function openOnboarding(step?: 1 | 2) {
     const next = step ?? (snapshot.cliProfiles.length === 0 ? 1 : snapshot.projects.length === 0 ? 2 : 1);
     setOnboardingStep(next);
@@ -1546,14 +1747,9 @@ export function SessionWorkspace({
   const connectionScreen = !connected && <ConnectionShell>
     <ConnectionStatus status={status} detail={detail} onNotify={notify} updater={updater} {...controlUpdates} />
   </ConnectionShell>;
-  if (!connected && (effectiveSplitTarget?.kind !== "browser" || mode === "settings")) return <>{connectionScreen}{toastStack}</>;
+  if (!connected && (!activeSession || mode === "settings")) return <>{connectionScreen}{toastStack}</>;
 
-  const importNotice = renderImportLinkNotice(snapshot, importLinksProblem);
-  const round = catchUp.round?.mode === "dismissed" ? null : catchUp.round;
-  const notices = <>
-    {connected && round && <CatchUpBar {...round} client={client} snapshot={snapshot} onModeChange={catchUp.setMode} onSelect={openCatchUpItem} />}
-    {importNotice}
-  </>;
+  const notices = renderImportLinkNotice(snapshot, importLinksProblem);
   const sidebarToggle = <SidebarToggle collapsed={sidebarCollapsed} mac={mac} onToggle={toggleSidebar} />;
   const shellStyle = {
     "--split-resizer-width": `${SPLIT_RESIZER_WIDTH}px`,
@@ -1581,21 +1777,31 @@ export function SessionWorkspace({
         snapshot={snapshot}
         mode={mode}
         settingsTab={settingsTab}
-        onSettingsTab={setSettingsTab}
+        onSettingsTab={selectSettingsTab}
+        onNavigateSettings={navigateSettings}
+        verifications={verifications}
+        routes={routes}
         onEnterSettings={() => {
           setOnboardingManual(false);
+          setOpenProjectTeamRequest(null);
+          setSettingsJump(null);
+          setSettingsTab("overview");
           setSettings({});
         }}
-        onExitSettings={() => setSettings(null)}
+        onExitSettings={() => {
+          setSettingsJump(null);
+          setSettings(null);
+        }}
         selectedProjectId={homeProject?.id}
-        onSelectProject={id => setSelected({ kind: "project", id })}
+        onSelectProject={openProjectHome}
+        onSwitchProject={switchProject}
         selectedSessionId={activeSession?.id}
         expandSessionRequest={expandSessionRequest}
         splitTarget={effectiveSplitTarget}
         onSelectTarget={target => selectTarget(target, "sidebar")}
         onProjectAction={onProjectAction}
         projectBusy={projectBusy}
-        onOpenNewProject={() => setNewProjectModal({ open: true })}
+        onOpenNewProject={() => setNewProjectModal(true)}
         onCreateSession={managerId => setCreatingForManagerId(managerId)}
         onEditProject={project => setTreeEditor({ kind: "project", id: project.id })}
         onRenameTask={session => setTreeEditor({ kind: "task", id: session.id })}
@@ -1603,7 +1809,6 @@ export function SessionWorkspace({
         checklistDismissed={checklistDismissed}
         onDismissChecklist={dismissChecklist}
         onOpenOnboarding={() => openOnboarding()}
-        onReopenCatchUp={catchUp.reopen}
       />}
 
       {!sidebarCollapsed && <SplitResizer
@@ -1623,22 +1828,38 @@ export function SessionWorkspace({
         client={client}
         snapshot={snapshot}
         tab={settingsTab}
+        mac={mac}
+        onOpenCommandPalette={() => setWorkspaceDialog("palette")}
         initialRoleId={settings?.editRoleId}
+        roleEntrySeq={settings?.roleSeq}
+        selectedMachineId={selectedMachineId}
+        onSelectMachine={setSelectedMachineId}
+        jumpRequest={settingsJump}
+        onNavigateSettings={navigateSettings}
+        onOpenOnboarding={() => openOnboarding()}
+        updater={updater}
         verifications={verifications}
         onVerified={(key, result) => setVerifications(prev => ({ ...prev, [key]: result }))}
         roleDefaultModels={roleDefaultModels}
         onRoleDefaultModelChange={updateRoleDefaultModel}
-        onUseTemplate={template => {
+        onOpenProjectTeam={(projectId, roleId) => {
+          setSettingsJump(null);
           setSettings(null);
-          setNewProjectModal({ open: true, template });
+          setSelected({ kind: "project", id: projectId });
+          setOpenProjectTeamRequest(prev => ({ projectId, roleId, nonce: (prev?.nonce ?? 0) + 1 }));
         }}
         importLinksProblem={importLinksProblem}
         desktop={desktop}
         routes={routes}
         onNotify={notify}
       /> : homeProject ? <ProjectHome key={homeProject.id} client={client} project={homeProject} snapshot={snapshot}
-        roleDefaultModels={roleDefaultModels} sidebarToggle={sidebarCollapsed && sidebarToggle} notices={notices}
-        openSession={id => selectTarget({ id, projectId: homeProject.id, view: "chat", split: null, managerTerminal: false, focus: "composer" })} /> : <main className="main">
+        roleDefaultModels={roleDefaultModels} onRoleDefaultModelChange={updateRoleDefaultModel}
+        sidebarToggle={sidebarCollapsed && sidebarToggle} notices={notices}
+        openSession={id => selectTarget({ id, projectId: homeProject.id, view: "chat", split: null, managerTerminal: false, focus: "composer" })}
+        openTeamRequest={openProjectTeamRequest?.projectId === homeProject.id ? openProjectTeamRequest : undefined}
+        onTeamRequestConsumed={nonce => setOpenProjectTeamRequest(prev => prev?.nonce === nonce ? null : prev)}
+        onEditProject={repoEdit => setTreeEditor({ kind: "project", id: homeProject.id, repoEdit })}
+        onNotify={notify} /> : <main className="main">
         {!activeSession && <><div className="main-window-bar">{sidebarCollapsed && sidebarToggle}</div>{notices}</>}
         {activeSession ? <section ref={sessionStage} data-quote-session={activeSession.id} className="session-detail" aria-label={`Session ${activeSession.name}`}>
           <div className="workspace-notices">{notices}</div>
@@ -1659,6 +1880,7 @@ export function SessionWorkspace({
             storage={storage}
             entries={conversations[activeSession.id]}
             unsent={unsentMessages[activeSession.id]}
+            pendingRewinds={pendingRewinds}
             terminals={terminals}
             projectTerminals={projectShells}
             managerTerminals={managerTerminals}
@@ -1667,7 +1889,6 @@ export function SessionWorkspace({
             activeView={activeView}
             hasBoard={hasBoard}
             onSelectView={handleSelectViewForActive}
-            onOpenProject={id => setSelected({ kind: "project", id })}
             onRenameTask={() => setTreeEditor({ kind: "task", id: activeSession.id })}
             onOpenArchive={() => selectTarget({ id: activeSession.id, view: "chat", split: { kind: "archive" } }, "current")}
             splitTarget={effectiveSplitTarget}
@@ -1682,10 +1903,10 @@ export function SessionWorkspace({
             onOpenRole={handleOpenRole}
             onOpenLink={handleOpenLink}
             onEditProject={() => owner && setTreeEditor({ kind: "project", id: owner.projectId })}
-            onOpenModels={() => { setSettingsTab("machines"); setSettings({}); }}
+            onOpenModels={() => { setSettingsJump(null); setSettingsTab("machines"); setSettings({}); }}
             onEditRole={roleId => {
-              setSettingsTab("templates");
-              setSettings({ editRoleId: roleId });
+              setSettingsTab("roles");
+              setSettings(prev => ({ editRoleId: roleId, roleSeq: (prev?.roleSeq ?? 0) + 1 }));
             }}
             roleDefaultModels={roleDefaultModels}
             onRoleDefaultModelChange={updateRoleDefaultModel}
@@ -1711,7 +1932,7 @@ export function SessionWorkspace({
               ? "All projects are closed. Reopen a project in Closed Projects or create a new one."
               : "Connect your machines and models, then create a project from any folder to start chatting with a Manager."}</p>
             <div className="form-actions">
-              <button type="button" className="btn btn-primary" onClick={() => setNewProjectModal({ open: true })}>Create Project &amp; Team</button>
+              <button type="button" className="btn btn-primary" onClick={() => setNewProjectModal(true)}>Create Project &amp; Team</button>
               <button type="button" className="btn" onClick={() => openOnboarding()}>Open Setup guide</button>
             </div>
           </div>
@@ -1720,12 +1941,19 @@ export function SessionWorkspace({
 
       {connected && workspaceDialog === "palette" && <CommandPalette snapshot={snapshot} activeView={activeView}
         onDismiss={() => setWorkspaceDialog(null)}
-        onSelectProject={id => { setSettings(null); setSelected({ kind: "project", id }); }}
+        onSelectProject={openProjectHome}
         onSelectTarget={selectTarget}
         actions={{
-          "new-project": () => setNewProjectModal({ open: true }),
+          "new-project": () => setNewProjectModal(true),
           "new-task": newTaskManager && (() => setCreatingForManagerId(newTaskManager.id)),
-          settings: () => setSettings({}),
+          "settings-browser": openBrowserSettings,
+          "browser-external": () => browserPreference.update({ mode: "external" }, notify),
+          "browser-split": () => browserPreference.update({ mode: "built-in" }, notify),
+          "theme-light": () => appearance.update({ preference: "light" }),
+          "theme-dark": () => appearance.update({ preference: "dark" }),
+          "theme-auto": () => appearance.update({ preference: "auto" }),
+          settings: () => { setOpenProjectTeamRequest(null); setSettingsJump(null); setSettingsTab("overview"); setSettings({}); },
+          roles: () => { setOpenProjectTeamRequest(null); navigateSettings({ tab: "roles" }); },
           "toggle-view": toggleView,
           "toggle-left": toggleSidebar,
           "toggle-right": mode === "session" && activeSession ? toggleRightSidebar : undefined,
@@ -1754,22 +1982,21 @@ export function SessionWorkspace({
         onNotify={notify}
       />}
 
-      {connected && newProjectModal.open && <NewProjectModal
-        key={newProjectModal.template?.id ?? "blank"}
+      {connected && newProjectModal && <NewProjectModal
         client={client}
         snapshot={snapshot}
-        initialTemplate={newProjectModal.template}
         roleDefaultModels={roleDefaultModels}
         desktopFiles={desktop?.files}
         onCreated={sessionId => {
-          setNewProjectModal({ open: false });
+          setNewProjectModal(false);
           setOnboardingDismissed(true);
           selectTarget({ id: sessionId, view: "chat", split: null, managerTerminal: false, focus: "composer" }, "created");
         }}
-        onClose={() => setNewProjectModal({ open: false })}
+        onClose={() => setNewProjectModal(false)}
         onNotify={notify}
         onGoToModels={() => {
-          setNewProjectModal({ open: false });
+          setNewProjectModal(false);
+          setSettingsJump(null);
           setSettingsTab("machines");
           setSettings({});
         }}
@@ -1787,7 +2014,7 @@ export function SessionWorkspace({
         onCancel={() => setCreatingForManagerId(null)}
       />}
 
-      {connected && editingProject && <EditProjectModal key={editingProject.id} client={client} project={editingProject}
+      {connected && editingProject && <EditProjectModal key={editingProject.id} client={client} project={editingProject} repoEdit={treeEditor.repoEdit}
         snapshot={snapshot} roleDefaultModels={roleDefaultModels} onNotify={notify}
         onProjectAction={onProjectAction} projectBusy={projectBusy}
         desktopFiles={desktop?.files} onClose={() => setTreeEditor(null)} />}

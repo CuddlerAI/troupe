@@ -1,6 +1,10 @@
 use std::{path::Path, process::Command};
 
 pub fn git(cwd: &Path, args: &[&str]) -> String {
+    git_with_env(cwd, args, &[])
+}
+
+pub fn git_with_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -17,6 +21,7 @@ pub fn git(cwd: &Path, args: &[&str]) -> String {
             "-c",
             "user.email=test@example.invalid",
         ])
+        .envs(env.iter().copied())
         .args(args)
         .output()
         .unwrap();

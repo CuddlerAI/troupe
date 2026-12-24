@@ -3,7 +3,18 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ControlClient } from "../src/control-client";
 import { ConnectionStatus } from "../src/connection-status";
-import { CONTRACT_VERSION, type Machine, type OrgRegistry, type Pane } from "../src/generated/contract";
+import {
+  CONTRACT_VERSION,
+  type Machine,
+  type Pane,
+  type SkillConflictInspectResult,
+  type SkillConflictResolveResult,
+  type SkillConflictRestoreResult,
+  type SkillPack,
+  type SkillPackPreview,
+  type SkillPackUpdatePreview,
+} from "../src/generated/contract";
+import { LONG_OPERATIONS } from "../src/rpc-session";
 import { RpcFrames } from "../src/stdio";
 import { FakeControl } from "./fake-control";
 
@@ -119,32 +130,26 @@ test("a board change advances the global sequence and the next domain event stil
   assert.equal(client.store.getState().status, "connected");
 });
 
-test("organization registry events insert, replace and remove the same snapshot row", async t => {
+test("skillPackImportsChanged updates snapshot.skillPackImports live", async t => {
   const control = new FakeControl();
-  const client = new ControlClient(control.open, "desk");
+  const client = new ControlClient(control.open, "desktop-1");
   t.after(() => client.stop());
   client.start();
   await control.until(() => client.store.getState().status === "connected");
-  const registry: OrgRegistry = {
-    id: "org-registry:engineering", config: { name: "Engineering", source: { kind: "git", url: "git@example.org:templates" } },
-    orgName: "Engineering", teams: [], docs: [],
+  assert.deepEqual(client.store.getState().snapshot.skillPackImports, []);
+  const job = {
+    id: "skill-import:1",
+    name: "skills",
+    source: { kind: "git" as const, url: "https://github.com/org/skills.git" },
+    stage: "fetching" as const,
+    startedAt: "2026-12-23T00:00:00Z",
   };
-  const rows = () => client.store.getState().snapshot.orgRegistries;
-  const upsert = (value: OrgRegistry) => control.emit({
-    kind: "domainChanged", change: { operation: "upsert", entity: { resource: "orgRegistry", value } },
-  });
-  upsert(registry);
+  control.emit({ kind: "skillPackImportsChanged", imports: [job] });
   await control.until(() => client.store.getState().sequence === "1");
-  assert.deepEqual(rows(), [registry]);
-
-  const updated = { ...registry, docs: [{ slug: "onboarding", title: "Onboarding", content: "Welcome" }] };
-  upsert(updated);
+  assert.deepEqual(client.store.getState().snapshot.skillPackImports, [job]);
+  control.emit({ kind: "skillPackImportsChanged", imports: [] });
   await control.until(() => client.store.getState().sequence === "2");
-  assert.deepEqual(rows(), [updated]);
-
-  control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "orgRegistry", id: registry.id } } });
-  await control.until(() => client.store.getState().sequence === "3");
-  assert.deepEqual(rows(), []);
+  assert.deepEqual(client.store.getState().snapshot.skillPackImports, []);
 });
 
 test("an expired cursor replaces stale resources with the complete paged snapshot", async t => {
@@ -562,6 +567,58 @@ const moved: Pane = {
   terminal: null, automaticModel: true, handoffHistory: [], role: { roleId: "role:reviewer", agent: "reviewer" },
   state: { kind: "switching", from: "cli-profile:dev", to: "cli-profile:dev", cause: "machineMove" },
 };
+const sampleSkillPackPreview: SkillPackPreview = {
+  commit: "0123456789abcdef0123456789abcdef01234567",
+  skills: [],
+};
+const sampleSkillPack: SkillPack = {
+  id: "skill-pack:demo",
+  config: {
+    name: "Demo",
+    source: { kind: "git", url: "https://example.invalid/skills.git" },
+    lockedCommit: sampleSkillPackPreview.commit,
+    enabledSkills: [],
+  },
+  availableCommit: null,
+  skills: [],
+  installations: [],
+  teamIds: [],
+};
+const sampleSkillPackUpdatePreview: SkillPackUpdatePreview = {
+  packId: sampleSkillPack.id,
+  currentCommit: sampleSkillPackPreview.commit,
+  targetCommit: "fedcba9876543210fedcba9876543210fedcba98",
+  added: [],
+  modified: [],
+  removed: [],
+  unchangedCount: 0,
+  newScripts: [],
+  newExecutables: [],
+  impactedProfiles: [],
+  impactedTeams: [],
+  conflicts: [],
+};
+const sampleSkillConflictInspect: SkillConflictInspectResult = {
+  machineId: worker.id,
+  profileId: "machine-profile:demo",
+  profileName: "Demo",
+  profileSharedMachines: 1,
+  items: [],
+  manualCommand: "",
+};
+const sampleSkillConflictResolve: SkillConflictResolveResult = {
+  machineId: worker.id,
+  syncedGlobal: [],
+  troupeOnly: [],
+  keptLocal: [],
+  removedFromProfile: [],
+};
+const sampleSkillConflictRestore: SkillConflictRestoreResult = {
+  machineId: worker.id,
+  backupId: "20261223-193200-a1b2c3d4",
+  restoredPaths: [],
+  restoredSkills: [],
+};
 const longOperations: [string, unknown, (control: FakeControl) => void, (client: ControlClient) => Promise<unknown>][] = [
   ["machine.create", worker, control => control.handle("machine.create", () => worker),
     client => client.call("machine.create", { address: worker.address, config: worker.config })],
@@ -573,7 +630,34 @@ const longOperations: [string, unknown, (control: FakeControl) => void, (client:
     client => client.call("machine.delete", { id: worker.id })],
   ["pane.move", moved, control => control.handle("pane.move", () => moved),
     client => client.call("pane.move", { id: moved.id, machineId: worker.id })],
+  ["cliProfile.switch", null, control => control.handle("cliProfile.switch", () => null),
+    client => client.call("cliProfile.switch", { profileId: "cli-profile:demo", target: { kind: "pane", paneId: moved.id } })],
+  ["skillPack.preview", sampleSkillPackPreview, control => control.handle("skillPack.preview", () => sampleSkillPackPreview),
+    client => client.call("skillPack.preview", sampleSkillPack.config.source)],
+  ["skillPack.create", sampleSkillPack, control => control.handle("skillPack.create", () => sampleSkillPack),
+    client => client.call("skillPack.create", sampleSkillPack.config)],
+  ["skillPack.pin", sampleSkillPack, control => control.handle("skillPack.pin", () => sampleSkillPack),
+    client => client.call("skillPack.pin", { packId: sampleSkillPack.id, commit: sampleSkillPackPreview.commit })],
+  ["skillPack.previewUpdate", sampleSkillPackUpdatePreview, control => control.handle("skillPack.previewUpdate", () => sampleSkillPackUpdatePreview),
+    client => client.call("skillPack.previewUpdate", { packId: sampleSkillPack.id })],
+  ["skillPack.checkUpdates", sampleSkillPack, control => control.handle("skillPack.checkUpdates", () => sampleSkillPack),
+    client => client.call("skillPack.checkUpdates", { packId: sampleSkillPack.id })],
+  ["skillConflict.inspect", sampleSkillConflictInspect, control => control.handle("skillConflict.inspect", () => sampleSkillConflictInspect),
+    client => client.call("skillConflict.inspect", { machineId: worker.id })],
+  ["skillConflict.resolve", sampleSkillConflictResolve, control => control.handle("skillConflict.resolve", () => sampleSkillConflictResolve),
+    client => client.call("skillConflict.resolve", { machineId: worker.id, decisions: [{ skill: "review", resolution: "syncGlobal" }] })],
+  ["skillConflict.restoreBackup", sampleSkillConflictRestore, control => control.handle("skillConflict.restoreBackup", () => sampleSkillConflictRestore),
+    client => client.call("skillConflict.restoreBackup", { machineId: worker.id, backupId: sampleSkillConflictRestore.backupId })],
 ];
+test("longOperations regression suite covers every method in LONG_OPERATIONS", () => {
+  const tested = new Set(longOperations.map(([method]) => method));
+  const missing = [...LONG_OPERATIONS].filter(method => !tested.has(method));
+  assert.deepEqual(
+    missing,
+    [],
+    `Missing 150s keepalive regression test in client/tests/connection.test.tsx for: ${missing.join(", ")}`,
+  );
+});
 for (const [method, result, answer, call] of longOperations) {
   test(`${method} keeps the connection through 150 seconds of silence and disconnects on the first check after 180 seconds`, async t => {
     const control = new FakeControl();

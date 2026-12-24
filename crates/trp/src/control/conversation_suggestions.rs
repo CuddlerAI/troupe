@@ -107,6 +107,33 @@ fn is_local_machine(state: &State, core: &str) -> Result<bool> {
     Ok(crate::control::skills::remembered_local(state)?.as_deref() == Some(core))
 }
 
+fn resolve_pack_name(catalog: &crate::config::Catalog, pack_id: &str) -> Option<String> {
+    catalog
+        .skill_pack_name(pack_id)
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+fn merge_discovered_skills(
+    skills: &mut BTreeMap<String, SkillSuggestion>,
+    discovered: Vec<SkillSuggestion>,
+) {
+    for skill in discovered {
+        if skill.source == SkillSuggestionSource::Project {
+            skills.insert(skill.name.clone(), skill);
+        } else {
+            skills
+                .entry(skill.name.clone())
+                .and_modify(|pack| {
+                    if pack.description.is_empty() {
+                        pack.description.clone_from(&skill.description);
+                    }
+                })
+                .or_insert(skill);
+        }
+    }
+}
+
 pub(in crate::control::sessions) async fn suggestions(
     state: &Shared,
     input: ConversationSession,
@@ -151,12 +178,14 @@ pub(in crate::control::sessions) async fn suggestions(
                 None => vec![],
             };
             for skill in wanted {
+                let pack_name = resolve_pack_name(&s.accepted, &skill.pack);
                 skills.insert(
                     skill.name.clone(),
                     SkillSuggestion {
                         name: skill.name,
                         description: skill.description,
                         source: SkillSuggestionSource::Pack,
+                        pack_name,
                     },
                 );
             }
@@ -170,20 +199,7 @@ pub(in crate::control::sessions) async fn suggestions(
     if let (Some(cli), Some((core, repo))) = (&cli, location)
         && let Ok(discovered) = scan(state, &core, &repo, cli).await
     {
-        for skill in discovered {
-            if skill.source == SkillSuggestionSource::Project {
-                skills.insert(skill.name.clone(), skill);
-            } else {
-                skills
-                    .entry(skill.name.clone())
-                    .and_modify(|pack| {
-                        if pack.description.is_empty() {
-                            pack.description.clone_from(&skill.description);
-                        }
-                    })
-                    .or_insert(skill);
-            }
-        }
+        merge_discovered_skills(&mut skills, discovered);
     }
     Ok(json!(ConversationSuggestions {
         commands: cli.as_ref().map(commands).unwrap_or_default(),
@@ -271,5 +287,141 @@ pub(in crate::control::sessions) async fn search_files(
             files: Vec::new(),
             truncated: false,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserves_pack_name_against_user_and_clears_it_on_project_override() {
+        let mut skills = BTreeMap::from([
+            (
+                "implement".into(),
+                SkillSuggestion {
+                    name: "implement".into(),
+                    description: String::new(),
+                    source: SkillSuggestionSource::Pack,
+                    pack_name: Some("matt-pocock".into()),
+                },
+            ),
+            (
+                "release".into(),
+                SkillSuggestion {
+                    name: "release".into(),
+                    description: "Pack release".into(),
+                    source: SkillSuggestionSource::Pack,
+                    pack_name: Some("ops-pack".into()),
+                },
+            ),
+        ]);
+        merge_discovered_skills(
+            &mut skills,
+            vec![
+                SkillSuggestion {
+                    name: "implement".into(),
+                    description: "User fallback desc".into(),
+                    source: SkillSuggestionSource::User,
+                    pack_name: None,
+                },
+                SkillSuggestion {
+                    name: "release".into(),
+                    description: "Project release".into(),
+                    source: SkillSuggestionSource::Project,
+                    pack_name: None,
+                },
+                SkillSuggestion {
+                    name: "local-only".into(),
+                    description: "Personal skill".into(),
+                    source: SkillSuggestionSource::User,
+                    pack_name: None,
+                },
+            ],
+        );
+        assert_eq!(
+            skills.get("implement"),
+            Some(&SkillSuggestion {
+                name: "implement".into(),
+                description: "User fallback desc".into(),
+                source: SkillSuggestionSource::Pack,
+                pack_name: Some("matt-pocock".into()),
+            })
+        );
+        assert_eq!(
+            skills.get("release"),
+            Some(&SkillSuggestion {
+                name: "release".into(),
+                description: "Project release".into(),
+                source: SkillSuggestionSource::Project,
+                pack_name: None,
+            })
+        );
+        assert_eq!(
+            skills.get("local-only"),
+            Some(&SkillSuggestion {
+                name: "local-only".into(),
+                description: "Personal skill".into(),
+                source: SkillSuggestionSource::User,
+                pack_name: None,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_pack_name_returns_none_for_whitespace_only_and_trims_valid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("skill-packs");
+        std::fs::create_dir_all(&packs_dir).unwrap();
+        std::fs::write(
+            packs_dir.join("blank.json"),
+            serde_json::to_vec(&json!({
+                "id": "skill-pack:blank",
+                "config": {
+                    "name": "   ",
+                    "source": { "kind": "directory", "path": "/tmp/blank" },
+                    "lockedCommit": null,
+                    "enabledSkills": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            packs_dir.join("padded.json"),
+            serde_json::to_vec(&json!({
+                "id": "skill-pack:padded",
+                "config": {
+                    "name": "  matt-pocock  ",
+                    "source": { "kind": "directory", "path": "/tmp/padded" },
+                    "lockedCommit": null,
+                    "enabledSkills": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let catalog = crate::config::Catalog::read(dir.path()).unwrap();
+        assert_eq!(resolve_pack_name(&catalog, "skill-pack:blank"), None);
+        assert_eq!(
+            resolve_pack_name(&catalog, "skill-pack:padded"),
+            Some("matt-pocock".into())
+        );
+        assert_eq!(resolve_pack_name(&catalog, "skill-pack:missing"), None);
+    }
+
+    #[test]
+    fn legacy_skill_suggestion_without_pack_name_deserializes_as_none() {
+        let raw = r#"{"name":"implement","description":"Run implementation","source":"pack"}"#;
+        let parsed: SkillSuggestion = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed,
+            SkillSuggestion {
+                name: "implement".into(),
+                description: "Run implementation".into(),
+                source: SkillSuggestionSource::Pack,
+                pack_name: None,
+            }
+        );
     }
 }

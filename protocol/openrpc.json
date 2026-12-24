@@ -15,6 +15,13 @@
         },
         "message": "The Worktree cannot be delivered."
       },
+      "duplicateSkillPackSource": {
+        "code": 1007,
+        "data": {
+          "$ref": "#/components/schemas/DuplicateSkillPackSource"
+        },
+        "message": "A Skill Pack with this source already exists or is currently being imported."
+      },
       "nameConflict": {
         "code": 1004,
         "data": {
@@ -29,19 +36,12 @@
         },
         "message": "The operation requires confirmation."
       },
-      "publishBlocked": {
-        "code": 1007,
-        "data": {
-          "$ref": "#/components/schemas/PublishBlocked"
-        },
-        "message": "The template contains credentials, unresolved paths or another publication blocker."
-      },
       "revisionConflict": {
         "code": 1008,
         "data": {
           "$ref": "#/components/schemas/RevisionConflict"
         },
-        "message": "The Project board revision has changed."
+        "message": "The Project board revision or repository configuration has changed."
       },
       "ruleLoosened": {
         "code": 1001,
@@ -784,6 +784,14 @@
           }
         ]
       },
+      "BoardChangeKind": {
+        "enum": [
+          "layout",
+          "branch",
+          "team"
+        ],
+        "type": "string"
+      },
       "BoardEvent": {
         "additionalProperties": false,
         "properties": {
@@ -922,6 +930,35 @@
           "abandoned"
         ],
         "type": "string"
+      },
+      "BoardHistoryEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BoardChangeKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "label",
+          "revision"
+        ],
+        "type": "object"
       },
       "BoardItem": {
         "additionalProperties": false,
@@ -1549,6 +1586,81 @@
         ],
         "type": "object"
       },
+      "BuiltInGuide": {
+        "additionalProperties": false,
+        "properties": {
+          "fullTokens": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "references": {
+            "items": {
+              "$ref": "#/components/schemas/BuiltInGuideReference"
+            },
+            "type": "array"
+          },
+          "stubContent": {
+            "type": "string"
+          },
+          "stubLines": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "stubTokens": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fullTokens",
+          "references",
+          "stubContent",
+          "stubLines",
+          "stubTokens",
+          "summary",
+          "title",
+          "topic"
+        ],
+        "type": "object"
+      },
+      "BuiltInGuideReference": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tokens": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "content",
+          "name",
+          "title",
+          "tokens"
+        ],
+        "type": "object"
+      },
       "ByAttachment": {
         "additionalProperties": false,
         "properties": {
@@ -1606,18 +1718,6 @@
         "properties": {
           "id": {
             "$ref": "#/components/schemas/ManagerId"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "type": "object"
-      },
-      "ById_for_OrgRegistryId": {
-        "additionalProperties": false,
-        "properties": {
-          "id": {
-            "$ref": "#/components/schemas/OrgRegistryId"
           }
         },
         "required": [
@@ -1733,6 +1833,18 @@
         ],
         "type": "object"
       },
+      "CancelSkillPackImport": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
       "Change": {
         "oneOf": [
           {
@@ -1836,6 +1948,18 @@
         },
         "required": [
           "machineId"
+        ],
+        "type": "object"
+      },
+      "CheckPackUpdates": {
+        "additionalProperties": false,
+        "properties": {
+          "packId": {
+            "$ref": "#/components/schemas/SkillPackId"
+          }
+        },
+        "required": [
+          "packId"
         ],
         "type": "object"
       },
@@ -2010,22 +2134,6 @@
         ],
         "type": "object"
       },
-      "CloneTeam": {
-        "additionalProperties": false,
-        "properties": {
-          "projectId": {
-            "$ref": "#/components/schemas/ProjectId"
-          },
-          "teamId": {
-            "$ref": "#/components/schemas/TeamId"
-          }
-        },
-        "required": [
-          "projectId",
-          "teamId"
-        ],
-        "type": "object"
-      },
       "ClosePane": {
         "additionalProperties": false,
         "properties": {
@@ -2039,6 +2147,48 @@
         "required": [
           "confirmWorking",
           "id"
+        ],
+        "type": "object"
+      },
+      "CodexSkillsIndexPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "autoCount": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "budgetChars": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "manualCount": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "previewText": {
+            "type": "string"
+          },
+          "truncatedCount": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "usedChars": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "autoCount",
+          "budgetChars",
+          "manualCount",
+          "previewText",
+          "truncatedCount",
+          "usedChars"
         ],
         "type": "object"
       },
@@ -2812,6 +2962,34 @@
           }
         ]
       },
+      "ConversationEditAndResend": {
+        "additionalProperties": false,
+        "properties": {
+          "attachmentIds": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AttachmentId"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "$ref": "#/components/schemas/SessionId"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entryId",
+          "sessionId",
+          "text"
+        ],
+        "type": "object"
+      },
       "ConversationEntry": {
         "additionalProperties": false,
         "properties": {
@@ -3340,6 +3518,30 @@
         ],
         "type": "object"
       },
+      "DecideCommandApproval": {
+        "additionalProperties": false,
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProjectCommandKind"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          }
+        },
+        "required": [
+          "approve",
+          "fingerprint",
+          "kind",
+          "projectId"
+        ],
+        "type": "object"
+      },
       "DeleteLeftover": {
         "additionalProperties": false,
         "properties": {
@@ -3529,7 +3731,21 @@
               "null"
             ]
           },
+          "dotTroupe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DotTroupeSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "exists": {
+            "type": "boolean"
+          },
+          "hasDotTroupe": {
+            "default": false,
             "type": "boolean"
           },
           "kind": {
@@ -3620,6 +3836,133 @@
         ],
         "type": "string"
       },
+      "DotTroupeRoleSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "hasGlobalRole": {
+            "type": "boolean"
+          },
+          "matchedRoleId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "writesCode": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hasGlobalRole",
+          "role",
+          "writesCode"
+        ],
+        "type": "object"
+      },
+      "DotTroupeSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hasDashboard": {
+            "type": "boolean"
+          },
+          "hasManager": {
+            "type": "boolean"
+          },
+          "hasRules": {
+            "type": "boolean"
+          },
+          "integrationBranch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingCommandsCount": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "roleCount": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/DotTroupeRoleSummary"
+            },
+            "type": "array"
+          },
+          "trackerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "hasDashboard",
+          "hasManager",
+          "hasRules",
+          "pendingCommandsCount",
+          "roleCount",
+          "roles"
+        ],
+        "type": "object"
+      },
+      "DuplicateSkillPackSource": {
+        "additionalProperties": false,
+        "properties": {
+          "canonicalSource": {
+            "type": "string"
+          },
+          "existingImportId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "existingPackId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillPackId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "canonicalSource"
+        ],
+        "type": "object"
+      },
       "EditPane": {
         "additionalProperties": false,
         "properties": {
@@ -3673,6 +4016,255 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "EffectiveSkillDeliveryMode": {
+        "enum": [
+          "addDirCopy",
+          "promptIndex",
+          "nativeGlobal",
+          "nativeProject",
+          "onDemandCli"
+        ],
+        "type": "string"
+      },
+      "EffectiveSkillItem": {
+        "additionalProperties": false,
+        "properties": {
+          "conflictsWith": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliveryMode": {
+            "$ref": "#/components/schemas/EffectiveSkillDeliveryMode"
+          },
+          "description": {
+            "default": "",
+            "type": "string"
+          },
+          "executablePaths": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "externalRefs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "manualOnly": {
+            "default": false,
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "packId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SkillPackId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/EffectiveSkillResolution"
+          },
+          "scriptPaths": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/components/schemas/EffectiveSkillSource"
+          },
+          "sourceDetail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deliveryMode",
+          "name",
+          "resolution",
+          "source",
+          "sourceDetail"
+        ],
+        "type": "object"
+      },
+      "EffectiveSkillResolution": {
+        "enum": [
+          "active",
+          "activeUserWins",
+          "renamedToTroupePrefix",
+          "overridesUser",
+          "coexistsWithUser",
+          "outdated",
+          "missing"
+        ],
+        "type": "string"
+      },
+      "EffectiveSkillSource": {
+        "enum": [
+          "pack",
+          "user",
+          "project",
+          "builtInGuide"
+        ],
+        "type": "string"
+      },
+      "EffectiveSkillsParams": {
+        "additionalProperties": false,
+        "properties": {
+          "cli": {
+            "$ref": "#/components/schemas/Cli"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "projectId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refresh": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "roleId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sessionId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "teamId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "cli",
+          "machineId"
+        ],
+        "type": "object"
+      },
+      "EffectiveSkillsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "cachedAt": {
+            "type": "string"
+          },
+          "cli": {
+            "$ref": "#/components/schemas/Cli"
+          },
+          "codexIndex": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CodexSkillsIndexPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "frozen": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EffectiveSkillItem"
+            },
+            "type": "array"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "projectId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "roleId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scanWarning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "teamId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "cachedAt",
+          "cli",
+          "frozen",
+          "items",
+          "machineId"
         ],
         "type": "object"
       },
@@ -3940,25 +4532,6 @@
               },
               "value": {
                 "$ref": "#/components/schemas/Plugin"
-              }
-            },
-            "required": [
-              "resource",
-              "value"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "resource": {
-                "enum": [
-                  "orgRegistry"
-                ],
-                "type": "string"
-              },
-              "value": {
-                "$ref": "#/components/schemas/OrgRegistry"
               }
             },
             "required": [
@@ -4236,25 +4809,6 @@
               "resource"
             ],
             "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "id": {
-                "$ref": "#/components/schemas/OrgRegistryId"
-              },
-              "resource": {
-                "enum": [
-                  "orgRegistry"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "resource"
-            ],
-            "type": "object"
           }
         ]
       },
@@ -4383,6 +4937,28 @@
           {
             "additionalProperties": false,
             "properties": {
+              "imports": {
+                "items": {
+                  "$ref": "#/components/schemas/SkillPackImport"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "skillPackImportsChanged"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "imports",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "change": {
                 "$ref": "#/components/schemas/Change"
               },
@@ -4438,6 +5014,29 @@
             "required": [
               "entry",
               "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "beforeEntryId": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "conversationRewound"
+                ],
+                "type": "string"
+              },
+              "sessionId": {
+                "$ref": "#/components/schemas/SessionId"
+              }
+            },
+            "required": [
+              "beforeEntryId",
+              "kind",
+              "sessionId"
             ],
             "type": "object"
           },
@@ -4649,6 +5248,18 @@
           "content": {
             "type": "string"
           },
+          "imageBase64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageMime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "path": {
             "type": "string"
           },
@@ -4755,6 +5366,249 @@
         ],
         "type": "object"
       },
+      "ExplorerResolvePath": {
+        "additionalProperties": false,
+        "properties": {
+          "basePath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseRootId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sessionId": {
+            "$ref": "#/components/schemas/SessionId"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ExplorerResolvedPath": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayPath": {
+                "type": "string"
+              },
+              "machineId": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MachineId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "rootId": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "file"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "displayPath",
+              "path",
+              "rootId",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayPath": {
+                "type": "string"
+              },
+              "machineId": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MachineId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "rootId": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "directory"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "displayPath",
+              "path",
+              "rootId",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "fileId": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "sizeBytes": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "status": {
+                "enum": [
+                  "archiveFile"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "fileId",
+              "path",
+              "sizeBytes",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "archivedUnavailable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "reason",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayPath": {
+                "type": "string"
+              },
+              "machineId": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MachineId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "rootId": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "offline"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "displayPath",
+              "path",
+              "rootId",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayPath": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "rootId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "missing"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "displayPath",
+              "path",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "outsideRoots"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ExplorerRoot": {
         "additionalProperties": false,
         "properties": {
@@ -4802,7 +5656,8 @@
       "ExplorerRootKind": {
         "enum": [
           "project",
-          "agent"
+          "agent",
+          "session"
         ],
         "type": "string"
       },
@@ -5008,6 +5863,12 @@
             },
             "type": "array"
           },
+          "projectRules": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "roles": {
             "items": {
               "$ref": "#/components/schemas/Role"
@@ -5092,18 +5953,85 @@
         ],
         "type": "string"
       },
-      "HostingToolStatus": {
-        "enum": [
-          "ready",
-          "loginRequired",
-          "missing",
-          "unsupported"
+      "ImpactedMachineProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/MachineProfileId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "removedSkills": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "removedSkills"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      "ImpactedTeamRole": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projectName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removedSkills": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "roleId": {
+            "$ref": "#/components/schemas/RoleId"
+          },
+          "roleName": {
+            "type": "string"
+          },
+          "teamId": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "teamName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "removedSkills",
+          "roleId",
+          "roleName",
+          "teamId",
+          "teamName"
+        ],
+        "type": "object"
       },
       "ImportBoardTemplate": {
         "additionalProperties": false,
         "properties": {
+          "confirmRepoConfigPaths": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "conflictPolicy": {
             "$ref": "#/components/schemas/TemplateConflict",
             "default": "skip"
@@ -5258,6 +6186,22 @@
           }
         ]
       },
+      "InitRepoConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmRepoConfigPaths": {
+            "default": false,
+            "type": "boolean"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
       "InputTarget": {
         "oneOf": [
           {
@@ -5299,6 +6243,27 @@
             "type": "object"
           }
         ]
+      },
+      "InspectSkillConflicts": {
+        "additionalProperties": false,
+        "properties": {
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "skills": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "machineId"
+        ],
+        "type": "object"
       },
       "Install": {
         "additionalProperties": false,
@@ -5505,6 +6470,12 @@
             "$ref": "#/components/schemas/MachineId"
           },
           "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
             "type": [
               "string",
               "null"
@@ -5996,28 +6967,6 @@
         "pattern": "^manager:.+$",
         "type": "string"
       },
-      "ModelPreference": {
-        "additionalProperties": false,
-        "properties": {
-          "cli": {
-            "$ref": "#/components/schemas/Cli"
-          },
-          "model": {
-            "type": "string"
-          },
-          "reasoning": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "cli",
-          "model"
-        ],
-        "type": "object"
-      },
       "MovePane": {
         "additionalProperties": false,
         "properties": {
@@ -6143,6 +7092,77 @@
         ],
         "type": "object"
       },
+      "NewProject": {
+        "additionalProperties": false,
+        "properties": {
+          "cleanupCommand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hostingUrl": {
+            "default": "",
+            "type": "string"
+          },
+          "integrationBranch": {
+            "default": "",
+            "type": "string"
+          },
+          "machineCommands": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MachineCommands"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "prepareCommand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "primaryMachineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/RepoLocation"
+            },
+            "type": "array"
+          },
+          "repository": {
+            "default": "",
+            "type": "string"
+          },
+          "rules": {
+            "default": "",
+            "type": "string"
+          },
+          "trackerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "useRepoConfig": {
+            "default": true,
+            "type": "boolean"
+          },
+          "worktreeRoot": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "primaryMachineId",
+          "repositories"
+        ],
+        "type": "object"
+      },
       "NewSession": {
         "additionalProperties": false,
         "properties": {
@@ -6176,18 +7196,12 @@
             "$ref": "#/components/schemas/TeamConfig"
           },
           "projectId": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ProjectId"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/components/schemas/ProjectId"
           }
         },
         "required": [
-          "config"
+          "config",
+          "projectId"
         ],
         "type": "object"
       },
@@ -6382,549 +7396,6 @@
           }
         ]
       },
-      "OrgDoc": {
-        "additionalProperties": false,
-        "properties": {
-          "content": {
-            "type": "string"
-          },
-          "slug": {
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "type": "string"
-          },
-          "title": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "content",
-          "slug",
-          "title"
-        ],
-        "type": "object"
-      },
-      "OrgImportResult": {
-        "additionalProperties": false,
-        "properties": {
-          "createdRoles": {
-            "items": {
-              "$ref": "#/components/schemas/Role"
-            },
-            "type": "array"
-          },
-          "missingSkills": {
-            "items": {
-              "$ref": "#/components/schemas/PortableSkillRef"
-            },
-            "type": "array"
-          },
-          "reusedRoleIds": {
-            "items": {
-              "$ref": "#/components/schemas/RoleId"
-            },
-            "type": "array"
-          },
-          "team": {
-            "$ref": "#/components/schemas/Team"
-          },
-          "updatedRoles": {
-            "items": {
-              "$ref": "#/components/schemas/Role"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "createdRoles",
-          "missingSkills",
-          "reusedRoleIds",
-          "team",
-          "updatedRoles"
-        ],
-        "type": "object"
-      },
-      "OrgImportTeam": {
-        "additionalProperties": false,
-        "properties": {
-          "modelBindings": {
-            "items": {
-              "$ref": "#/components/schemas/OrgModelBinding"
-            },
-            "type": "array"
-          },
-          "projectId": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ProjectId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "registryId": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          },
-          "roleResolutions": {
-            "items": {
-              "$ref": "#/components/schemas/OrgRoleResolution"
-            },
-            "type": "array"
-          },
-          "skillBindings": {
-            "items": {
-              "$ref": "#/components/schemas/OrgSkillBinding"
-            },
-            "type": "array"
-          },
-          "targetTeamName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "teamSlug": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "modelBindings",
-          "registryId",
-          "roleResolutions",
-          "skillBindings",
-          "teamSlug"
-        ],
-        "type": "object"
-      },
-      "OrgModelBinding": {
-        "additionalProperties": false,
-        "properties": {
-          "cliOrder": {
-            "items": {
-              "$ref": "#/components/schemas/CliProfileId"
-            },
-            "maxItems": 5,
-            "minItems": 1,
-            "type": "array"
-          },
-          "roleSlug": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "cliOrder",
-          "roleSlug"
-        ],
-        "type": "object"
-      },
-      "OrgPreviewPublish": {
-        "additionalProperties": false,
-        "properties": {
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pathReplacements": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object"
-          },
-          "registryId": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          },
-          "teamId": {
-            "$ref": "#/components/schemas/TeamId"
-          },
-          "teamSlug": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "pathReplacements",
-          "registryId",
-          "teamId"
-        ],
-        "type": "object"
-      },
-      "OrgPublishFileChange": {
-        "additionalProperties": false,
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/components/schemas/OrgPublishFileStatus"
-          }
-        },
-        "required": [
-          "path",
-          "status"
-        ],
-        "type": "object"
-      },
-      "OrgPublishFileStatus": {
-        "enum": [
-          "new",
-          "modified",
-          "unchanged"
-        ],
-        "type": "string"
-      },
-      "OrgPublishPreview": {
-        "additionalProperties": false,
-        "properties": {
-          "absolutePathFindings": {
-            "items": {
-              "$ref": "#/components/schemas/PublishFinding"
-            },
-            "type": "array"
-          },
-          "credentialFindings": {
-            "items": {
-              "$ref": "#/components/schemas/PublishFinding"
-            },
-            "type": "array"
-          },
-          "droppedLocalSkills": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "files": {
-            "items": {
-              "$ref": "#/components/schemas/OrgPublishFileChange"
-            },
-            "type": "array"
-          },
-          "hostingToolStatus": {
-            "$ref": "#/components/schemas/HostingToolStatus"
-          },
-          "portable": {
-            "$ref": "#/components/schemas/PortableTeamTemplate"
-          },
-          "rulesValid": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "absolutePathFindings",
-          "credentialFindings",
-          "droppedLocalSkills",
-          "files",
-          "hostingToolStatus",
-          "portable",
-          "rulesValid"
-        ],
-        "type": "object"
-      },
-      "OrgPublishResult": {
-        "additionalProperties": false,
-        "properties": {
-          "branch": {
-            "type": "string"
-          },
-          "commit": {
-            "type": "string"
-          },
-          "fallbackHint": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "prUrl": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "branch",
-          "commit"
-        ],
-        "type": "object"
-      },
-      "OrgPublishTeam": {
-        "additionalProperties": false,
-        "properties": {
-          "allowRemainingPaths": {
-            "type": "boolean"
-          },
-          "branchName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "pathReplacements": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object"
-          },
-          "prBody": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "prTitle": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "registryId": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          },
-          "teamId": {
-            "$ref": "#/components/schemas/TeamId"
-          },
-          "teamSlug": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "allowRemainingPaths",
-          "pathReplacements",
-          "registryId",
-          "teamId",
-          "teamSlug"
-        ],
-        "type": "object"
-      },
-      "OrgRegistry": {
-        "additionalProperties": false,
-        "properties": {
-          "availableCommit": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "config": {
-            "$ref": "#/components/schemas/OrgRegistryConfig"
-          },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "docs": {
-            "items": {
-              "$ref": "#/components/schemas/OrgDoc"
-            },
-            "type": "array"
-          },
-          "id": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          },
-          "lastSyncedAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "orgName": {
-            "type": "string"
-          },
-          "syncError": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "teams": {
-            "items": {
-              "$ref": "#/components/schemas/PortableTeamTemplate"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "config",
-          "docs",
-          "id",
-          "orgName",
-          "teams"
-        ],
-        "type": "object"
-      },
-      "OrgRegistryConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "lockedCommit": {
-            "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "name": {
-            "minLength": 1,
-            "type": "string"
-          },
-          "source": {
-            "$ref": "#/components/schemas/OrgSource"
-          }
-        },
-        "required": [
-          "name",
-          "source"
-        ],
-        "type": "object"
-      },
-      "OrgRegistryId": {
-        "pattern": "^org-registry:.+$",
-        "type": "string"
-      },
-      "OrgRoleResolution": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "enum": [
-                  "reuseExisting"
-                ],
-                "type": "string"
-              },
-              "roleId": {
-                "$ref": "#/components/schemas/RoleId"
-              },
-              "roleSlug": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "roleId",
-              "roleSlug"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "enum": [
-                  "createCopy"
-                ],
-                "type": "string"
-              },
-              "newName": {
-                "type": "string"
-              },
-              "roleSlug": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "newName",
-              "roleSlug"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "enum": [
-                  "overwriteExisting"
-                ],
-                "type": "string"
-              },
-              "roleId": {
-                "$ref": "#/components/schemas/RoleId"
-              },
-              "roleSlug": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "roleId",
-              "roleSlug"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "OrgSkillBinding": {
-        "additionalProperties": false,
-        "properties": {
-          "packId": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SkillPackId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "roleSlug": {
-            "type": "string"
-          },
-          "skill": {
-            "type": "string"
-          },
-          "sourceUrl": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "roleSlug",
-          "skill",
-          "sourceUrl"
-        ],
-        "type": "object"
-      },
-      "OrgSource": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "branch": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "kind": {
-                "enum": [
-                  "git"
-                ],
-                "type": "string"
-              },
-              "url": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "url"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "PackSkill": {
         "additionalProperties": false,
         "properties": {
@@ -6934,7 +7405,30 @@
               "null"
             ]
           },
+          "description": {
+            "type": "string"
+          },
           "enabled": {
+            "type": "boolean"
+          },
+          "executablePaths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "externalRefs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "fileCount": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "manualOnly": {
             "type": "boolean"
           },
           "name": {
@@ -6942,12 +7436,30 @@
           },
           "path": {
             "type": "string"
+          },
+          "scriptPaths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "totalBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
           }
         },
         "required": [
+          "description",
           "enabled",
+          "executablePaths",
+          "externalRefs",
+          "fileCount",
+          "manualOnly",
           "name",
-          "path"
+          "path",
+          "scriptPaths",
+          "totalBytes"
         ],
         "type": "object"
       },
@@ -7174,23 +7686,6 @@
             "type": "object"
           }
         ]
-      },
-      "PinOrgRegistry": {
-        "additionalProperties": false,
-        "properties": {
-          "commit": {
-            "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$",
-            "type": "string"
-          },
-          "id": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          }
-        },
-        "required": [
-          "commit",
-          "id"
-        ],
-        "type": "object"
       },
       "PinPack": {
         "additionalProperties": false,
@@ -7424,140 +7919,21 @@
         "pattern": "^plugin:.+$",
         "type": "string"
       },
-      "PortableRole": {
+      "PreviewPackUpdate": {
         "additionalProperties": false,
         "properties": {
-          "instructions": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "slug": {
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "type": "string"
-          },
-          "writesCode": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "instructions",
-          "name",
-          "slug",
-          "writesCode"
-        ],
-        "type": "object"
-      },
-      "PortableSkillRef": {
-        "additionalProperties": false,
-        "properties": {
-          "lockedCommit": {
+          "commit": {
             "type": [
               "string",
               "null"
             ]
           },
-          "skill": {
-            "type": "string"
-          },
-          "sourceUrl": {
-            "type": "string"
+          "packId": {
+            "$ref": "#/components/schemas/SkillPackId"
           }
         },
         "required": [
-          "skill",
-          "sourceUrl"
-        ],
-        "type": "object"
-      },
-      "PortableTeamRole": {
-        "additionalProperties": false,
-        "properties": {
-          "count": {
-            "format": "uint16",
-            "minimum": 0.0,
-            "type": "integer"
-          },
-          "modelPreferences": {
-            "items": {
-              "$ref": "#/components/schemas/ModelPreference"
-            },
-            "maxItems": 5,
-            "minItems": 1,
-            "type": "array"
-          },
-          "overrides": {
-            "type": "string"
-          },
-          "roleSlug": {
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "type": "string"
-          },
-          "skills": {
-            "items": {
-              "$ref": "#/components/schemas/PortableSkillRef"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "count",
-          "modelPreferences",
-          "overrides",
-          "roleSlug",
-          "skills"
-        ],
-        "type": "object"
-      },
-      "PortableTeamTemplate": {
-        "additionalProperties": false,
-        "properties": {
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "docs": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "name": {
-            "type": "string"
-          },
-          "roleDefinitions": {
-            "items": {
-              "$ref": "#/components/schemas/PortableRole"
-            },
-            "type": "array"
-          },
-          "roles": {
-            "items": {
-              "$ref": "#/components/schemas/PortableTeamRole"
-            },
-            "type": "array"
-          },
-          "schemaVersion": {
-            "format": "uint32",
-            "maximum": 1.0,
-            "minimum": 1.0,
-            "type": "integer"
-          },
-          "slug": {
-            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-            "type": "string"
-          }
-        },
-        "required": [
-          "docs",
-          "name",
-          "roleDefinitions",
-          "roles",
-          "schemaVersion",
-          "slug"
+          "packId"
         ],
         "type": "object"
       },
@@ -7583,6 +7959,13 @@
           "closed": {
             "type": "boolean"
           },
+          "commandApprovals": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ProjectCommandApproval"
+            },
+            "type": "array"
+          },
           "config": {
             "$ref": "#/components/schemas/ProjectConfig"
           },
@@ -7601,6 +7984,31 @@
           },
           "id": {
             "$ref": "#/components/schemas/ProjectId"
+          },
+          "repoConfigBranchMismatch": {
+            "type": "boolean"
+          },
+          "repoConfigFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repoConfigMode": {
+            "$ref": "#/components/schemas/RepoConfigMode",
+            "default": "local"
+          },
+          "repoConfigWarnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repoRoles": {
+            "items": {
+              "$ref": "#/components/schemas/RepoRoleStatus"
+            },
+            "type": "array"
           },
           "rulesLink": {
             "anyOf": [
@@ -7681,6 +8089,13 @@
             },
             "type": "object"
           },
+          "history": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/BoardHistoryEntry"
+            },
+            "type": "array"
+          },
           "integrationBranch": {
             "type": "string"
           },
@@ -7747,6 +8162,12 @@
       "ProjectBoardUndo": {
         "additionalProperties": false,
         "properties": {
+          "confirmRepoConfigPaths": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expectedRevision": {
             "format": "uint64",
             "minimum": 0.0,
@@ -7754,6 +8175,14 @@
           },
           "projectId": {
             "$ref": "#/components/schemas/ProjectId"
+          },
+          "steps": {
+            "format": "uint8",
+            "minimum": 1.0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7761,6 +8190,49 @@
           "projectId"
         ],
         "type": "object"
+      },
+      "ProjectCommandApproval": {
+        "additionalProperties": false,
+        "properties": {
+          "commandPreview": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProjectCommandKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProjectCommandStatus"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "commandPreview",
+          "fingerprint",
+          "kind",
+          "status",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ProjectCommandKind": {
+        "enum": [
+          "prepare",
+          "cleanup"
+        ],
+        "type": "string"
+      },
+      "ProjectCommandStatus": {
+        "enum": [
+          "pending",
+          "approved",
+          "rejected"
+        ],
+        "type": "string"
       },
       "ProjectConfig": {
         "additionalProperties": false,
@@ -8104,67 +8576,6 @@
         ],
         "type": "string"
       },
-      "PublishBlocked": {
-        "additionalProperties": false,
-        "properties": {
-          "absolutePaths": {
-            "items": {
-              "$ref": "#/components/schemas/PublishFinding"
-            },
-            "type": "array"
-          },
-          "credentials": {
-            "items": {
-              "$ref": "#/components/schemas/PublishFinding"
-            },
-            "type": "array"
-          },
-          "reasons": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "absolutePaths",
-          "credentials",
-          "reasons"
-        ],
-        "type": "object"
-      },
-      "PublishFinding": {
-        "additionalProperties": false,
-        "properties": {
-          "field": {
-            "type": "string"
-          },
-          "kind": {
-            "type": "string"
-          },
-          "line": {
-            "format": "uint32",
-            "minimum": 0.0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "object": {
-            "type": "string"
-          },
-          "summary": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "field",
-          "kind",
-          "object",
-          "summary"
-        ],
-        "type": "object"
-      },
       "PullRequestState": {
         "enum": [
           "open",
@@ -8303,6 +8714,18 @@
         ],
         "type": "object"
       },
+      "ReloadRepoConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
       "RemoveRegistration_for_MachineId": {
         "additionalProperties": false,
         "properties": {
@@ -8335,6 +8758,103 @@
         ],
         "type": "object"
       },
+      "RepoConfigMode": {
+        "enum": [
+          "local",
+          "repo"
+        ],
+        "type": "string"
+      },
+      "RepoConfigTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
+      "RepoConfigUpdate_for_ManagerId_and_ManagerConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ManagerConfig"
+          },
+          "confirmRepoConfigPaths": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedRepoConfigFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/ManagerId"
+          }
+        },
+        "required": [
+          "config",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RepoConfigUpdate_for_ProjectId_and_ProjectConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ProjectConfig"
+          },
+          "confirmRepoConfigPaths": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedRepoConfigFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/ProjectId"
+          }
+        },
+        "required": [
+          "config",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RepoConfigUpdate_for_TeamId_and_TeamConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/TeamConfig"
+          },
+          "confirmRepoConfigPaths": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expectedRepoConfigFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/TeamId"
+          }
+        },
+        "required": [
+          "config",
+          "id"
+        ],
+        "type": "object"
+      },
       "RepoLocation": {
         "additionalProperties": false,
         "properties": {
@@ -8348,6 +8868,164 @@
         "required": [
           "machineId",
           "path"
+        ],
+        "type": "object"
+      },
+      "RepoProjectConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "cleanupCommand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "integrationBranch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prepareCommand": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/RepoRole"
+            },
+            "type": "array"
+          },
+          "schemaVersion": {
+            "format": "uint32",
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "trackerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "roles",
+          "schemaVersion"
+        ],
+        "type": "object"
+      },
+      "RepoRole": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 0,
+            "format": "uint16",
+            "maximum": 65535.0,
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "type": "string"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/RepoSkillRef"
+            },
+            "type": "array"
+          },
+          "writesCode": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "role",
+          "writesCode"
+        ],
+        "type": "object"
+      },
+      "RepoRoleResolutionStatus": {
+        "enum": [
+          "matched",
+          "bound",
+          "projectOnly",
+          "unresolved"
+        ],
+        "type": "string"
+      },
+      "RepoRoleStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "roleId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/RepoRoleResolutionStatus"
+          },
+          "writesCode": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "role",
+          "status",
+          "writesCode"
+        ],
+        "type": "object"
+      },
+      "RepoSkillRef": {
+        "additionalProperties": false,
+        "properties": {
+          "lockedCommit": {
+            "pattern": "^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skill": {
+            "pattern": "^[^/\\\\]+$",
+            "type": "string"
+          },
+          "sourceUrl": {
+            "pattern": "^(?:(?:https?|git|ssh)://[^\\s]+|git@[^:/\\s]+:[^\\s]+)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill",
+          "sourceUrl"
         ],
         "type": "object"
       },
@@ -8371,6 +9049,63 @@
           "files",
           "paneId",
           "result"
+        ],
+        "type": "object"
+      },
+      "ResolveRepoRole": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ResolveRepoRoleAction"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "role": {
+            "type": "string"
+          },
+          "roleId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "projectId",
+          "role"
+        ],
+        "type": "object"
+      },
+      "ResolveRepoRoleAction": {
+        "enum": [
+          "createGlobal",
+          "bindExisting",
+          "projectOnly"
+        ],
+        "type": "string"
+      },
+      "ResolveSkillConflicts": {
+        "additionalProperties": false,
+        "properties": {
+          "decisions": {
+            "items": {
+              "$ref": "#/components/schemas/SkillConflictDecision"
+            },
+            "type": "array"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          }
+        },
+        "required": [
+          "decisions",
+          "machineId"
         ],
         "type": "object"
       },
@@ -8440,6 +9175,22 @@
         },
         "required": [
           "id"
+        ],
+        "type": "object"
+      },
+      "RestoreSkillConflictBackup": {
+        "additionalProperties": false,
+        "properties": {
+          "backupId": {
+            "type": "string"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          }
+        },
+        "required": [
+          "backupId",
+          "machineId"
         ],
         "type": "object"
       },
@@ -9038,6 +9789,303 @@
         "pattern": "^[a-z2-7]{1,8}$",
         "type": "string"
       },
+      "SkillConflictDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "resolution": {
+            "$ref": "#/components/schemas/SkillConflictResolution"
+          },
+          "skill": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resolution",
+          "skill"
+        ],
+        "type": "object"
+      },
+      "SkillConflictDiffKind": {
+        "enum": [
+          "identical",
+          "changed",
+          "missingLocal",
+          "unreadable"
+        ],
+        "type": "string"
+      },
+      "SkillConflictDiffLine": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SkillConflictDiffLineKind"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text"
+        ],
+        "type": "object"
+      },
+      "SkillConflictDiffLineKind": {
+        "enum": [
+          "meta",
+          "context",
+          "add",
+          "del"
+        ],
+        "type": "string"
+      },
+      "SkillConflictInspectResult": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SkillConflictItem"
+            },
+            "type": "array"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "manualCommand": {
+            "type": "string"
+          },
+          "profileId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineProfileId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profileName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profileSharedMachines": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "machineId",
+          "manualCommand",
+          "profileSharedMachines"
+        ],
+        "type": "object"
+      },
+      "SkillConflictItem": {
+        "additionalProperties": false,
+        "properties": {
+          "clis": {
+            "items": {
+              "$ref": "#/components/schemas/Cli"
+            },
+            "type": "array"
+          },
+          "currentStatus": {
+            "$ref": "#/components/schemas/SkillSync"
+          },
+          "diffKind": {
+            "$ref": "#/components/schemas/SkillConflictDiffKind"
+          },
+          "diffLines": {
+            "items": {
+              "$ref": "#/components/schemas/SkillConflictDiffLine"
+            },
+            "type": "array"
+          },
+          "diffSummary": {
+            "type": "string"
+          },
+          "diffTruncated": {
+            "type": "boolean"
+          },
+          "packCommit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "packId": {
+            "$ref": "#/components/schemas/SkillPackId"
+          },
+          "packName": {
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "$ref": "#/components/schemas/SkillConflictPath"
+            },
+            "type": "array"
+          },
+          "recommended": {
+            "$ref": "#/components/schemas/SkillConflictResolution"
+          },
+          "skill": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "clis",
+          "currentStatus",
+          "diffKind",
+          "diffLines",
+          "diffSummary",
+          "diffTruncated",
+          "packId",
+          "packName",
+          "paths",
+          "recommended",
+          "skill"
+        ],
+        "type": "object"
+      },
+      "SkillConflictPath": {
+        "additionalProperties": false,
+        "properties": {
+          "cli": {
+            "$ref": "#/components/schemas/Cli"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SkillConflictPathKind"
+          },
+          "managedByTroupe": {
+            "type": "boolean"
+          },
+          "modifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "symlinkTarget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cli",
+          "kind",
+          "managedByTroupe",
+          "path"
+        ],
+        "type": "object"
+      },
+      "SkillConflictPathKind": {
+        "enum": [
+          "dir",
+          "file",
+          "symlink"
+        ],
+        "type": "string"
+      },
+      "SkillConflictResolution": {
+        "enum": [
+          "syncGlobal",
+          "troupeOnly",
+          "keepLocal",
+          "removeFromProfile"
+        ],
+        "type": "string"
+      },
+      "SkillConflictResolveResult": {
+        "additionalProperties": false,
+        "properties": {
+          "backupId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "backupPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keptLocal": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "removedFromProfile": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "syncedGlobal": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "troupeOnly": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keptLocal",
+          "machineId",
+          "removedFromProfile",
+          "syncedGlobal",
+          "troupeOnly"
+        ],
+        "type": "object"
+      },
+      "SkillConflictRestoreResult": {
+        "additionalProperties": false,
+        "properties": {
+          "backupId": {
+            "type": "string"
+          },
+          "machineId": {
+            "$ref": "#/components/schemas/MachineId"
+          },
+          "restoredPaths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "restoredSkills": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backupId",
+          "machineId",
+          "restoredPaths",
+          "restoredSkills"
+        ],
+        "type": "object"
+      },
       "SkillInstallation": {
         "additionalProperties": false,
         "properties": {
@@ -9138,6 +10186,99 @@
         "pattern": "^skill-pack:.+$",
         "type": "string"
       },
+      "SkillPackImport": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SkillSource"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/SkillPackImportStage"
+          },
+          "startedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "source",
+          "stage",
+          "startedAt"
+        ],
+        "type": "object"
+      },
+      "SkillPackImportStage": {
+        "enum": [
+          "fetching",
+          "scanning",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SkillPackModifiedSkill": {
+        "additionalProperties": false,
+        "properties": {
+          "addedExecutables": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "addedExternalRefs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "addedScripts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "modifiedScripts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "previousDescription": {
+            "type": "string"
+          },
+          "removedScripts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skill": {
+            "$ref": "#/components/schemas/PackSkill"
+          }
+        },
+        "required": [
+          "addedExecutables",
+          "addedExternalRefs",
+          "addedScripts",
+          "modifiedScripts",
+          "previousDescription",
+          "removedScripts",
+          "skill"
+        ],
+        "type": "object"
+      },
       "SkillPackPreview": {
         "additionalProperties": false,
         "properties": {
@@ -9154,6 +10295,127 @@
         "required": [
           "commit",
           "skills"
+        ],
+        "type": "object"
+      },
+      "SkillPackScriptSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skill": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "paths",
+          "skill"
+        ],
+        "type": "object"
+      },
+      "SkillPackUpdateConflict": {
+        "additionalProperties": false,
+        "properties": {
+          "conflict": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "skill": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conflict",
+          "path",
+          "skill"
+        ],
+        "type": "object"
+      },
+      "SkillPackUpdatePreview": {
+        "additionalProperties": false,
+        "properties": {
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/PackSkill"
+            },
+            "type": "array"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/SkillPackUpdateConflict"
+            },
+            "type": "array"
+          },
+          "currentCommit": {
+            "type": "string"
+          },
+          "impactedProfiles": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactedMachineProfile"
+            },
+            "type": "array"
+          },
+          "impactedTeams": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactedTeamRole"
+            },
+            "type": "array"
+          },
+          "modified": {
+            "items": {
+              "$ref": "#/components/schemas/SkillPackModifiedSkill"
+            },
+            "type": "array"
+          },
+          "newExecutables": {
+            "items": {
+              "$ref": "#/components/schemas/SkillPackScriptSummary"
+            },
+            "type": "array"
+          },
+          "newScripts": {
+            "items": {
+              "$ref": "#/components/schemas/SkillPackScriptSummary"
+            },
+            "type": "array"
+          },
+          "packId": {
+            "$ref": "#/components/schemas/SkillPackId"
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/PackSkill"
+            },
+            "type": "array"
+          },
+          "targetCommit": {
+            "type": "string"
+          },
+          "unchangedCount": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "added",
+          "conflicts",
+          "currentCommit",
+          "impactedProfiles",
+          "impactedTeams",
+          "modified",
+          "newExecutables",
+          "newScripts",
+          "packId",
+          "removed",
+          "targetCommit",
+          "unchangedCount"
         ],
         "type": "object"
       },
@@ -9224,6 +10486,12 @@
           "name": {
             "type": "string"
           },
+          "packName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "$ref": "#/components/schemas/SkillSuggestionSource"
           }
@@ -9246,6 +10514,8 @@
       "SkillSync": {
         "enum": [
           "synced",
+          "syncedGlobal",
+          "usingLocal",
           "outdated",
           "missing",
           "conflict"
@@ -9286,6 +10556,13 @@
             },
             "type": "array"
           },
+          "builtInGuides": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/BuiltInGuide"
+            },
+            "type": "array"
+          },
           "cliProfiles": {
             "items": {
               "$ref": "#/components/schemas/CliProfile"
@@ -9307,12 +10584,6 @@
           "managers": {
             "items": {
               "$ref": "#/components/schemas/Manager"
-            },
-            "type": "array"
-          },
-          "orgRegistries": {
-            "items": {
-              "$ref": "#/components/schemas/OrgRegistry"
             },
             "type": "array"
           },
@@ -9353,6 +10624,13 @@
             },
             "type": "array"
           },
+          "skillPackImports": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SkillPackImport"
+            },
+            "type": "array"
+          },
           "skillPacks": {
             "items": {
               "$ref": "#/components/schemas/SkillPack"
@@ -9384,7 +10662,6 @@
           "machineProfiles",
           "machines",
           "managers",
-          "orgRegistries",
           "panes",
           "plugins",
           "projects",
@@ -9425,6 +10702,24 @@
         },
         "required": [
           "host"
+        ],
+        "type": "object"
+      },
+      "StartSkillPackImport": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SkillSource"
+          }
+        },
+        "required": [
+          "source"
         ],
         "type": "object"
       },
@@ -9854,6 +11149,12 @@
       "UpdateProjectTeam": {
         "additionalProperties": false,
         "properties": {
+          "confirmRepoConfigPaths": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expectedRevision": {
             "format": "uint64",
             "minimum": 0.0,
@@ -9928,38 +11229,6 @@
         ],
         "type": "object"
       },
-      "Update_for_ManagerId_and_ManagerConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "config": {
-            "$ref": "#/components/schemas/ManagerConfig"
-          },
-          "id": {
-            "$ref": "#/components/schemas/ManagerId"
-          }
-        },
-        "required": [
-          "config",
-          "id"
-        ],
-        "type": "object"
-      },
-      "Update_for_OrgRegistryId_and_OrgRegistryConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "config": {
-            "$ref": "#/components/schemas/OrgRegistryConfig"
-          },
-          "id": {
-            "$ref": "#/components/schemas/OrgRegistryId"
-          }
-        },
-        "required": [
-          "config",
-          "id"
-        ],
-        "type": "object"
-      },
       "Update_for_PaneId_and_EditPane": {
         "additionalProperties": false,
         "properties": {
@@ -9984,22 +11253,6 @@
           },
           "id": {
             "$ref": "#/components/schemas/PluginId"
-          }
-        },
-        "required": [
-          "config",
-          "id"
-        ],
-        "type": "object"
-      },
-      "Update_for_ProjectId_and_ProjectConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "config": {
-            "$ref": "#/components/schemas/ProjectConfig"
-          },
-          "id": {
-            "$ref": "#/components/schemas/ProjectId"
           }
         },
         "required": [
@@ -10056,22 +11309,6 @@
         ],
         "type": "object"
       },
-      "Update_for_TeamId_and_TeamConfig": {
-        "additionalProperties": false,
-        "properties": {
-          "config": {
-            "$ref": "#/components/schemas/TeamConfig"
-          },
-          "id": {
-            "$ref": "#/components/schemas/TeamId"
-          }
-        },
-        "required": [
-          "config",
-          "id"
-        ],
-        "type": "object"
-      },
       "Update_for_WorktreeId_and_EditWorktree": {
         "additionalProperties": false,
         "properties": {
@@ -10091,6 +11328,12 @@
       "UpsertWidget": {
         "additionalProperties": false,
         "properties": {
+          "confirmRepoConfigPaths": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "expectedRevision": {
             "format": "uint64",
             "minimum": 0.0,
@@ -10188,6 +11431,30 @@
         "properties": {
           "headline": {
             "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondaryHeadline": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondaryLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secondarySub": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "sub": {
             "type": [
@@ -10289,6 +11556,30 @@
       "WidgetPoint": {
         "additionalProperties": false,
         "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stack": {
+            "format": "double",
+            "minimum": 0.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tone": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HealthStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "x": {
             "type": "string"
           },
@@ -10358,6 +11649,12 @@
               "$ref": "#/components/schemas/WidgetPoint"
             },
             "type": "array"
+          },
+          "stackLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "unit": {
             "type": [
@@ -10494,7 +11791,7 @@
   },
   "info": {
     "title": "Troupe client contract",
-    "version": "sha256:811eaf665fbffd28"
+    "version": "sha256:069d11a66d66ffb3"
   },
   "methods": [
     {
@@ -10510,7 +11807,7 @@
           "name": "input",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/ProjectConfig"
+            "$ref": "#/components/schemas/NewProject"
           }
         }
       ],
@@ -10569,6 +11866,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/ruleLoosened"
+        },
+        {
+          "$ref": "#/components/errors/revisionConflict"
         }
       ],
       "name": "project.update",
@@ -10578,7 +11878,7 @@
           "name": "input",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/Update_for_ProjectId_and_ProjectConfig"
+            "$ref": "#/components/schemas/RepoConfigUpdate_for_ProjectId_and_ProjectConfig"
           }
         }
       ],
@@ -10796,6 +12096,131 @@
           "$ref": "#/components/errors/revisionConflict"
         }
       ],
+      "name": "project.decideCommandApproval",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DecideCommandApproval"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Approve or reject the current repository command fingerprint locally and return the updated Project."
+    },
+    {
+      "name": "project.reloadRepoConfig",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ReloadRepoConfig"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Reload .troupe configuration from the Project's primary Machine."
+    },
+    {
+      "name": "project.attachRepoConfig",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RepoConfigTarget"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Bind an existing .troupe/ to a local Project, retaining its local name and integration branch."
+    },
+    {
+      "name": "project.detachRepoConfig",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RepoConfigTarget"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Keep a local copy of the current Project configuration without modifying .troupe/."
+    },
+    {
+      "name": "project.initRepoConfig",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/InitRepoConfig"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Initialize portable .troupe configuration from a local Project."
+    },
+    {
+      "name": "project.resolveRepoRole",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ResolveRepoRole"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Project"
+        }
+      },
+      "summary": "Resolve a repository Role against the local global Role library."
+    },
+    {
+      "errors": [
+        {
+          "$ref": "#/components/errors/revisionConflict"
+        }
+      ],
       "name": "project.updateIntegrationBranch",
       "paramStructure": "by-name",
       "params": [
@@ -10841,7 +12266,7 @@
           "$ref": "#/components/schemas/ProjectBoardState"
         }
       },
-      "summary": "Update a Manager's Team, creating a Project-owned copy of a shared Team."
+      "summary": "Update the roster of a Manager's Project-owned Team."
     },
     {
       "name": "projectBoard.exportTemplate",
@@ -11105,7 +12530,7 @@
           "$ref": "#/components/schemas/DirectoryListResult"
         }
       },
-      "summary": "List up to 200 visible subdirectories on a Machine, starting at its home directory by default."
+      "summary": "List up to 2000 visible subdirectories on a Machine, starting at its home directory by default. An optional query filters names by case-insensitive substring before the limit is applied."
     },
     {
       "name": "project.createDirectory",
@@ -11199,6 +12624,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/ruleLoosened"
+        },
+        {
+          "$ref": "#/components/errors/revisionConflict"
         }
       ],
       "name": "manager.update",
@@ -11208,7 +12636,7 @@
           "name": "input",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/Update_for_ManagerId_and_ManagerConfig"
+            "$ref": "#/components/schemas/RepoConfigUpdate_for_ManagerId_and_ManagerConfig"
           }
         }
       ],
@@ -11787,6 +13215,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/ruleLoosened"
+        },
+        {
+          "$ref": "#/components/errors/revisionConflict"
         }
       ],
       "name": "team.update",
@@ -11796,7 +13227,7 @@
           "name": "input",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/Update_for_TeamId_and_TeamConfig"
+            "$ref": "#/components/schemas/RepoConfigUpdate_for_TeamId_and_TeamConfig"
           }
         }
       ],
@@ -11826,7 +13257,7 @@
           "type": "null"
         }
       },
-      "summary": "Remove this template. Existing frozen Worktrees keep their copy."
+      "summary": "Remove this Project-owned Team. Existing frozen Worktrees keep their copy."
     },
     {
       "errors": [
@@ -12048,6 +13479,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/nameConflict"
+        },
+        {
+          "$ref": "#/components/errors/duplicateSkillPackSource"
         }
       ],
       "name": "skillPack.create",
@@ -12116,6 +13550,9 @@
       "errors": [
         {
           "$ref": "#/components/errors/nameConflict"
+        },
+        {
+          "$ref": "#/components/errors/duplicateSkillPackSource"
         }
       ],
       "name": "skillPack.update",
@@ -12156,230 +13593,6 @@
         }
       },
       "summary": "Remove this template. Existing frozen Worktrees keep their copy."
-    },
-    {
-      "name": "orgRegistry.create",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/OrgRegistryConfig"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgRegistry"
-        }
-      },
-      "summary": "Create and return the resource."
-    },
-    {
-      "name": "orgRegistry.get",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/ById_for_OrgRegistryId"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgRegistry"
-        }
-      },
-      "summary": "Read one resource by ID."
-    },
-    {
-      "name": "orgRegistry.list",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/Empty"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "items": {
-            "$ref": "#/components/schemas/OrgRegistry"
-          },
-          "type": "array"
-        }
-      },
-      "summary": "List all resources of this kind."
-    },
-    {
-      "name": "orgRegistry.update",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/Update_for_OrgRegistryId_and_OrgRegistryConfig"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgRegistry"
-        }
-      },
-      "summary": "Replace editable fields. Ownership and runtime state are controlled by the control plane."
-    },
-    {
-      "name": "orgRegistry.delete",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/ById_for_OrgRegistryId"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "type": "null"
-        }
-      },
-      "summary": "Remove the organization registry and its local cache. Imported Teams and Roles keep their local copies."
-    },
-    {
-      "name": "orgRegistry.sync",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/ById_for_OrgRegistryId"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgRegistry"
-        }
-      },
-      "summary": "Fetch the tracked branch and record the available commit while retaining the locked templates."
-    },
-    {
-      "name": "orgRegistry.pin",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/PinOrgRegistry"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgRegistry"
-        }
-      },
-      "summary": "Lock a validated organization registry commit and use its templates and documents."
-    },
-    {
-      "errors": [
-        {
-          "$ref": "#/components/errors/ruleLoosened"
-        },
-        {
-          "$ref": "#/components/errors/nameConflict"
-        }
-      ],
-      "name": "orgRegistry.importTeam",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/OrgImportTeam"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgImportResult"
-        }
-      },
-      "summary": "Create a local Team from a locked template with explicit Role, model and Skill bindings."
-    },
-    {
-      "errors": [
-        {
-          "$ref": "#/components/errors/ruleLoosened"
-        }
-      ],
-      "name": "orgRegistry.previewPublish",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/OrgPreviewPublish"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgPublishPreview"
-        }
-      },
-      "summary": "Preview the portable template, file changes, publish findings and hosting tool status."
-    },
-    {
-      "errors": [
-        {
-          "$ref": "#/components/errors/ruleLoosened"
-        },
-        {
-          "$ref": "#/components/errors/publishBlocked"
-        }
-      ],
-      "name": "orgRegistry.publishTeam",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/OrgPublishTeam"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OrgPublishResult"
-        }
-      },
-      "summary": "Validate and push the template on a feature branch for review."
     },
     {
       "name": "machineProfile.create",
@@ -13088,7 +14301,7 @@
           "$ref": "#/components/schemas/ExplorerRoots"
         }
       },
-      "summary": "List the Project and agent git worktree roots available to this Session."
+      "summary": "List the Project, Session and agent git worktree roots available to this Session."
     },
     {
       "name": "explorer.list",
@@ -13148,7 +14361,27 @@
           "$ref": "#/components/schemas/ExplorerFileContent"
         }
       },
-      "summary": "Read a bounded UTF-8 preview of a file relative to a Session root."
+      "summary": "Read a bounded UTF-8 or raster image preview of a file relative to a Session root."
+    },
+    {
+      "name": "explorer.resolvePath",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ExplorerResolvePath"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ExplorerResolvedPath"
+        }
+      },
+      "summary": "Resolve an absolute, file URI or relative path within a Session's Explorer roots or archive."
     },
     {
       "name": "conversation.queueUpdate",
@@ -13269,6 +14502,26 @@
         }
       },
       "summary": "Send text and attachments to the Manager or enqueue them when a reply or queue is pending."
+    },
+    {
+      "name": "conversation.editAndResend",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ConversationEditAndResend"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ConversationEntry"
+        }
+      },
+      "summary": "Rewind the Manager to before a user entry, discard the suffix and queue, and return the replacement entry. Retain only attachments from the original entry."
     },
     {
       "name": "session.resume",
@@ -13751,32 +15004,7 @@
           "type": "string"
         }
       },
-      "summary": "Compose the Role, Team override and Project rules for one member."
-    },
-    {
-      "errors": [
-        {
-          "$ref": "#/components/errors/ruleLoosened"
-        }
-      ],
-      "name": "team.copy",
-      "paramStructure": "by-name",
-      "params": [
-        {
-          "name": "input",
-          "required": true,
-          "schema": {
-            "$ref": "#/components/schemas/CloneTeam"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/Team"
-        }
-      },
-      "summary": "Create a Project-owned copy of a global Team."
+      "summary": "Compose the global Role, Project rules and Project Role rules for one member."
     },
     {
       "name": "machine.install",
@@ -13942,7 +15170,27 @@
           "$ref": "#/components/schemas/SkillPackPreview"
         }
       },
-      "summary": "Fetch a source without saving it and list its Skills with conflicts, so the user can choose before skillPack.create."
+      "summary": "Fetch a source without saving it and list its Skills with conflicts and security audit metadata, so the user can choose before skillPack.create."
+    },
+    {
+      "name": "skillPack.previewUpdate",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/PreviewPackUpdate"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillPackUpdatePreview"
+        }
+      },
+      "summary": "Compare a Skill Pack's pinned commit against a cached target commit without writing or fetching, returning Skill diffs, script and executable changes, impacted Machine Profiles and Teams, and new conflicts."
     },
     {
       "errors": [
@@ -13968,6 +15216,151 @@
         }
       },
       "summary": "Accept a specific revision of a Skill Pack."
+    },
+    {
+      "errors": [
+        {
+          "$ref": "#/components/errors/duplicateSkillPackSource"
+        }
+      ],
+      "name": "skillPack.startImport",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/StartSkillPackImport"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillPackImport"
+        }
+      },
+      "summary": "Start a non-blocking background Skill Pack import and return its in-memory job immediately."
+    },
+    {
+      "name": "skillPack.cancelImport",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/CancelSkillPackImport"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Cancel an in-progress Skill Pack import or dismiss a failed import job."
+    },
+    {
+      "name": "skillPack.checkUpdates",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/CheckPackUpdates"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillPack"
+        }
+      },
+      "summary": "Fetch upstream updates for a single Skill Pack, refresh cached metadata, and return the updated Skill Pack."
+    },
+    {
+      "name": "skills.effective",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/EffectiveSkillsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/EffectiveSkillsResult"
+        }
+      },
+      "summary": "Inspect effective Skills across Troupe Packs, user global directories, optional Project repositories, and built-in guides for a Machine, CLI, and optional Role or Session."
+    },
+    {
+      "name": "skillConflict.inspect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/InspectSkillConflicts"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillConflictInspectResult"
+        }
+      },
+      "summary": "Inspect colliding local CLI Skill directories on an online Machine and compute line-level SKILL.md diffs against pinned Pack revisions."
+    },
+    {
+      "name": "skillConflict.resolve",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ResolveSkillConflicts"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillConflictResolveResult"
+        }
+      },
+      "summary": "Safely resolve Machine Skill conflicts via syncGlobal, troupeOnly, keepLocal, or removeFromProfile with reversible backups and immediate re-sync."
+    },
+    {
+      "name": "skillConflict.restoreBackup",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RestoreSkillConflictBackup"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SkillConflictRestoreResult"
+        }
+      },
+      "summary": "Atomically pre-check and restore a reversible Skill conflict backup on a Machine, clearing conflict overrides and re-syncing."
     },
     {
       "name": "plugin.check",

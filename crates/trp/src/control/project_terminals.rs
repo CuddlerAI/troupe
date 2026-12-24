@@ -26,6 +26,7 @@ pub(super) async fn roots(
                 kind: match entry.kind {
                     ExplorerRootKind::Project => ProjectTerminalRootKind::Project,
                     ExplorerRootKind::Agent => ProjectTerminalRootKind::Worktree,
+                    ExplorerRootKind::Session => return None,
                 },
                 label: entry.label,
                 machine_id: entry.machine_id?,

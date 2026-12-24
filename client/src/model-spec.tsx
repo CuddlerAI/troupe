@@ -93,7 +93,7 @@ export function formatModelOptionText(option: ModelOption): string {
   return [option.machineName, option.model, option.tier, option.flagsText, customProfileName(option)].filter(Boolean).join(" · ");
 }
 
-function customProfileName(option: ModelOption): string | null {
+export function customProfileName(option: ModelOption): string | null {
   const name = option.profileName?.trim();
   if (!name) return null;
   const { machineName, model, fullModel, tier, cli, flags } = option;

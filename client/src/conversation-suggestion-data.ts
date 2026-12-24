@@ -45,10 +45,16 @@ export function localConversationSuggestions(snapshot: Snapshot, session: Sessio
   const allSkills = !machine && !!machineId && machineId === controlMachineId;
   const skills = new Map<string, SkillSuggestion>();
   for (const pack of snapshot.skillPacks) {
+    const packName = pack.config.name.trim();
     const selected = new Set(profile?.config.skills.filter(item => item.packId === pack.id).map(item => item.skill));
     for (const skill of pack.skills) {
       if (skill.enabled && skill.conflict == null && (allSkills || selected.has(skill.name))) {
-        skills.set(skill.name, { name: skill.name, description: "", source: "pack" });
+        skills.set(skill.name, {
+          name: skill.name,
+          description: "",
+          source: "pack",
+          ...(packName ? { packName } : {}),
+        });
       }
     }
   }
@@ -57,17 +63,36 @@ export function localConversationSuggestions(snapshot: Snapshot, session: Sessio
 
 function mergeSuggestions(local: ConversationSuggestions, remote: ConversationSuggestions): ConversationSuggestions {
   const commands = new Map(remote.commands.map(command => [command.name, command]));
+  const localPackNames = new Map<string, string>();
+  const remotePackNames = new Map<string, string>();
   const byName = new Map<string, SkillSuggestion[]>();
-  for (const skill of [...remote.skills, ...local.skills.filter(skill => skill.source === "pack")]) {
+  const addSkill = (skill: SkillSuggestion, packNames: Map<string, string>) => {
+    if (skill.source === "pack") {
+      const packName = skill.packName?.trim();
+      if (packName && !packNames.has(skill.name)) packNames.set(skill.name, packName);
+    }
     const matches = byName.get(skill.name);
     if (matches) matches.push(skill);
     else byName.set(skill.name, [skill]);
+  };
+  for (const skill of remote.skills) addSkill(skill, remotePackNames);
+  for (const skill of local.skills) {
+    if (skill.source === "pack") addSkill(skill, localPackNames);
   }
   const precedence = { project: 3, pack: 2, user: 1 };
   const skills = [...byName.values()].map(matches => {
     matches.sort((a, b) => precedence[b.source] - precedence[a.source] || a.description.localeCompare(b.description));
     const description = matches.find(skill => skill.description.trim())?.description ?? "";
-    return { ...matches[0], description };
+    const best = matches[0];
+    const packName = best.source === "pack"
+      ? (localPackNames.get(best.name) ?? remotePackNames.get(best.name))
+      : undefined;
+    return {
+      name: best.name,
+      description,
+      source: best.source,
+      ...(packName ? { packName } : {}),
+    };
   });
   return { cli: remote.cli ?? local.cli, commands: [...commands.values()], skills };
 }

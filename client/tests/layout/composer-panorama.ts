@@ -217,7 +217,7 @@ async function switchMenuToUsage(page: Page, menu: Locator, usage: Locator, deta
   }
 }
 
-async function checkUsageLayout(page: Page, usage: Locator, details: Locator, catchUp: Locator) {
+async function checkUsageLayout(page: Page, usage: Locator, details: Locator, neutralTarget: Locator) {
   const stage = page.locator(".stage-pane").filter({ has: usage });
   const selectors = [".composer-box", "[data-manager-input]", ".conversation-scroll"];
   const measure = async () => {
@@ -228,7 +228,7 @@ async function checkUsageLayout(page: Page, usage: Locator, details: Locator, ca
     }));
   };
   assert.equal(await page.getByRole("listbox").count(), 0);
-  await catchUp.hover();
+  await neutralTarget.hover();
   await details.waitFor({ state: "hidden" });
   let before = await measure();
   const maxShift = { hover: 0, click: 0 };
@@ -236,7 +236,7 @@ async function checkUsageLayout(page: Page, usage: Locator, details: Locator, ca
     for (const open of [true, false]) {
       if (action === "click") await usage.click();
       else if (open) await usage.hover();
-      else await catchUp.hover();
+      else await neutralTarget.hover();
       await details.waitFor({ state: open ? "visible" : "hidden" });
       const current = await measure();
       current.forEach(({ selector, y, height }, i) => {
@@ -246,7 +246,7 @@ async function checkUsageLayout(page: Page, usage: Locator, details: Locator, ca
       });
       before = current;
       if (action === "click" && open) {
-        await catchUp.hover();
+        await neutralTarget.hover();
         assert.ok(await details.isVisible(), "Keep explicitly opened details pinned when the pointer leaves.");
       }
     }
@@ -279,17 +279,18 @@ export async function checkComposerPanorama(page: Page, size: string, out: strin
   for (const [message, text] of [[source, sourceText], [reply, replyText], [report, "All release artifacts are signed."]] as const) {
     await message.hover();
     const copy = message.getByRole("button", { name: "Copy", exact: true });
-    const respond = message.getByRole("button", { name: "Reply", exact: true });
+    assert.equal(await message.getByRole("button", { name: /^(Reply|Edit message)$/ }).count(), 0);
     await copy.focus();
     await checkVisible(copy);
-    await checkVisible(respond);
+    await checkVisible(message.locator(".message-actions time"));
+    const beforeCopy = await copy.boundingBox();
     await copy.click();
-    await message.getByRole("button", { name: "Copied", exact: true }).waitFor();
+    const copied = message.getByRole("button", { name: "Copied", exact: true });
+    await copied.waitFor();
+    assert.deepEqual(await copied.boundingBox(), beforeCopy, "Keep the Copy icon stationary during feedback");
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), text);
-    await respond.click();
     assert.equal(await input.inputValue(), "Keep my draft");
-    assert.ok(await input.evaluate(el => document.activeElement === el));
-    await quote.getByRole("button", { name: "Remove quote" }).click();
+    assert.equal(await quote.count(), 0);
   }
   await checkMultilineQuote(page, input, quote, size, shot);
   await checkSelectionEdges(page, source, reply, quote);
@@ -339,9 +340,9 @@ export async function checkComposerPanorama(page: Page, size: string, out: strin
   await switchMenuToUsage(page, page.getByRole("listbox", { name: "Manager model" }), usage, details);
   const draftText = "Review the release checklist";
   await input.fill(draftText);
-  const catchUp = page.getByRole("region", { name: "Since you were away" });
-  await checkVisible(catchUp);
-  const maxShift = await checkUsageLayout(page, usage, details, catchUp);
+  const topbar = page.locator(".main .topbar");
+  await checkVisible(topbar);
+  const maxShift = await checkUsageLayout(page, usage, details, topbar);
   await input.click();
   assert.ok(await input.evaluate(el => el === document.activeElement), "Focus the draft after closing Context usage.");
   await quote.getByRole("button", { name: "Go to quoted message" }).click();
@@ -362,14 +363,13 @@ export async function checkComposerPanorama(page: Page, size: string, out: strin
   const compact = details.getByRole("button", { name: "Compact context" });
   await checkVisible(compact);
   const timeline = (await flow.boundingBox())!;
-  for (const name of ["Copy", "Reply"]) {
-    const action = reply.getByRole("button", { name, exact: true });
+  for (const action of [reply.getByRole("button", { name: "Copy", exact: true }), reply.locator(".message-actions time")]) {
     await checkVisible(action);
     const rect = (await action.boundingBox())!;
     assert.ok(rect.y >= timeline.y - 1 && rect.y + rect.height <= timeline.y + timeline.height + 1,
-      "Keep the selected message's " + name + " button fully inside the conversation.");
+      "Keep the selected message toolbar fully inside the conversation.");
   }
-  for (const target of [catchUp, float, details.getByText("Context usage", { exact: true }), historyQuote, jump, quota, queue, foot, usage,
+  for (const target of [topbar, float, details.getByText("Context usage", { exact: true }), historyQuote, jump, quota, queue, foot, usage,
     ...await quota.getByRole("button").all(), button("Resume"), button("Manager model"), button("Queue message")]) {
     await checkVisible(target);
   }

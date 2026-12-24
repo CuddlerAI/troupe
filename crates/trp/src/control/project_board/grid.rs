@@ -89,26 +89,26 @@ fn resolve_title<'a>(board: &'a BoardFile, id: &str, default_title: &'a str) -> 
 }
 
 pub(super) fn widgets(board: &BoardFile, project: &Project) -> Result<Vec<BoardWidget>, Fault> {
+    let mut widgets = known_widgets(board)?;
+    widgets.retain(|widget| board.widget_active(project, &widget.id));
+    Ok(widgets)
+}
+
+pub(super) fn known_widgets(board: &BoardFile) -> Result<Vec<BoardWidget>, Fault> {
     use WidgetMode::{Bar, Heatmap, Kpi, Line, Table};
-    let mut definitions = vec![
+    let definitions = [
         (HEATMAP, "Module heatmap", vec![Heatmap, Table]),
         (LOCALITY, "Change locality", vec![Line, Bar, Kpi, Table]),
         (CHURN, "Top 10 churn files", vec![Table, Bar]),
+        (CI, "CI health", vec![Kpi, Line, Bar, Table]),
+        (
+            FIRST_PASS,
+            "PR first-pass rate",
+            vec![Line, Bar, Kpi, Table],
+        ),
+        (CADENCE, "PR merge cadence", vec![Kpi, Bar, Line, Table]),
+        (ISSUES, "Open issues", vec![Kpi]),
     ];
-    if super::hosted(project) {
-        definitions.extend([
-            (CI, "CI health", vec![Kpi, Line, Bar, Table]),
-            (
-                FIRST_PASS,
-                "PR first-pass rate",
-                vec![Line, Bar, Kpi, Table],
-            ),
-            (CADENCE, "PR merge cadence", vec![Kpi, Bar, Line, Table]),
-        ]);
-        if super::include_issues(project) {
-            definitions.push((ISSUES, "Open issues", vec![Kpi]));
-        }
-    }
     let mut widgets = Vec::new();
     for (id, title, modes) in definitions {
         widgets.push(BoardWidget {
@@ -118,9 +118,6 @@ pub(super) fn widgets(board: &BoardFile, project: &Project) -> Result<Vec<BoardW
         });
     }
     for builtin in &OPTIONAL_BUILTINS {
-        if !board.detected_builtins.contains(builtin.id) {
-            continue;
-        }
         widgets.push(BoardWidget {
             id: builtin.id.to_owned(),
             title: resolve_title(board, builtin.id, builtin.title),

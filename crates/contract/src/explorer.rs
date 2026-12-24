@@ -16,6 +16,7 @@ pub struct ExplorerSession {
 pub enum ExplorerRootKind {
     Project,
     Agent,
+    Session,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -127,4 +128,59 @@ pub struct ExplorerFileContent {
     pub binary: bool,
     pub truncated: bool,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExplorerResolvePath {
+    pub session_id: SessionId,
+    pub target: String,
+    pub base_root_id: Option<String>,
+    pub base_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ExplorerResolvedPath {
+    #[serde(rename_all = "camelCase")]
+    File {
+        root_id: String,
+        path: String,
+        display_path: String,
+        machine_id: Option<MachineId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Directory {
+        root_id: String,
+        path: String,
+        display_path: String,
+        machine_id: Option<MachineId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ArchiveFile {
+        file_id: String,
+        path: String,
+        size_bytes: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ArchivedUnavailable { path: String, reason: String },
+    #[serde(rename_all = "camelCase")]
+    Offline {
+        root_id: String,
+        path: String,
+        display_path: String,
+        machine_id: Option<MachineId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Missing {
+        root_id: Option<String>,
+        path: String,
+        display_path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OutsideRoots { path: String },
 }

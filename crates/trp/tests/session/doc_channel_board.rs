@@ -236,12 +236,18 @@ fn remote_manager_controls_its_project_and_widget_layout_in_a_draft() -> Result<
     let project = cli.json(&["project", "get"], None)?;
     assert_eq!(project["project"]["id"], manager["projectId"]);
     assert_eq!(project["managerId"], manager["id"]);
+    let team_id = &manager["config"]["defaultTeamId"];
+    let initial_team = project["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|team| team["id"] == *team_id)
+        .unwrap();
     assert!(
-        project["teams"]
+        !initial_team["config"]["roles"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|t| t["id"] == manager["config"]["defaultTeamId"])
+            .is_empty()
     );
     assert!(
         project["roles"]
@@ -308,20 +314,10 @@ fn remote_manager_controls_its_project_and_widget_layout_in_a_draft() -> Result<
         None,
     )?;
     let edited = call(&mut client, "manager.get", json!({"id":manager["id"]}));
-    assert_ne!(
-        edited["config"]["defaultTeamId"],
-        manager["config"]["defaultTeamId"]
-    );
-    assert!(
-        !call(
-            &mut client,
-            "team.get",
-            json!({"id":manager["config"]["defaultTeamId"]})
-        )["config"]["roles"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(edited["config"]["defaultTeamId"], *team_id);
+    let team = call(&mut client, "team.get", json!({"id":team_id}));
+    assert_eq!(team["projectId"], manager["projectId"]);
+    assert_eq!(team["config"]["roles"], json!([]));
     assert!(
         cli.error(
             &["widget", "delete", builtin, "--expected-revision", "2"],

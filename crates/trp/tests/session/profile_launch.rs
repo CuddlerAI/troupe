@@ -80,7 +80,7 @@ fn remote_skill_launch(case: SkillLaunchCase) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Reviewers","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"Reviewers","roles":[
             {"roleId":"role:reviewer","count":1,"cliOrder":[profile["id"]],"overrides":"",
              "skills":[{"packId":pack["id"],"skill":"review"}]}
         ]}}),
@@ -191,7 +191,7 @@ fn bound_profiles_launch_manager_writers_qa_and_readers_on_the_worker() -> Resul
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Mixed","roles":roles}}),
+        json!({"projectId":project_manager["projectId"],"config":{"name":"Mixed","roles":roles}}),
     );
     let manager = skills_manager(&mut c, &project_manager, &remote, &team);
     let session = c.call(
@@ -312,16 +312,21 @@ fn a_second_codex_pin_warns_and_keeps_the_running_workers_skill() -> Result<()> 
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Reviewers","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Reviewers","roles":[{
             "roleId":"role:reviewer","count":1,"cliOrder":manager["config"]["cliOrder"],
             "overrides":"","skills":[{"packId":pack["id"],"skill":"review"}]
         }]}}),
     );
-    start_session(&mut c, &worker, &manager, &team, "first")?;
+    let first_dir = start_session(&mut c, &worker, &manager, &team, "first")?;
     launched_panes(&mut c, 1);
-    let link = worker.root().join(".agents/skills/troupe-review/SKILL.md");
-    let content = fs::read_to_string(&link)?;
+    assert!(fs::symlink_metadata(worker.root().join(".agents/skills/troupe-review")).is_err());
+    let copy = worker
+        .root()
+        .join(".local/share/troupe/skills/review/SKILL.md");
+    let mounted = first_dir.join("panes/reviewer/troupe/.agents/skills/review/SKILL.md");
+    let content = fs::read_to_string(&copy)?;
     assert!(content.contains("first"));
+    assert_eq!(fs::read_to_string(&mounted)?, content);
     skill_source(control_core.root(), &["review"], "second")?;
     let updated = wait_for(
         || call(&mut c, "skillPack.get", json!({"id":pack["id"]})),
@@ -337,7 +342,8 @@ fn a_second_codex_pin_warns_and_keeps_the_running_workers_skill() -> Result<()> 
     );
     let dir = start_session(&mut c, &worker, &manager, &team, "second")?;
     launched_panes(&mut c, 2);
-    assert_eq!(fs::read_to_string(link)?, content);
+    assert_eq!(fs::read_to_string(copy)?, content);
+    assert_eq!(fs::read_to_string(mounted)?, content);
     let session = format!("session:{}", dir.file_name().unwrap().to_str().unwrap());
     let notes = skill_notices(&mut c, &session);
     assert!(
@@ -818,7 +824,7 @@ fn role_handoff_to_worker(target_cli: &str, sign_in: bool, manual_move: bool) ->
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Two machines","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"Two machines","roles":[
             {"roleId":"role:reviewer","count":1,"cliOrder":[first["id"],second["id"]],"overrides":"","skills":[]}
         ]}}),
     );
@@ -1145,7 +1151,7 @@ fn two_role_crashes_handoff_uncommitted_work_to_the_next_machine() -> Result<()>
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[{
             "roleId":"role:rd","count":1,"cliOrder":[profiles[0]["id"], profiles[1]["id"]],
             "overrides":"","skills":[]
         }]}}),
@@ -1264,7 +1270,7 @@ fn blocked_writer_fallback(block: WriterBlock) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[{
             "roleId":"role:rd","count":1,"cliOrder":profiles,"overrides":"","skills":[]
         }]}}),
     );
@@ -1436,7 +1442,7 @@ fn paused_writer_selection(selection: PausedWriterSelection) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Writers","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Writers","roles":[{
             "roleId":"role:rd","count":1,"cliOrder":order,"overrides":"","skills":[]
         }]}}),
     );

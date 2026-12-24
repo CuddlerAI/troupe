@@ -95,11 +95,6 @@ fn project_home_board_collects_only_on_primary_machine_even_when_manager_runs_el
         "cliProfile.create",
         json!({"name":"codex","cli":"codex","model":"fixture","flags":[],"machineId":manager_machine}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -114,6 +109,11 @@ fn project_home_board_collects_only_on_primary_machine_even_when_manager_runs_el
                 {"machineId": manager_machine, "path": manager_repo}
             ]
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let project_id = project["id"].as_str().unwrap();
     let manager = call(
@@ -203,11 +203,6 @@ fn readonly_pr_probe_prefers_manager_machine_and_falls_back_to_primary_or_online
         "cliProfile.create",
         json!({"name":"codex","cli":"codex","model":"fixture","flags":[],"machineId":manager_machine}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -221,6 +216,11 @@ fn readonly_pr_probe_prefers_manager_machine_and_falls_back_to_primary_or_online
                 {"machineId": manager_machine, "path": manager_repo}
             ]
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"t","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let project_id = project["id"].as_str().unwrap();
     let manager = call(

@@ -332,6 +332,32 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE pane_launches ADD COLUMN hook_cli TEXT;
      ALTER TABLE pane_launches ADD COLUMN hook_flags TEXT;
      ALTER TABLE manager_clis ADD COLUMN flags TEXT NOT NULL DEFAULT '[]';",
+    "CREATE TABLE conversation_rewind_points(
+         session TEXT NOT NULL, entry_id TEXT NOT NULL, cli TEXT NOT NULL,
+         cli_session_id TEXT, transcript_path TEXT, codex_turn_id TEXT,
+         claude_prev_uuid TEXT, claude_user_uuid TEXT, PRIMARY KEY(session,entry_id));
+     ALTER TABLE transcript_cursors ADD COLUMN cli_session_id TEXT;",
+    "ALTER TABLE manager_clis ADD COLUMN rewind_resume_id TEXT;",
+    "DROP TABLE IF EXISTS org_registry_revisions;
+     DROP TABLE IF EXISTS org_registry_updates;
+     DELETE FROM config_index WHERE resource='orgRegistry';
+     DELETE FROM events WHERE json_valid(event) AND json_extract(event,'$.kind')='domainChanged'
+         AND (json_extract(event,'$.change.entity.resource')='orgRegistry'
+           OR json_extract(event,'$.change.key.resource')='orgRegistry');",
+    "CREATE TABLE project_command_approvals (
+         project_id TEXT NOT NULL,
+         kind TEXT NOT NULL CHECK(kind IN ('prepare', 'cleanup')),
+         command_sha256 TEXT NOT NULL,
+         command_preview TEXT NOT NULL,
+         status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
+         updated_at INTEGER NOT NULL,
+         PRIMARY KEY (project_id, kind)
+     );",
+    "CREATE TABLE skill_conflict_overrides(
+         machine TEXT NOT NULL,
+         skill TEXT NOT NULL,
+         mode TEXT NOT NULL CHECK(mode IN ('keep_local','sync_global')),
+         PRIMARY KEY(machine,skill));",
 ];
 const PANE_HOOK_SOURCES: &str = "ALTER TABLE pane_launches ADD COLUMN hook_machine TEXT;
      ALTER TABLE pane_launches ADD COLUMN hook_profile INTEGER;
@@ -371,7 +397,11 @@ fn parse_raw<T: serde::de::DeserializeOwned>(rows: Vec<String>) -> Result<Vec<T>
 }
 
 impl RawResume {
-    pub fn serialize(self, catalog: Option<crate::config::Catalog>) -> Result<Vec<u8>> {
+    pub fn serialize(
+        self,
+        catalog: Option<crate::config::Catalog>,
+        skill_pack_imports: Vec<troupe_contract::domain::SkillPackImport>,
+    ) -> Result<Vec<u8>> {
         let data = match self {
             RawResume::Delta {
                 latest,
@@ -412,6 +442,8 @@ impl RawResume {
                     project_terminals: parse_raw(project_terminals)?,
                     archives: parse_raw(archives)?,
                     unrecognized_terminals: parse_raw(unrecognized_terminals)?,
+                    built_in_guides: crate::guide::snapshot_guides(),
+                    skill_pack_imports,
                     ..Snapshot::default()
                 };
                 if let Some(catalog) = catalog {
@@ -811,6 +843,11 @@ pub fn forget_other_local(db: &Connection, key: &str) -> Result<()> {
              SELECT id FROM ssh_machines UNION ALL SELECT json_extract(machine,'$.id') FROM desktops)",
         [key],
     )?;
+    db.execute(
+        "DELETE FROM skill_conflict_overrides WHERE machine<>?1 AND machine NOT IN (
+             SELECT id FROM ssh_machines UNION ALL SELECT json_extract(machine,'$.id') FROM desktops)",
+        [key],
+    )?;
     Ok(())
 }
 
@@ -1055,6 +1092,7 @@ impl Store {
                     "project_widget_snapshots",
                     "project_pr_cache",
                     "project_collector_approvals",
+                    "project_command_approvals",
                 ] {
                     tx.execute(&format!("DELETE FROM {table} WHERE project_id=?1"), [&id])?;
                 }
@@ -1914,6 +1952,71 @@ mod tests {
             "INSERT INTO project_closed(project_id,closed_at) VALUES('project:old',unixepoch())",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_adds_inactive_rewind_marker_to_existing_managers() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("ALTER TABLE manager_clis ADD COLUMN rewind_resume_id"))
+            .context("Missing rewind resume marker migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.execute(
+            "INSERT INTO manager_clis(session,cli) VALUES('s','claude')",
+            [],
+        )?;
+        migrate(&mut db, before as i64)?;
+        assert!(db.query_row(
+            "SELECT rewind_resume_id IS NULL FROM manager_clis WHERE session='s'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            VERSION
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_adds_conversation_rewind_points_without_guessing_old_coordinates() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE TABLE conversation_rewind_points"))
+            .context("Missing conversation rewind migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.execute(
+            "INSERT INTO conversation_entries(session,entry) VALUES('s','old')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO transcript_cursors(session,path,offset) VALUES('s','file',42)",
+            [],
+        )?;
+        migrate(&mut db, before as i64)?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            VERSION
+        );
+        assert_eq!(db.query_row("SELECT entry,offset,cli_session_id FROM conversation_entries JOIN transcript_cursors USING(session)", [],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?)))?, ("old".into(),42,None));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM conversation_rewind_points", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+        db.execute(
+            "INSERT INTO conversation_rewind_points(session,entry_id,cli) VALUES('s','e','agy')",
+            [],
+        )?;
+        assert_eq!(db.execute("INSERT OR IGNORE INTO conversation_rewind_points(session,entry_id,cli) VALUES('s','e','codex')", [])?,0);
         Ok(())
     }
 
@@ -3735,36 +3838,129 @@ mod tests {
     }
 
     #[test]
-    fn org_registry_cache_migration_preserves_prior_configuration() -> Result<()> {
+    fn project_command_approvals_migration_preserves_project_session_and_board() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let before = MIGRATIONS
             .iter()
-            .position(|sql| sql.contains("CREATE TABLE org_registry_revisions"))
-            .context("org_registry_revisions migration missing")?;
+            .position(|sql| sql.contains("CREATE TABLE project_command_approvals"))
+            .context("Missing project command approval migration")?;
         {
+            let db = Connection::open(dir.path().join("state.sqlite3"))?;
+            for sql in &MIGRATIONS[..before] {
+                db.execute_batch(sql)?;
+            }
+            db.pragma_update(None, "user_version", before)?;
+            db.execute_batch(r#"
+                INSERT INTO config_index VALUES('project:p','project','saved');
+                INSERT INTO runtime_entities VALUES('session:s','session','{"id":"session:s","teamId":"team:t","phase":"draft"}');
+                INSERT INTO project_board_undo VALUES('project:p',1,'{"change":"Layout"}');
+                INSERT INTO board_items VALUES('session:s','item',1,'Task','done',1,'[]','{}','then','now');
+                INSERT INTO project_collector_approvals(project_id,widget_id,spec_sha256,status,command_preview)
+                    VALUES('project:p','clock','hash','Approved','date');
+            "#)?;
+        }
+        let store = Store::open(dir.path())?;
+        let db = &store.db;
+        assert_eq!(version(db)?, VERSION);
+        for (query, expected) in [
+            (
+                "SELECT fingerprint FROM config_index WHERE id='project:p'",
+                "saved",
+            ),
+            (
+                "SELECT value FROM runtime_entities WHERE id='session:s'",
+                r#"{"id":"session:s","teamId":"team:t","phase":"draft"}"#,
+            ),
+            (
+                "SELECT snapshot FROM project_board_undo WHERE project_id='project:p'",
+                r#"{"change":"Layout"}"#,
+            ),
+            ("SELECT title FROM board_items", "Task"),
+            (
+                "SELECT status FROM project_collector_approvals WHERE widget_id='clock'",
+                "Approved",
+            ),
+        ] {
+            assert_eq!(
+                db.query_row(query, [], |row| row.get::<_, String>(0))?,
+                expected
+            );
+        }
+        let insert = |kind: &str, status: &str| {
+            db.execute(
+            "INSERT INTO project_command_approvals(project_id,kind,command_sha256,command_preview,status,updated_at)
+                 VALUES('project:p',?1,'hash','echo ok',?2,1)",
+            [kind, status],
+        )
+        };
+        insert("prepare", "pending")?;
+        assert!(insert("cleanup", "unknown").is_err());
+        insert("cleanup", "approved")?;
+        assert!(insert("prepare", "rejected").is_err());
+        assert!(insert("other", "pending").is_err());
+        assert_eq!(
+            db.execute("UPDATE project_command_approvals SET status='rejected'", [])?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn removing_registry_cache_preserves_project_session_and_board() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("DROP TABLE IF EXISTS org_registry_revisions"))
+            .context("registry cleanup migration missing")?;
+        let rows = |db: &Connection| -> Result<Vec<String>> {
+            let mut query = db.prepare(
+                "SELECT fingerprint FROM config_index WHERE resource='project'
+                 UNION ALL SELECT value FROM runtime_entities WHERE kind='session'
+                 UNION ALL SELECT snapshot FROM project_board_undo
+                 UNION ALL SELECT title FROM board_items
+                 UNION ALL SELECT event FROM events ORDER BY 1",
+            )?;
+            Ok(query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let prior = {
             let mut db = Connection::open(dir.path().join("state.sqlite3"))?;
             let tx = db.transaction()?;
             for sql in &MIGRATIONS[..before] {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", before)?;
-            tx.execute("INSERT INTO config_index(id,resource,fingerprint) VALUES('role:existing','role','saved')", [])?;
+            tx.execute_batch(r#"
+                INSERT INTO config_index VALUES('project:p','project','saved'),('org-registry:r','orgRegistry','old');
+                INSERT INTO runtime_entities VALUES('session:s','session','{"id":"session:s","teamId":"team:t","phase":"draft"}');
+                INSERT INTO project_board_undo VALUES('project:p',1,'{"change":"Layout"}');
+                INSERT INTO board_items VALUES('session:s','item',1,'Task','done',1,'[]','{}','then','now');
+                INSERT INTO events(event,created) VALUES('{"kind":"boardChanged"}',unixepoch());
+            "#)?;
+            let prior = rows(&tx)?;
+            tx.execute_batch(r#"
+                INSERT INTO org_registry_revisions VALUES('org-registry:r','v1','old');
+                INSERT INTO org_registry_updates VALUES('org-registry:r','v1','today',NULL);
+                INSERT INTO events(event,created) VALUES
+                  ('{"kind":"domainChanged","change":{"operation":"upsert","entity":{"resource":"orgRegistry"}}}',unixepoch()),
+                  ('{"kind":"domainChanged","change":{"operation":"delete","key":{"resource":"orgRegistry"}}}',unixepoch());
+            "#)?;
             tx.commit()?;
-        }
+            prior
+        };
         let store = Store::open(dir.path())?;
         assert_eq!(version(&store.db)?, VERSION);
-        assert_eq!(
-            store.db.query_row(
-                "SELECT fingerprint FROM config_index WHERE id='role:existing'",
-                [],
-                |row| row.get::<_, String>(0)
-            )?,
-            "saved"
-        );
-        store.db.execute("INSERT INTO org_registry_revisions(registry,revision,snapshot) VALUES('org-registry:a','v1','old'),('org-registry:a','v2','new')", [])?;
-        store.db.execute("INSERT INTO org_registry_updates(registry,available_commit,last_synced_at,sync_error) VALUES('org-registry:a','v2','today',NULL)", [])?;
-        let (old, latest) = store.db.query_row("SELECT r.snapshot,u.available_commit FROM org_registry_revisions r JOIN org_registry_updates u USING(registry) WHERE r.registry='org-registry:a' AND r.revision='v1'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        assert_eq!((old.as_str(), latest.as_str()), ("old", "v2"));
+        assert_eq!(rows(&store.db)?, prior);
+        for query in [
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('org_registry_updates','org_registry_revisions')",
+            "SELECT count(*) FROM config_index WHERE resource='orgRegistry'",
+        ] {
+            assert_eq!(
+                store.db.query_row(query, [], |row| row.get::<_, i64>(0))?,
+                0
+            );
+        }
         Ok(())
     }
 
@@ -4092,6 +4288,49 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(new_manager, "[\"-p\",\"custom\"]");
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_adds_skill_conflict_overrides_and_preserves_installs() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE TABLE skill_conflict_overrides"))
+            .context("missing skill_conflict_overrides migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.execute(
+            "INSERT INTO skill_installs(machine,skill,revision,claude,codex,agy) VALUES('machine:worker','implement','rev1',1,1,0)",
+            [],
+        )?;
+        migrate(&mut db, before as i64)?;
+        let existing: (String, i64, i64, i64) = db.query_row(
+            "SELECT revision,claude,codex,agy FROM skill_installs WHERE machine='machine:worker' AND skill='implement'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(existing, ("rev1".into(), 1, 1, 0));
+        db.execute(
+            "INSERT INTO skill_conflict_overrides(machine,skill,mode) VALUES('machine:worker','implement','keep_local')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO skill_conflict_overrides(machine,skill,mode) VALUES('machine:worker','deploy','sync_global')",
+            [],
+        )?;
+        let invalid = db.execute(
+            "INSERT INTO skill_conflict_overrides(machine,skill,mode) VALUES('machine:worker','bad','unknown')",
+            [],
+        );
+        assert!(invalid.is_err());
+        let mode: String = db.query_row(
+            "SELECT mode FROM skill_conflict_overrides WHERE machine='machine:worker' AND skill='implement'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(mode, "keep_local");
         Ok(())
     }
 }

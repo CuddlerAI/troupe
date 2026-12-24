@@ -384,11 +384,6 @@ subprocess.run(["trp", "report", "Handoff-ready", "--file", str(path)], check=Tr
         "cliProfile.create",
         json!({"name":"agy-role","cli":"agy","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"], agy_role["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -403,6 +398,11 @@ subprocess.run(["trp", "report", "Handoff-ready", "--file", str(path)], check=Tr
             "worktreeRoot": local.root().join("worktrees"),
             "hostingUrl": "https://github.com/team/project.git"
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"], agy_role["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let checked = call(&mut c, "project.checkHosting", json!({"id": project["id"]}));
     assert_eq!(checked["hostingAccess"], "ready", "{checked}");
@@ -762,11 +762,6 @@ out = subprocess.run(["trp", "report", "done offline", "--file", str(conclusion)
         "cliProfile.create",
         json!({"name":"agy-role","cli":"agy","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"], agy_role["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -780,6 +775,11 @@ out = subprocess.run(["trp", "report", "done offline", "--file", str(conclusion)
             "integrationBranch": "integration",
             "worktreeRoot": worker_b.root().join("worktrees")
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"], agy_role["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let manager = call(
         &mut c,
@@ -1116,11 +1116,6 @@ out = subprocess.run(["trp", "report", "while offline", "--file", str(conclusion
         "cliProfile.create",
         json!({"name":"claude","cli":"claude","model":"fixture","flags":[]}),
     );
-    let team = call(
-        &mut c,
-        "team.create",
-        json!({"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":1,"overrides":"","skills":[]}]}}),
-    );
     let project = call(
         &mut c,
         "project.create",
@@ -1134,6 +1129,11 @@ out = subprocess.run(["trp", "report", "while offline", "--file", str(conclusion
             "integrationBranch": "integration",
             "worktreeRoot": local.root().join("worktrees")
         }),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"cross","roles":[{"roleId":"role:rd","cliOrder":[claude["id"]],"count":1,"overrides":"","skills":[]}]}}),
     );
     let manager = call(
         &mut c,

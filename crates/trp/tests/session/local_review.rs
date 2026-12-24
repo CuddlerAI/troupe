@@ -51,7 +51,7 @@ fn manager_dispatches_a_local_rd_commit_to_a_reviewer_on_another_machine() -> Re
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Review local change","roles":roles}}),
+        json!({"projectId":manager["projectId"],"config":{"name":"Review local change","roles":roles}}),
     );
     let db = rusqlite::Connection::open(primary.root().join("data/state.sqlite3"))?;
     let away_id = core_id(&away);

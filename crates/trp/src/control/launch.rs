@@ -25,7 +25,7 @@ struct Files {
     manager: bool,
 }
 
-pub(super) async fn write(
+pub(in crate::control) async fn write(
     peer: &mut Peer,
     on: Option<&str>,
     path: &Path,
@@ -46,7 +46,12 @@ pub(super) async fn file_exists(peer: &mut Peer, on: Option<&str>, path: &Path) 
     Ok(result["code"] == 0)
 }
 
-async fn prepare_cli(peer: &mut Peer, on: Option<&str>, cwd: &Path, argv: Value) -> Result<Value> {
+pub(super) async fn prepare_cli(
+    peer: &mut Peer,
+    on: Option<&str>,
+    cwd: &Path,
+    argv: Value,
+) -> Result<Value> {
     let result = peer
         .call("machine.exec", json!({"on":on, "cwd":cwd, "argv":argv}))
         .await?;
@@ -168,6 +173,150 @@ async fn invocation(
     Ok(json!(args))
 }
 
+pub(in crate::control) const CODEX_SKILLS_INDEX_BUDGET: usize = 12_000;
+const CODEX_SKILL_DESCRIPTION_LIMIT: usize = 1_024;
+
+pub(in crate::control) struct CodexIndexBuild {
+    pub budget_chars: usize,
+    pub used_chars: usize,
+    pub auto_count: usize,
+    pub manual_count: usize,
+    pub truncated_count: usize,
+    pub preview_text: String,
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_none() {
+        return prefix;
+    }
+    let keep = limit.saturating_sub(3);
+    let mut clipped: String = text.chars().take(keep).collect();
+    clipped.push_str("...");
+    clipped
+}
+
+fn codex_skills_truncation_footer(omitted: usize, skills_dir: &Path) -> String {
+    let noun = if omitted == 1 { "Skill" } else { "Skills" };
+    format!(
+        "... and {omitted} more assigned {noun} not listed due to the 12,000-character budget. Inspect {} for all assigned Skills.",
+        skills_dir.display()
+    )
+}
+
+pub(in crate::control) fn build_codex_skills_index(
+    skills: &[skills::MountedSkill],
+    skills_dir: &Path,
+) -> Option<CodexIndexBuild> {
+    if skills.is_empty() {
+        return None;
+    }
+    let mut auto: Vec<&skills::MountedSkill> =
+        skills.iter().filter(|skill| !skill.manual_only).collect();
+    let mut manual: Vec<&skills::MountedSkill> =
+        skills.iter().filter(|skill| skill.manual_only).collect();
+    auto.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    manual.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    let total = auto.len() + manual.len();
+    let mut out = String::from(
+        "## Assigned Troupe Skills\n\nWhen a task matches an assigned Skill, read its SKILL.md first and follow its workflow.",
+    );
+    let mut out_chars = out.chars().count();
+    let mut listed = 0usize;
+    let mut listed_auto = 0usize;
+    let mut listed_manual = 0usize;
+    let mut manual_started = false;
+    for (index, skill) in auto.into_iter().chain(manual).enumerate() {
+        let prefix = if !skill.manual_only {
+            if listed == 0 { "\n\n" } else { "\n" }
+        } else if !manual_started {
+            "\n\nManual-only Skills (use only when explicitly requested):\n"
+        } else {
+            "\n"
+        };
+        let line = if skill.manual_only {
+            format!("- {} -> {}", skill.name, skill.path.display())
+        } else {
+            let description = truncate_chars(
+                &single_line(&skill.description),
+                CODEX_SKILL_DESCRIPTION_LIMIT,
+            );
+            if description.is_empty() {
+                format!("- {} -> {}", skill.name, skill.path.display())
+            } else {
+                format!(
+                    "- {}: {} -> {}",
+                    skill.name,
+                    description,
+                    skill.path.display()
+                )
+            }
+        };
+        let piece_chars = prefix.chars().count() + line.chars().count();
+        let remaining_after = total - index - 1;
+        let reserve = if remaining_after > 0 {
+            2 + codex_skills_truncation_footer(remaining_after, skills_dir)
+                .chars()
+                .count()
+        } else {
+            0
+        };
+        if out_chars + piece_chars + reserve > CODEX_SKILLS_INDEX_BUDGET {
+            break;
+        }
+        out.push_str(prefix);
+        out.push_str(&line);
+        out_chars += piece_chars;
+        listed += 1;
+        if skill.manual_only {
+            listed_manual += 1;
+            manual_started = true;
+        } else {
+            listed_auto += 1;
+        }
+    }
+    if listed < total {
+        out.push_str("\n\n");
+        out.push_str(&codex_skills_truncation_footer(total - listed, skills_dir));
+    }
+    let used_chars = out.chars().count();
+    Some(CodexIndexBuild {
+        budget_chars: CODEX_SKILLS_INDEX_BUDGET,
+        used_chars,
+        auto_count: listed_auto,
+        manual_count: listed_manual,
+        truncated_count: total - listed,
+        preview_text: out,
+    })
+}
+
+fn codex_skills_index(skills: &[skills::MountedSkill], skills_dir: &Path) -> Option<String> {
+    build_codex_skills_index(skills, skills_dir).map(|built| built.preview_text)
+}
+
+fn codex_developer_instructions_arg(instructions: &str) -> String {
+    format!(
+        "developer_instructions={}",
+        toml_edit::Value::from(instructions)
+    )
+}
+
+fn set_codex_developer_instructions(argv: &mut Value, instructions: &str) -> Result<()> {
+    let args = argv.as_array_mut().context("missing codex argv")?;
+    let pos = (0..args.len().saturating_sub(1))
+        .rev()
+        .find(|&i| {
+            args[i] == "-c"
+                && args[i + 1]
+                    .as_str()
+                    .is_some_and(|arg| arg.starts_with("developer_instructions="))
+        })
+        .context("missing codex developer_instructions argument")?;
+    args[pos + 1] = Value::String(codex_developer_instructions_arg(instructions));
+    Ok(())
+}
+
 fn codex_args<'a>(
     files: &Files,
     profile: &'a CliProfileConfig,
@@ -240,10 +389,7 @@ fn codex_args<'a>(
             toml_edit::Value::from(effort.as_str())
         ));
     }
-    config(format!(
-        "developer_instructions={}",
-        toml_edit::Value::from(files.instructions.as_str())
-    ));
+    config(codex_developer_instructions_arg(&files.instructions));
     for event in [
         "SessionStart",
         "UserPromptSubmit",
@@ -330,6 +476,7 @@ fn environment(credentials: [(&str, String); 3], number: &str) -> BTreeMap<&'sta
 }
 
 pub(super) struct ManagerLaunch<'a> {
+    pub rewinding: bool,
     pub startup: Option<&'a ManagerStartup>,
     pub fresh: bool,
     pub session: &'a Session,
@@ -354,6 +501,7 @@ pub(super) async fn manager(
     credentials: [(&str, String); 3],
 ) -> Result<LaunchedManager> {
     let ManagerLaunch {
+        rewinding,
         startup,
         fresh,
         session,
@@ -440,7 +588,7 @@ pub(super) async fn manager(
         .await?,
     )?;
     attempt.check()?;
-    if machine == &project.config.primary_machine_id {
+    if !rewinding && machine == &project.config.primary_machine_id {
         worktrees::record_directory_kind(
             &state.borrow().store.db,
             core,
@@ -487,7 +635,7 @@ pub(super) async fn manager(
     } else {
         project.config.worktree_root.clone().into()
     };
-    let files = Files {
+    let mut files = Files {
         directory: dir.join("manager"),
         cwd: if is_plain { repo.into() } else { dir.into() },
         repo: repo.into(),
@@ -531,11 +679,23 @@ pub(super) async fn manager(
     .await
     .unwrap_or_else(|_| Err(anyhow::anyhow!("Skill synchronization timed out")));
     attempt.check()?;
-    if let Err(error) = mounts {
-        skill_warning(state, &session.id, machine, &error)?;
-        *peer = Peer::bounded(MANAGER_HC_TIMEOUT).await?;
-        attempt.check()?;
-    }
+    let warn = |error: &anyhow::Error| {
+        if rewinding {
+            eprintln!("Manager skill synchronization failed during rewind");
+            Ok(())
+        } else {
+            skill_warning(state, &session.id, machine, error)
+        }
+    };
+    let mounted_any = match mounts {
+        Ok(mounted) => mounted,
+        Err(error) => {
+            warn(&error)?;
+            *peer = Peer::bounded(MANAGER_HC_TIMEOUT).await?;
+            attempt.check()?;
+            false
+        }
+    };
     let number = session.id.0.trim_start_matches("session:");
     let mut env = environment(credentials, number);
     if files.readonly {
@@ -560,8 +720,33 @@ pub(super) async fn manager(
             args
         }
         Cli::Codex => {
+            if mounted_any {
+                attempt.check()?;
+                let indexed = tokio::time::timeout(
+                    MANAGER_HC_TIMEOUT,
+                    skills::read_mounted(peer, on, &mount_dir),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Reading mounted Skills timed out")));
+                attempt.check()?;
+                match indexed {
+                    Ok(mounted) => {
+                        if let Some(index) =
+                            codex_skills_index(&mounted, &mount_dir.join(".agents/skills"))
+                        {
+                            files.instructions.push_str("\n\n");
+                            files.instructions.push_str(&index);
+                        }
+                    }
+                    Err(error) => {
+                        warn(&error)?;
+                        *peer = Peer::bounded(MANAGER_HC_TIMEOUT).await?;
+                        attempt.check()?;
+                    }
+                }
+            }
             let (mut args, _) = codex_args(&files, profile, resume)?;
-            if handoff {
+            if handoff || (!fresh && resume.is_none()) {
                 attempt.check()?;
                 write(
                     peer,
@@ -612,6 +797,9 @@ pub(super) async fn manager(
     )
     .await?;
     let mut labels = json!({"troupe-session":session.id.0});
+    if rewinding {
+        labels["troupe-rewind"] = json!(session.manager_short_id.0);
+    }
     if let Some(startup) = startup {
         startup.check(state, session)?;
         labels["troupe-startup"] = json!(startup.label(&state.borrow().store.control_id()?));
@@ -1038,7 +1226,7 @@ async fn launch_once(state: &Shared, id: &PaneId) -> Result<()> {
     result
 }
 
-pub(super) fn cli_name(cli: &Cli) -> String {
+pub(in crate::control) fn cli_name(cli: &Cli) -> String {
     serde_json::to_value(cli)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -1522,6 +1710,15 @@ async fn run(state: &Shared, id: &PaneId, generation: i64, clock: &LaunchClock) 
         .iter()
         .find(|m| m.role_id == role_id)
         .context("missing member in the Worktree's working team")?;
+    let instructions = crate::config::rules::compose(&[
+        &role.config.instructions,
+        wt.frozen_team
+            .project_rules
+            .as_deref()
+            .unwrap_or(&project.config.rules),
+        &member.overrides,
+    ])
+    .map_err(|f| anyhow::anyhow!(f.message))?;
     let mut peer = Peer::bounded(Duration::from_secs(60)).await?;
     let selection = profile_order::select_live(
         state,
@@ -1651,12 +1848,6 @@ async fn run(state: &Shared, id: &PaneId, generation: i64, clock: &LaunchClock) 
         tx.commit()?;
         publish(&s)?;
     }
-    let instructions = crate::config::rules::compose(&[
-        &role.config.instructions,
-        &member.overrides,
-        &project.config.rules,
-    ])
-    .map_err(|f| anyhow::anyhow!(f.message))?;
     let on = route(&mut peer, &plan.core).await?;
     let on = on.as_deref();
     let session_dir = session_directory(&mut peer, on, &plan, &manager_core, &manager_dir).await?;
@@ -1694,6 +1885,7 @@ async fn run(state: &Shared, id: &PaneId, generation: i64, clock: &LaunchClock) 
                 },
             ))
             .await
+            .map(drop)
     } else {
         skills::freeze_local(state, &frozen, &roles).await
     };
@@ -2172,14 +2364,14 @@ mkdir -p -- "$mount"
         let t = match running {
             Some(t) => t,
             None => {
+                let chosen = picked.chosen.as_deref();
+                let skipped_mount = empty_mount
+                    && attempt == 1
+                    && previous == 0
+                    && (chosen.is_none()
+                        || (profile.config.cli == Cli::Codex && matches!(chosen, Some([]))));
                 let mount = async {
-                    let chosen = picked.chosen.as_deref();
-                    if empty_mount
-                        && attempt == 1
-                        && previous == 0
-                        && (chosen.is_none()
-                            || (profile.config.cli == Cli::Codex && matches!(chosen, Some([]))))
-                    {
+                    if skipped_mount {
                         return Ok(Vec::new());
                     }
                     let mount_once = async |peer: &mut Peer| {
@@ -2217,6 +2409,7 @@ mkdir -p -- "$mount"
                 } else {
                     mount.await
                 };
+                let mount_succeeded = mount.is_ok() && !skipped_mount;
                 let missing = match mount {
                     Ok(names) if freeze.is_ok() => names,
                     result => {
@@ -2233,6 +2426,35 @@ mkdir -p -- "$mount"
                     }
                 };
                 notice(state, &pane, &role_id, picked, &missing)?;
+                if profile.config.cli == Cli::Codex && mount_succeeded {
+                    let read = skills::read_mounted(&mut peer, on, &mount_dir);
+                    let read = if scoped {
+                        clock.skill_step(read).await
+                    } else {
+                        read.await
+                    };
+                    match read {
+                        Ok(mounted) => {
+                            if let Some(index) =
+                                codex_skills_index(&mounted, &mount_dir.join(".agents/skills"))
+                            {
+                                let full = format!("{}\n\n{index}", files.instructions);
+                                set_codex_developer_instructions(&mut params["argv"], &full)?;
+                                write(
+                                    &mut peer,
+                                    on,
+                                    &files.directory.join("role.md"),
+                                    full.as_bytes(),
+                                )
+                                .await?;
+                            }
+                        }
+                        Err(error) => {
+                            skill_warning(state, &session.id, &pane.machine_id, &error)?;
+                            peer = Peer::bounded(Duration::from_secs(60)).await?;
+                        }
+                    }
+                }
                 if !current_generation(state, id, generation)? {
                     return Ok(());
                 }
@@ -2582,8 +2804,15 @@ async fn send_role_first(state: &Shared, peer: &mut Peer, input: FirstInput<'_>)
                 )?;
                 return Ok(());
             }
+            Err(e) if crate::hc::send_finished(&e) => {
+                mark(Delivery::Pending, None)?;
+                return Err(e);
+            }
             Err(e) if crate::hc::input_unsettled(&e) || crate::hc::kind(&e) == Some("blocked") => {
                 mark(Delivery::Pending, None)?;
+                if matches!(kind, FirstKind::Handoff { .. }) {
+                    return Err(e);
+                }
                 retrying = true;
             }
             Err(e) => return Err(e),
@@ -2633,8 +2862,13 @@ async fn watch(
     }
     let standby_boot = matches!(mode, FirstMode::StandbyBoot);
     if let FirstMode::Handoff(expect) = mode {
-        let outcome =
-            super::handoff::deliver_first(state, peer, addr, &expect, async |peer, changed| {
+        let outcome = super::handoff::deliver_first(
+            state,
+            peer,
+            addr,
+            &expect,
+            || current_generation(state, id, generation),
+            async |peer, changed| {
                 send_role_first(
                     state,
                     peer,
@@ -2649,10 +2883,14 @@ async fn watch(
                 .await?;
                 clock.phase.set(LaunchPhase::CheckingHandoff);
                 Ok(())
-            })
-            .await?;
+            },
+        )
+        .await?;
         if !matches!(outcome, super::handoff::Ready::Exited) {
             finish_handoff(state, id, generation, &outcome)?;
+            return Ok(true);
+        }
+        if !current_generation(state, id, generation)? {
             return Ok(true);
         }
     }
@@ -3268,6 +3506,185 @@ mod tests {
             checked >= 4,
             "expected at least 4 resume=1 launch_generation updates, found {checked}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_skills_index_orders_auto_before_manual_and_enforces_budget() {
+        let dir = Path::new("/runs/ctrl/proj/1/panes/rd/troupe/.agents/skills");
+        assert!(codex_skills_index(&[], dir).is_none());
+
+        let mounted = vec![
+            skills::MountedSkill {
+                name: "zeta-manual".into(),
+                description: "Hidden manual description".into(),
+                manual_only: true,
+                path: dir.join("zeta-manual/SKILL.md"),
+            },
+            skills::MountedSkill {
+                name: "beta".into(),
+                description: "Line one\n  Line two".into(),
+                manual_only: false,
+                path: dir.join("beta/SKILL.md"),
+            },
+            skills::MountedSkill {
+                name: "alpha".into(),
+                description: String::new(),
+                manual_only: false,
+                path: dir.join("alpha/SKILL.md"),
+            },
+            skills::MountedSkill {
+                name: "alpha-manual".into(),
+                description: "Never shown".into(),
+                manual_only: true,
+                path: dir.join("alpha-manual/SKILL.md"),
+            },
+        ];
+        let rendered = codex_skills_index(&mounted, dir).expect("non-empty index");
+        assert!(rendered.starts_with("## Assigned Troupe Skills\n"));
+        assert!(rendered.contains("read its SKILL.md first"));
+        assert!(rendered.contains(&format!(
+            "- alpha -> {}",
+            dir.join("alpha/SKILL.md").display()
+        )));
+        assert!(rendered.contains(&format!(
+            "- beta: Line one Line two -> {}",
+            dir.join("beta/SKILL.md").display()
+        )));
+        assert!(rendered.contains(&format!(
+            "- alpha-manual -> {}",
+            dir.join("alpha-manual/SKILL.md").display()
+        )));
+        assert!(rendered.contains(&format!(
+            "- zeta-manual -> {}",
+            dir.join("zeta-manual/SKILL.md").display()
+        )));
+        assert!(!rendered.contains("Hidden manual description"));
+        assert!(!rendered.contains("Never shown"));
+        let beta_pos = rendered.find("- beta:").unwrap();
+        let manual_pos = rendered.find("- alpha-manual ->").unwrap();
+        assert!(beta_pos < manual_pos);
+
+        let mut oversized = Vec::new();
+        for i in 0..25 {
+            let name = format!("auto-{i:02}");
+            oversized.push(skills::MountedSkill {
+                name: name.clone(),
+                description: format!("Desc {i:02} {}", "x".repeat(650)),
+                manual_only: false,
+                path: dir.join(format!("{name}/SKILL.md")),
+            });
+        }
+        for i in 0..5 {
+            let name = format!("manual-{i:02}");
+            oversized.push(skills::MountedSkill {
+                name: name.clone(),
+                description: "omitted manual description".into(),
+                manual_only: true,
+                path: dir.join(format!("{name}/SKILL.md")),
+            });
+        }
+        let clipped = codex_skills_index(&oversized, dir).expect("truncated index");
+        assert!(
+            clipped.chars().count() <= CODEX_SKILLS_INDEX_BUDGET,
+            "index length {} exceeded budget {CODEX_SKILLS_INDEX_BUDGET}",
+            clipped.chars().count()
+        );
+        let listed_count = clipped
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        let omitted = oversized.len() - listed_count;
+        assert!(listed_count > 0 && omitted > 0);
+        assert!(clipped.contains(&format!("... and {omitted} more assigned")));
+        assert!(clipped.contains(&dir.display().to_string()));
+        assert!(!clipped.contains("manual-00"));
+
+        let mut spill_manual = Vec::new();
+        for i in 0..15 {
+            let name = format!("auto-{i:02}");
+            spill_manual.push(skills::MountedSkill {
+                name: name.clone(),
+                description: "a".repeat(680),
+                manual_only: false,
+                path: dir.join(format!("{name}/SKILL.md")),
+            });
+        }
+        for i in 0..30 {
+            let name = format!("manual-{i:02}");
+            spill_manual.push(skills::MountedSkill {
+                name: name.clone(),
+                description: "hidden".into(),
+                manual_only: true,
+                path: dir.join(format!("{name}/SKILL.md")),
+            });
+        }
+        let partial_manual = codex_skills_index(&spill_manual, dir).expect("partial manual");
+        assert!(partial_manual.chars().count() <= CODEX_SKILLS_INDEX_BUDGET);
+        assert!(partial_manual.contains("- auto-14:"));
+        assert!(partial_manual.contains("- manual-00 ->"));
+        let manual_listed = partial_manual
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        let manual_omitted = spill_manual.len() - manual_listed;
+        assert!(manual_omitted > 0);
+        assert!(partial_manual.contains(&format!("... and {manual_omitted} more assigned")));
+        assert!(partial_manual.contains(&dir.display().to_string()));
+
+        let giant = [skills::MountedSkill {
+            name: "giant".into(),
+            description: "g".repeat(15_000),
+            manual_only: false,
+            path: dir.join("giant/SKILL.md"),
+        }];
+        let capped = codex_skills_index(&giant, dir).expect("capped giant");
+        assert!(capped.chars().count() <= CODEX_SKILLS_INDEX_BUDGET);
+        assert!(capped.contains("- giant: "));
+        assert!(capped.contains("... -> "));
+    }
+
+    #[test]
+    fn set_codex_developer_instructions_replaces_troupe_argument() -> Result<()> {
+        let files = Files {
+            directory: PathBuf::from("/runs/panes/rd"),
+            cwd: PathBuf::from("/wt/rd"),
+            repo: PathBuf::from("/repo"),
+            worktrees: PathBuf::from("/wt"),
+            instructions: "Base role rules".into(),
+            readonly: false,
+            manager: false,
+        };
+        let profile = CliProfileConfig {
+            name: "codex".into(),
+            cli: Cli::Codex,
+            model: "gpt-test".into(),
+            reasoning: None,
+            flags: vec!["-c".into(), r#"developer_instructions="user""#.into()],
+            machine_id: None,
+        };
+        let (args, _) = codex_args(&files, &profile, None)?;
+        let mut argv = json!(args);
+        set_codex_developer_instructions(
+            &mut argv,
+            "Base role rules\n\n## Assigned Troupe Skills\n\n- tdd -> /p/SKILL.md",
+        )?;
+        let entries = argv.as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|item| item == r#"developer_instructions="user""#)
+        );
+        let last = entries
+            .iter()
+            .rev()
+            .find_map(|item| {
+                item.as_str()
+                    .filter(|s| s.starts_with("developer_instructions="))
+            })
+            .unwrap();
+        assert!(last.contains("## Assigned Troupe Skills"));
+        assert!(!last.contains(r#"developer_instructions="user""#));
         Ok(())
     }
 }

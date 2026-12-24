@@ -31,6 +31,29 @@ pub struct ProjectBoardRefresh {
 pub struct ProjectBoardUndo {
     pub project_id: ProjectId,
     pub expected_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub steps: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_repo_config_paths: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardChangeKind {
+    Layout,
+    Branch,
+    Team,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardHistoryEntry {
+    pub revision: u64,
+    pub kind: BoardChangeKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -48,6 +71,8 @@ pub struct UpdateProjectTeam {
     pub expected_revision: u64,
     pub manager_id: ManagerId,
     pub roles: Vec<TeamRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_repo_config_paths: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -56,6 +81,8 @@ pub struct ProjectBoardState {
     pub project_id: ProjectId,
     pub revision: u64,
     pub undo_depth: u8,
+    #[serde(default)]
+    pub history: Vec<BoardHistoryEntry>,
     pub integration_branch: String,
     pub managers: Vec<Manager>,
     pub teams: Vec<Team>,
@@ -176,6 +203,8 @@ pub struct ImportBoardTemplate {
     pub template: BoardTemplate,
     #[serde(default)]
     pub conflict_policy: TemplateConflict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_repo_config_paths: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -206,6 +235,8 @@ pub struct UpsertWidget {
     pub widget: CustomWidget,
     #[serde(default)]
     pub pin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_repo_config_paths: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -327,12 +358,20 @@ pub struct WidgetPayload {
     pub heatmap: Option<WidgetHeatmap>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WidgetKpi {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub headline: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_headline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_sub: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -351,19 +390,28 @@ pub struct WidgetProgressItem {
     pub tone: Option<HealthStatus>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WidgetSeries {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_label: Option<String>,
     pub points: Vec<WidgetPoint>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WidgetPoint {
     pub x: String,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub stack: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<HealthStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

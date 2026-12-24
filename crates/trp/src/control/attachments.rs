@@ -72,6 +72,30 @@ pub(super) fn ready_draft(
     Ok(row.metadata)
 }
 
+pub(super) fn retained(
+    state: &State,
+    session: &SessionId,
+    entry: &str,
+    id: &AttachmentId,
+) -> Result<ConversationAttachment, Fault> {
+    let db = &state.store.db;
+    let row = record(db, session, id)?;
+    let bound: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_attachments WHERE session=? AND id=?
+         AND status='ready' AND sent_entry_id=? AND queue_id IS NULL)",
+        params![session.0, id.0, entry],
+        |r| r.get(0),
+    )?;
+    if !bound
+        || !local_path(&state.data, session, id)?
+            .metadata()
+            .is_ok_and(|file| file.is_file() && file.len() == row.metadata.size_bytes)
+    {
+        return Err(Fault::invalid("Original attachment is unavailable".into()));
+    }
+    Ok(row.metadata)
+}
+
 pub(super) fn writable(db: &Connection, id: &SessionId) -> Result<(), Fault> {
     let session: Session = store::get(db, "session", &id.0)?;
     if matches!(session.phase, SessionPhase::Archived) {
@@ -787,14 +811,21 @@ pub(super) async fn mirror_to_manager(
     Ok(())
 }
 
+pub(super) enum Delivery {
+    Send,
+    Rewind,
+}
+
 pub(super) async fn ensure_on_manager(
     state: &Shared,
     session: &SessionId,
     attachments: &mut [ConversationAttachment],
+    delivery: Delivery,
 ) -> Result<()> {
     if attachments.is_empty() {
         return Ok(());
     }
+    let sending = matches!(delivery, Delivery::Send);
     let (core, dir, data) = {
         let s = state.borrow();
         let (core, dir) = location(&s.store.db, session)?;
@@ -802,6 +833,7 @@ pub(super) async fn ensure_on_manager(
     };
     let mut peer = Peer::bounded(Duration::from_secs(15)).await?;
     let MachineRoute::Address(on) = available_route(state, &mut peer, &core).await? else {
+        ensure!(sending, "Manager Machine is offline");
         return Ok(());
     };
     let destination = MirrorTarget {
@@ -824,11 +856,13 @@ pub(super) async fn ensure_on_manager(
             &attachment.id,
             &attachment.name,
             attachment.size_bytes,
-            true,
+            sending,
         )
         .await?
         {
             attachment.remote_path = target;
+        } else if !sending {
+            anyhow::bail!("Original attachment is unavailable");
         }
     }
     Ok(())

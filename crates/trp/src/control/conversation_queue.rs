@@ -181,17 +181,22 @@ fn edit(
         publish(&s)?;
         removed
     };
-    if !removed.is_empty() {
-        let state = state.clone();
-        tokio::task::spawn_local(async move {
-            for file in removed {
-                if let Err(error) = attachments::delete_queue_file(&state, &id, &file.id).await {
-                    eprintln!("Queued attachments pending cleanup: {error:#}");
-                }
-            }
-        });
-    }
+    cleanup_files(state, id, removed.into_iter().map(|file| file.id).collect());
     Ok(Value::Null)
+}
+
+pub(super) fn cleanup_files(state: &Shared, session: SessionId, files: Vec<AttachmentId>) {
+    if files.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::task::spawn_local(async move {
+        for id in files {
+            if let Err(error) = attachments::delete_queue_file(&state, &session, &id).await {
+                eprintln!("Queued attachments pending cleanup: {error:#}");
+            }
+        }
+    });
 }
 
 pub(super) fn reorder(state: &Shared, input: ConversationQueueReorder) -> Result<Value, Fault> {

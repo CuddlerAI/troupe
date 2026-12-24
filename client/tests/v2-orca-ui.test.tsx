@@ -31,7 +31,7 @@ import type {
 } from "../src/generated/contract";
 import { answerConfirmation, confirmationDialog } from "./confirm-dialog";
 import { FakeControl, FakeRpcError } from "./fake-control";
-import { openTemplateDetails } from "./org-dom";
+import { openRoleDetails } from "./roles-dom";
 import { sessionScenario, startingManager } from "./session-scenario";
 import { pane } from "./terminal-scenario";
 
@@ -631,7 +631,7 @@ test("Onboarding shows control server status as it changes and removes a failed 
   await until(view, () => dialog.textContent!.includes("No machines connected yet"));
 });
 
-test("Settings requires confirmation for shared model, Team template, Role and Machine Profile deletion", limit, async t => {
+test("Settings requires confirmation for shared model, Role and Machine Profile deletion", limit, async t => {
   const scenario = v2Scenario();
   scenario.storeMachine(sshWorker);
   scenario.storeProject({
@@ -639,7 +639,6 @@ test("Settings requires confirmation for shared model, Team template, Role and M
     config: { name: "Alpha", primaryMachineId: sshWorker.id, repositories: [{ machineId: sshWorker.id, path: "/srv/alpha" }] },
   });
   scenario.storeProfile({ id: "cli:shared", config: { name: "Shared model", model: "shared-model", cli: "codex", flags: [] } });
-  scenario.storeTeam({ id: "team:tpl", projectId: null, config: { name: "Team Alpha", roles: [] } });
   scenario.storeRole({ id: "role:rd", config: { name: "Developer", instructions: "" } });
   scenario.publish({ resource: "machineProfile", value: { id: "profile:lab", config: { name: "Lab profile", skills: [] } } });
   scenario.control.handle("machineProfile.delete", () => null);
@@ -649,14 +648,16 @@ test("Settings requires confirmation for shared model, Team template, Role and M
   const nav = find(view, "aside[aria-label='Settings navigation']");
   for (const [tab, kind, name, action, target, method, id] of [
     ["Machines & Models", ".settings-row", "shared-model", "Remove", "Shared model", "cliProfile.delete", "cli:shared"],
-    ["Templates", "team", "Team Alpha", "Delete team", "Team Alpha", "team.delete", "team:tpl"],
-    ["Templates", "role", "Developer", "Delete role", "Developer", "role.delete", "role:rd"],
-    ["Skills & Import", ".settings-row", "Lab profile", "Delete", "Lab profile", "machineProfile.delete", "profile:lab"],
+    ["Roles", "role", "Developer", "Delete role", "Developer", "role.delete", "role:rd"],
+    ["Skills", ".mp-card", "Lab profile", "Delete", "Lab profile", "machineProfile.delete", "profile:lab"],
   ]) {
     await click(find(nav, ".settings-nav-item", tab));
+    if (tab === "Skills") {
+      await click(find(view, '[role="tab"]', /2\. Machines & Profiles/));
+    }
     const requestDelete = async () => {
-      const item = kind === "team" || kind === "role"
-        ? await openTemplateDetails(view, kind, name)
+      const item = kind === "role"
+        ? await openRoleDetails(view, name)
         : find(view, kind, name);
       await click(find(item, "button", action));
     };
@@ -670,23 +671,23 @@ test("Settings requires confirmation for shared model, Team template, Role and M
   }
 });
 
-test("deleting a template during editing closes the editor without falling back to creation", limit, async t => {
-  const { scenario, reviewer } = roleConfigScenario();
-  const team = { id: "team:shared", config: { name: "Shared", roles: [] } };
-  scenario.storeTeam(team);
+test("deleting a role during editing closes the last editor without falling back to creation", limit, async t => {
+  const scenario = v2Scenario();
+  scenario.storeMachine(sshWorker);
+  scenario.storeProfile({ id: "any", config: { name: "Any", model: "any", cli: "codex", flags: [] } });
+  scenario.storeProject({ id: "project:alpha", hostingAccess: "unsupported",
+    config: { name: "Alpha", primaryMachineId: sshWorker.id, repositories: [] } });
+  const role = { id: "role:reviewer", config: { name: "Reviewer", instructions: "" } };
+  scenario.storeRole(role);
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, ".settings-nav-item", "Templates"));
-  for (const [kind, entity] of [["role", reviewer], ["team", team]] as const) {
-    const detail = await openTemplateDetails(view, kind, entity.config.name);
-    assert.ok(!view.querySelector(".template-editor"), "Only open an editor after the user chooses Edit");
-    await click(find(detail, "button", `Edit ${kind}`));
-    assert.ok(find(view, "dialog.template-editor[open]"));
-    await act(async () => scenario.control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: kind, id: entity.id } } }));
-    assert.ok(!view.querySelector(".template-editor"), `Close the deleted ${kind} editor without opening its creation form`);
-    await act(async () => { if (kind === "role") scenario.storeRole(entity); else scenario.storeTeam(entity); });
-    assert.ok(!view.querySelector(".template-editor"), `Keep the ${kind} editor closed when the snapshot restores the template`);
-  }
+  await click(find(view, ".settings-nav-item", "Roles"));
+  const editor = await openRoleDetails(view, role.config.name);
+  assert.equal(editor.open, true);
+  await act(async () => scenario.control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "role", id: role.id } } }));
+  assert.equal(view.querySelector("dialog[open]") === null, true);
+  await act(async () => scenario.storeRole(role));
+  assert.equal(view.querySelector("dialog[open]") === null, true);
 });
 
 test("Machines & Models shows one Test button per Codex model with six inline reasoning levels", limit, async t => {
@@ -1160,7 +1161,7 @@ test("Onboarding Step 2 creates minimal plain-folder Manager-only project with z
   for (const legacy of ["Integration branch", "Worktree root", "Hosting URL", "Prepare command", "Cleanup command"])
     assert.equal(dialog.textContent!.includes(legacy), false, `Must not expose legacy field ${legacy}`);
 
-  assert.equal(find(dialog, "button[role='switch']").getAttribute("aria-checked"), "false");
+  assert.equal(dialog.querySelectorAll(".role-toggle[aria-pressed=true]").length, 0);
 
   assert.equal(find(dialog, "label[for='project-folder-input']").textContent, "Project folder");
   assert.ok(find(dialog, ".field-label-aux", "on dev-linux"));
@@ -1209,7 +1210,7 @@ test("Returning from Machines & Models refreshes the project default and preserv
   await click(find(dialog, "button", "Continue"));
   const manager = find(dialog, "button[aria-label='Manager model']");
   assert.match(manager.textContent!, /new-model/);
-  await click(find(dialog, "button[role='switch']"));
+  await click(find(dialog, "button.role-toggle", "RD"));
   assert.match(find(dialog, "button[aria-label='RD model']").textContent!, /new-model/);
   assert.equal(find<HTMLInputElement>(dialog, "#project-folder-input").value, "/srv/keep");
   await click(manager);
@@ -1280,7 +1281,7 @@ test("Onboarding browses an SSH Machine from home, filters and opens folders, th
   scenario.storeMachine(sshWorker);
   scenario.storeProfile({ id: "any", config: { name: "Any", model: "any", cli: "codex", flags: [] } });
   scenario.control.handle("project.listDirectories", ({ path }) => path === workspace
-    ? { ...directoryListing(workspace, [notes, repo]), truncated: true }
+    ? directoryListing(workspace, [notes, repo])
     : directoryListing(path ?? home));
   scenario.control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", branch: "release" }));
   const { view } = await mountWorkspace(t, scenario);
@@ -1295,7 +1296,7 @@ test("Onboarding browses an SSH Machine from home, filters and opens folders, th
   await click(find(browser, "button", /^workspace$/));
   const list = () => find(browser, "[role='listbox'][aria-label='Folders']");
   const entry = (name: string) => find(list(), "button[role='option']", name);
-  assert.match(browser.textContent!, /200/);
+  assert.doesNotMatch(browser.textContent!, /Showing the first/);
   assert.ok(!list().querySelector("[role='option'][aria-label]"), "Keep the folder kind and branch in the accessible option name");
   assert.match(find(entry("Troupe"), ".mono").textContent!, /Git · feature\/one/);
   assert.match(entry("notes").textContent!, /Folder/);
@@ -1303,7 +1304,9 @@ test("Onboarding browses an SSH Machine from home, filters and opens folders, th
   await type(filter, "absent");
   assert.match(browser.textContent!, /No matching folders\./);
   await type(filter, "ROU");
+  await menuKey(filter, "Enter");
   assert.equal(find(list(), "[role='option'] .folder-entry-name").textContent, "Troupe");
+  assert.deepEqual(scenario.requests("project.listDirectories"), [{ machineId }, { machineId, path: workspace }]);
   await type(filter, "");
   await act(async () => { entry("notes").dispatchEvent(new page.MouseEvent("dblclick", { bubbles: true }) as never); });
   assert.match(browser.textContent!, /This folder is empty\./);
@@ -1347,6 +1350,175 @@ test("Onboarding browses an SSH Machine from home, filters and opens folders, th
   assert.deepEqual(scenario.requests("project.create"), [{
     name: "Troupe", repository: "Troupe", primaryMachineId: machineId, repositories: [{ machineId, path: repo.path }],
   }]);
+});
+
+async function truncatedFolderBrowser(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scenario = v2Scenario();
+  scenario.storeMachine(sshWorker);
+  scenario.storeProfile({ id: "any", config: { name: "Any", model: "any", cli: "codex", flags: [] } });
+  const home = "/home/dev";
+  const folders = (path: string, ...names: string[]) =>
+    directoryListing(path, names.map(name => ({ name, path: path + "/" + name, kind: "plain" })));
+  scenario.control.handle("project.listDirectories", ({ path, query }) => {
+    if (path && path !== home) return folders(path, "child");
+    if (!query) return { ...folders(home, "alpha", "bravo", "charlie"), truncated: true };
+    if (query === "many") return { ...folders(home, "many-one", "many-two"), truncated: true };
+    if (query === "none") return folders(home);
+    return folders(home, "remote-" + query);
+  });
+  const mounting = mountWorkspace(t, scenario);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(5);
+  const { view } = await mounting;
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  const browser = await openFolderBrowser(dialog, "worker");
+  const filter = find<HTMLInputElement>(browser, "input[aria-label='Filter folders']");
+  const tick = (ms: number) => act(async () => t.mock.timers.tick(ms));
+  const requests = () => scenario.requests("project.listDirectories");
+  const names = () => all(browser, ".folder-entry-name").map(el => el.textContent);
+  return { browser, dialog, filter, tick, requests, names, control: scenario.control, storeMachine: scenario.storeMachine, home };
+}
+
+test("Truncated folders debounce on the selected Machine and keep searching after a short result", limit, async t => {
+  const { browser, filter, tick, requests, names, control, home } = await truncatedFolderBrowser(t);
+  const machineId = sshWorker.id;
+  assert.match(browser.textContent!, /Showing the first 3 folders.*search all folders/i);
+  const release = control.holdOnce("project.listDirectories");
+  await type(filter, "z");
+  await tick(150);
+  await type(filter, "  ZeB  ");
+  await tick(179);
+  assert.deepEqual(requests(), [{ machineId }]);
+  await tick(1);
+  assert.deepEqual(requests().at(-1), { machineId, path: home, query: "ZeB" });
+  assert.ok(find(browser, "[role=listbox][aria-busy=true] [role=status]", /Searching folders/));
+  assert.ok(document.activeElement === filter && !filter.disabled && !filter.readOnly);
+  await menuKey(filter, "Enter");
+  assert.equal(requests().length, 2);
+  await act(async () => release());
+  assert.deepEqual(names(), ["remote-ZeB"]);
+  assert.doesNotMatch(browser.textContent!, /Showing the first/);
+  await type(filter, "many");
+  const ime = new page.KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true });
+  await act(async () => { filter.dispatchEvent(ime as never); });
+  assert.equal(ime.defaultPrevented, false);
+  assert.equal(requests().length, 2);
+  assert.ok((await menuKey(filter, "Enter")).defaultPrevented);
+  assert.deepEqual(requests().at(-1), { machineId, path: home, query: "many" });
+  assert.match(browser.textContent!, /Showing the first 2 matching folders.*narrow/i);
+  await tick(200);
+  assert.equal(requests().length, 3);
+  await click(find(browser, "button", "enter a path"));
+  assert.equal(find<HTMLInputElement>(browser, "input[aria-label='Folder path']").value, home);
+  await click(find(browser, ".folder-path-bar button", "Cancel"));
+  await type(filter, "none");
+  await tick(180);
+  assert.match(browser.textContent!, /No matching folders/);
+  await type(filter, " ");
+  assert.deepEqual(names(), ["alpha", "bravo", "charlie"]);
+  await click(find(browser, "button", "enter a path"));
+  assert.equal(find<HTMLInputElement>(browser, "input[aria-label='Folder path']").value, home);
+});
+
+test("Truncated folders discard out-of-order searches and immediately restore the cached list on clear", limit, async t => {
+  const { browser, filter, tick, requests, names, control } = await truncatedFolderBrowser(t);
+  const older = control.holdOnce("project.listDirectories");
+  await type(filter, "old");
+  await tick(180);
+  await type(filter, "new");
+  await tick(180);
+  assert.deepEqual(names(), ["remote-new"]);
+  await act(async () => older());
+  assert.deepEqual(names(), ["remote-new"]);
+  const release = control.holdOnce("project.listDirectories");
+  await type(filter, "late");
+  await tick(180);
+  await type(filter, "");
+  assert.deepEqual(names(), ["alpha", "bravo", "charlie"]);
+  assert.ok(find(browser, "[role=listbox][aria-busy=false]"));
+  await act(async () => release());
+  await type(filter, "pending");
+  await type(filter, "   ");
+  await tick(200);
+  assert.equal(requests().length, 4);
+  assert.deepEqual(names(), ["alpha", "bravo", "charlie"]);
+});
+
+test("Truncated folders keep the filter and base list after search errors and retry the exact query", limit, async t => {
+  const { browser, filter, tick, requests, names, control, home } = await truncatedFolderBrowser(t);
+  control.handle("project.listDirectories", () => { throw new FakeRpcError("Search failed", -32603); });
+  await type(filter, "lost");
+  await tick(180);
+  assert.ok(find(browser, "[role=listbox] [role=alert]", "Search failed"));
+  assert.equal(filter.value, "lost");
+  await click(find(browser, "button[aria-label='Edit path']"));
+  await click(find(browser, ".folder-path-bar button", "Cancel"));
+  control.handle("project.listDirectories", () => directoryListing(home, [{ name: "lost", path: home + "/lost", kind: "plain" }]));
+  await click(find(browser, "[role=listbox] button", "Retry"));
+  assert.deepEqual(requests().slice(1), Array(2).fill({ machineId: sshWorker.id, path: home, query: "lost" }));
+  assert.deepEqual(names(), ["lost"]);
+  control.handle("project.listDirectories", () => { throw new FakeRpcError("Search failed", -32603); });
+  await type(filter, "other");
+  await tick(180);
+  await type(filter, "");
+  assert.ok(!browser.querySelector("[role=alert]"));
+  assert.deepEqual(names(), ["alpha", "bravo", "charlie"]);
+  assert.equal(requests().length, 4);
+});
+
+test("Truncated folders cancel searches on navigation, new folder, close and reopen", limit, async t => {
+  const { browser, dialog, filter, tick, requests, names, control } = await truncatedFolderBrowser(t);
+  const navigate = control.holdOnce("project.listDirectories");
+  await type(filter, "old");
+  await tick(180);
+  assert.equal(requests().length, 2);
+  await click(find(browser, ".folder-shortcuts button", "workspace"));
+  await act(async () => navigate());
+  assert.deepEqual(names(), ["child"]);
+  assert.equal(filter.value, "");
+  await type(filter, "CH");
+  assert.deepEqual(names(), ["child"]);
+  await tick(200);
+  assert.equal(requests().length, 3);
+  await click(find(browser, ".folder-crumbs button", "dev"));
+  await type(filter, "pending");
+  await click(find(browser, "button", "New folder"));
+  await tick(200);
+  assert.equal(requests().length, 4);
+  await click(find(browser, ".folder-new-row button", "Cancel"));
+  const close = control.holdOnce("project.listDirectories");
+  await type(filter, "late");
+  await tick(180);
+  await click(find(browser, "button[aria-label=Close]"));
+  const reopened = await openFolderBrowser(dialog, "worker");
+  await act(async () => close());
+  assert.equal(all(reopened, "[role=option]").length, 3);
+  await type(find(reopened, "input[aria-label='Filter folders']"), "pending");
+  await menuKey(reopened, "Escape");
+  await tick(200);
+  assert.ok(!reopened.isConnected);
+  assert.equal(requests().length, 6);
+});
+
+test("Truncated folders discard late results on Machine switch and cancel the timer on disconnect", limit, async t => {
+  const { browser, dialog, filter, tick, requests, control, storeMachine } = await truncatedFolderBrowser(t);
+  const other: Machine = { ...sshWorker, id: "machine:other", config: { name: "other", canSleep: false } };
+  await act(async () => storeMachine(other));
+  const release = control.holdOnce("project.listDirectories");
+  await type(filter, "worker-only");
+  await tick(180);
+  assert.equal(requests().length, 2);
+  await type(find(dialog, "#run-machine-select"), other.id);
+  assert.ok(!browser.isConnected);
+  const next = await openFolderBrowser(dialog, "other");
+  await act(async () => release());
+  assert.equal(all(next, "[role=option]").length, 3);
+  await type(find(next, "input[aria-label='Filter folders']"), "other-only");
+  await act(async () => storeMachine({ ...other, connection: "offline" }));
+  await tick(200);
+  assert.ok(!next.isConnected);
+  assert.equal(requests().length, 3);
 });
 
 test("Control server browsing retries list and create errors, selects the new folder and keeps a custom Project name", limit, async t => {
@@ -1665,13 +1837,14 @@ test("Dismissing Create Project during its folder check cancels creation and loc
   const scenario = v2Scenario();
   scenario.storeMachine(sshWorker);
   scenario.storeProfile({ id: "any", config: { name: "Any", model: "any", cli: "codex", flags: [] } });
+  scenario.storeRole({ id: "role:rd", config: { name: "RD", instructions: "" } });
   const { view } = await mountWorkspace(t, scenario);
   const dialog = find(view, "dialog.ob-dialog[open]");
   const release = scenario.control.hold("project.probeDirectory");
   await type(find(dialog, "#project-folder-input"), "/srv/checking");
   await click(find(dialog, "button", "Create & Start Chat"));
   await until(view, () => scenario.requests("project.probeDirectory").length > 0);
-  for (const control of ["#project-folder-input", "#project-name-input", "[aria-label='Manager model']", "[role='switch']"]) {
+  for (const control of ["#project-folder-input", "#project-name-input", "[aria-label='Manager model']", ".role-toggle"]) {
     assert.ok(find(dialog, control).closest("fieldset[disabled]"));
   }
   await act(async () => {
@@ -1756,7 +1929,78 @@ test("Replacing an onboarding form releases its lock and late replies cannot unl
   assert.equal(submit().disabled, false);
 });
 
-test("Project creation starts new roles on demand and preserves template startup counts", limit, async t => {
+function startupButton(dialog: Element, role: string) {
+  return find<HTMLButtonElement>(dialog, "button[aria-label='" + role + " startup']");
+}
+
+async function pickStartup(trigger: HTMLButtonElement, count: number) {
+  await click(trigger);
+  await click(find(document.body, "[role='option'][value='" + count + "']"));
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(document.activeElement === trigger);
+}
+
+test("RoleStartupPicker navigates the Project draft without submitting or dismissing its dialog", limit, async t => {
+  const { scenario } = projectSettingsScenario();
+  const { view } = await mountWorkspace(t, scenario);
+  await click(find(view, "aside.sidebar button[aria-label='New project']"));
+  const dialog = find(view, "dialog[open][aria-label='Create Project & Team']");
+  await click(find(dialog, ".role-toggle", "Reviewer"));
+  const trigger = startupButton(dialog, "Reviewer");
+  const menu = () => find(dialog, "[role='listbox'][aria-label='Reviewer startup']");
+  const press = async (key: string) => assert.ok((await menuKey(document.activeElement!, key)).defaultPrevented);
+  const focused = () => document.activeElement?.getAttribute("value");
+  assert.equal(trigger.textContent, "On-demand");
+  assert.ok(!trigger.classList.contains("prestart"));
+  trigger.focus();
+  await press("ArrowDown");
+  assert.ok(menu().parentElement === dialog);
+  assert.equal(trigger.getAttribute("aria-controls"), menu().id);
+  assert.equal(focused(), "0");
+  assert.match(find(menu(), "[aria-selected=true]").textContent!, /Spawn only when Manager dispatches/);
+  assert.match(find(menu(), "[value='1']").textContent!, /Ready immediately on Worktree start/);
+  await press("End");
+  assert.equal(focused(), "5");
+  await press("ArrowUp");
+  assert.equal(focused(), "4");
+  await press("Home");
+  await press("ArrowDown");
+  assert.equal(focused(), "1");
+  await press("Escape");
+  assert.equal(trigger.textContent, "On-demand");
+  assert.ok(dialog.isConnected && document.activeElement === trigger);
+  assert.equal(dialog.querySelector("[role='listbox']"), null);
+
+  await press(" ");
+  await press("End");
+  await press("Enter");
+  assert.equal(trigger.textContent, "Pre-start ×5");
+  assert.ok(trigger.classList.contains("prestart"));
+  assert.ok(document.activeElement === trigger);
+  await press("Enter");
+  assert.equal(focused(), "5");
+  await press("ArrowUp");
+  await press(" ");
+  assert.equal(trigger.textContent, "Pre-start ×4");
+  await click(trigger);
+  await act(async () => {
+    dialog.dispatchEvent(new page.PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: -1 }) as never);
+  });
+  await act(async () => {
+    dialog.dispatchEvent(new page.MouseEvent("click", { bubbles: true, clientX: -1 }) as never);
+  });
+  assert.ok(dialog.isConnected && document.activeElement === trigger);
+  assert.equal(dialog.querySelector("[role='listbox']"), null);
+  assert.equal(trigger.textContent, "Pre-start ×4");
+  assert.deepEqual(scenario.requests("project.create"), []);
+  await click(find(dialog, "button[aria-label='Remove Reviewer']"));
+  assert.equal(dialog.querySelector(".member-grid-head"), null);
+  assert.match(dialog.textContent!, /Optional · Manager only by default/);
+  await click(find(dialog, ".role-toggle", "Reviewer"));
+  assert.equal(startupButton(dialog, "Reviewer").textContent, "On-demand");
+});
+
+test("Project creation picks on-demand roles directly and creates exactly one private Team", limit, async t => {
   const scenario = v2Scenario();
   scenario.storeMachine(sshWorker);
   scenario.storeProfile({ id: "any", config: { name: "Any", cli: "codex", model: "any", flags: [] } });
@@ -1770,31 +2014,59 @@ test("Project creation starts new roles on demand and preserves template startup
   scenario.storeTeam(template);
   const { view, client } = await mountWorkspace(t, scenario);
   const dialog = find(view, "dialog.ob-dialog[open]");
-  const count = (role: string) => find<HTMLSelectElement>(dialog, `select[aria-label='${role} count']`);
-  await click(find(dialog, "button[role='switch']"));
-  assert.equal(count("RD").value, "0");
-  assert.deepEqual([...count("RD").options].map(option => [option.value, option.textContent]), [
-    ["0", "On-demand"], ["1", "Pre-start ×1"], ["2", "Pre-start ×2"], ["3", "Pre-start ×3"], ["4", "Pre-start ×4"], ["5", "Pre-start ×5"],
+  assert.match(dialog.textContent!, /Pick roles/);
+  assert.doesNotMatch(dialog.textContent!, /Mixed startup|template/i);
+  assert.equal(dialog.querySelectorAll(".member-grid-row").length, 0);
+  await click(find(dialog, "button.role-toggle", "RD"));
+  assert.match(dialog.textContent!, /1 selected · all on-demand/);
+  const startup = startupButton(dialog, "RD");
+  assert.equal(startup.textContent, "On-demand");
+  await click(startup);
+  assert.deepEqual(all(dialog, "[role='option']").map(option => option.getAttribute("aria-label")), [
+    "On-demand", "Pre-start ×1", "Pre-start ×2", "Pre-start ×3", "Pre-start ×4", "Pre-start ×5",
   ]);
-  const quickTemplate = find(dialog, ".tpl-card", "Mixed startup");
-  assert.equal(find(quickTemplate, ".dim-copy").textContent, "RD × 7 · QA On-demand");
-  assert.deepEqual(initialProjectDraft(client.store.getState().snapshot, template).teamMembers.map(m => m.count), [7, 0]);
-  await click(quickTemplate);
-  assert.equal(count("RD").value, "7");
-  assert.equal(count("RD").selectedOptions[0].textContent, "Pre-start ×7");
-  assert.equal(count("QA").value, "0");
+  await click(find(dialog, "[role='option']", "3 parallel instances ready"));
+  await click(find(dialog, "button.role-toggle", "QA"));
   await click(find(dialog, "button.role-toggle", "Reviewer"));
-  assert.equal(count("Reviewer").value, "0");
-  await click(find(dialog, "button", "+ Save as template"));
-  await until(view, () => scenario.requests("team.create").length === 1);
+  assert.equal(startupButton(dialog, "Reviewer").textContent, "On-demand");
+  assert.match(dialog.textContent!, /3 selected · 1 pre-start/);
+  await click(find(dialog, "button.role-toggle", "QA"));
+  assert.deepEqual(scenario.requests("team.create"), []);
   await type(find(dialog, "#project-folder-input"), "/srv/mixed");
   await click(find(dialog, "button", "Create & Start Chat"));
   await until(view, () => !view.contains(dialog));
-  const teams = scenario.requests("team.create") as { config: Team["config"] }[];
-  assert.equal(teams.length, 2);
-  for (const team of teams) {
-    assert.deepEqual(team.config.roles.map(m => [m.roleId, m.count]), [["RD", 7], ["QA", 0], ["Reviewer", 0]]);
+  const project = client.store.getState().snapshot.projects.find(item => item.config.name === "mixed")!;
+  const team = [...scenario.teams.values()].find(item => item.projectId === project.id)!;
+  assert.deepEqual(scenario.requests("team.create"), [{ projectId: project.id, config: { name: "mixed Team", roles: [
+    { roleId: "RD", count: 3, cliOrder: ["any"], overrides: "", skills: [] },
+    { roleId: "Reviewer", count: 0, cliOrder: ["any"], overrides: "", skills: [] },
+  ] } }]);
+  assert.equal([...scenario.managers.values()][0].config.defaultTeamId, team.id);
+  assert.equal([...scenario.sessions.values()][0].teamId, team.id);
+});
+
+test("Project creation rejects a role deleted during the folder probe before writing a Project", limit, async t => {
+  const scenario = v2Scenario();
+  scenario.storeMachine(sshWorker);
+  scenario.storeProfile({ id: "any", config: { name: "Any", cli: "codex", model: "any", flags: [] } });
+  scenario.storeRole({ id: "role:rd", config: { name: "RD", instructions: "" } });
+  const { view } = await mountWorkspace(t, scenario);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  await click(find(dialog, ".role-toggle", "RD"));
+  const release = scenario.control.hold("project.probeDirectory");
+  try {
+    await type(find(dialog, "#project-folder-input"), "/srv/demo");
+    await click(find(dialog, "button", "Create & Start Chat"));
+    await until(view, () => scenario.requests("project.probeDirectory").length > 0);
+    await act(async () => scenario.control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "role", id: "role:rd" } } }));
+  } finally {
+    await act(async () => release());
   }
+  await until(view, () => dialog.textContent!.includes("Remove deleted roles"));
+  assert.deepEqual(scenario.requests("project.create"), []);
+  assert.deepEqual(scenario.requests("team.create"), []);
+  await click(find(dialog, "button[aria-label='Remove role:rd']"));
+  assert.equal(dialog.querySelectorAll(".member-grid-row").length, 0);
 });
 
 test("Project creation resolves stale Manager and Role selections against the latest Machines", limit, async t => {
@@ -1821,9 +2093,9 @@ test("Project creation resolves stale Manager and Role selections against the la
     const draft = initialProjectDraft(snapshot);
     assert.equal(draft.managerModelId, profile,
       "Select the preferred profile, falling back to the first configured profile when all bound Machines are unregistered");
-    assert.equal(draft.teamMembers[0].modelId, profile);
+    assert.deepEqual(draft.teamMembers, []);
     await submitCreateProject(client, snapshot, "machine:raw-control", {
-      ...draft, managerModelId: "deleted", useDefaultManagerModel: false, dirPath: "/srv/repo", enableTeam: true,
+      ...draft, managerModelId: "deleted", useDefaultManagerModel: false, dirPath: "/srv/repo",
       teamMembers: [{ roleId: "role:rd", count: 1, modelId: "deleted" }],
     });
     assert.deepEqual(scenario.requests("project.create").at(-1), {
@@ -2336,7 +2608,7 @@ test("Sidebar Task->Team tree, collapsed Unrecognized terminals, Role Grid tile 
   assert.deepEqual(scenario.requests("manager.update"), []);
 });
 
-test("Settings Templates preserves Team cliOrder/overrides/skills, wires Role default model into + New, and isolates AddMachineModal Escape from Settings", limit, async t => {
+test("Settings Roles wires Role default model into + New and isolates AddMachineModal Escape from Settings", limit, async t => {
   const scenario = v2Scenario();
   scenario.storeMachine({
     id: "machine:dev",
@@ -2362,28 +2634,17 @@ test("Settings Templates preserves Team cliOrder/overrides/skills, wires Role de
     hostingAccess: "unsupported",
     config: { name: "alpha", primaryMachineId: "machine:dev", repositories: [{ machineId: "machine:dev", path: "/srv/alpha" }] },
   });
-  scenario.storeTeam({
-    id: "team:tpl1",
-    projectId: null,
-    config: {
-      name: "Standard Dev",
-      roles: [{
-        roleId: "role:rd",
-        count: 2,
-        cliOrder: [p1.id, p2.id],
-        overrides: "Follow strict TDD",
-        skills: [{ packId: "skill-pack:common", skill: "review" }],
-      }],
-    },
-  });
+  scenario.storeTeam({ id: "team:old", projectId: null, config: { name: "Standard Dev", roles: [] } });
 
   const { view } = await mountWorkspace(t, scenario);
 
   await click(find(view, "button.settings-trigger", "Settings"));
   const nav = find(view, "aside[aria-label='Settings navigation']");
-  assert.equal(all(nav, ".settings-nav-item").length, 4);
+  assert.equal(all(nav, ".settings-nav-item").length, 8);
   assert.equal(all(nav, ".settings-nav-item").some(el => /CLI Profile/i.test(el.textContent ?? "")), false);
+  assert.ok(find(view, "[aria-label='Settings: Overview']"));
 
+  await click(find(nav, ".settings-nav-item", "Machines & Models"));
   await click(find(view, "button", "+ Add machine"));
   const settingsMachines = find(view, "[aria-label='Settings: Machines & Models']");
   const addMachine = find(settingsMachines, "dialog[open][aria-label='Add machine']");
@@ -2393,41 +2654,31 @@ test("Settings Templates preserves Team cliOrder/overrides/skills, wires Role de
   assert.equal(settingsMachines.contains(addMachine), false);
   assert.equal(view.querySelectorAll("aside[aria-label='Settings navigation']").length, 1);
 
-  await type(find(nav, "input[aria-label='Search settings']"), "template");
-  assert.equal(all(nav, ".settings-nav-item").length, 1);
-  await click(find(nav, ".settings-nav-item", "Templates"));
-
-  const templatesMain = find(view, "[aria-label='Settings: Templates']");
-  const teamDetails = await openTemplateDetails(templatesMain, "team", "Standard Dev");
-  await click(find(teamDetails, "button", "Edit team"));
-  await type(find(templatesMain, "#tpl-team-name"), "Standard Dev v2");
-  await click(find(templatesMain, "button", "Save template"));
-  await until(view, () => scenario.teams.get("team:tpl1")!.config.name === "Standard Dev v2");
-  assert.deepEqual(scenario.teams.get("team:tpl1")!.config.roles, [{
-    roleId: "role:rd",
-    count: 2,
-    cliOrder: [p1.id, p2.id],
-    overrides: "Follow strict TDD",
-    skills: [{ packId: "skill-pack:common", skill: "review" }],
-  }]);
-
-  assert.ok(find(view, ".toast-item[role='status']", /^Updated template "Standard Dev v2"$/));
-  await click(find(templatesMain, "button[aria-label='Default model for QA']"));
-  const rolePop = find(page.document.body as unknown as Element, ".combo-popover");
-  await click(find(rolePop, "[role='option']", "opus"));
+  await type(find(nav, "input[aria-label='Search settings']"), "Standard Dev");
+  assert.equal(nav.querySelectorAll("[role='option']").length, 0);
+  await type(find(nav, "input[aria-label='Search settings']"), "");
+  const rolesNav = find(nav, ".settings-nav-item", "Roles");
+  assert.equal(find(rolesNav, ".settings-nav-right").textContent, "3");
+  await click(rolesNav);
+  const rolesMain = find(view, "[aria-label='Settings: Roles']");
+  assert.doesNotMatch(rolesMain.textContent!, /Organization|Templates|Standard Dev/);
+  const roleModal = await openRoleDetails(rolesMain, "QA");
+  await click(find(roleModal, "button[aria-label='Default model for QA']"));
+  await click(find(roleModal, "[role='listbox'][aria-label='Default model for QA'] [role='option']", "opus"));
+  await click(find(roleModal, "button", "Save role"));
   assert.equal(JSON.parse(page.localStorage.getItem("troupe.roleDefaultModels") ?? "{}")["role:qa"], p2.id);
-  const drawer = await openTemplateDetails(templatesMain, "role", "RD");
-  await click(find(drawer, "button[aria-label='Default model for RD']"));
-  await click(find(drawer, "[role='option']", "opus"));
+  await click(find(roleModal, "[role='listbox'][aria-label='Global roles'] [role='option']", "RD"));
+  await click(find(roleModal, "button[aria-label='Default model for RD']"));
+  await click(find(roleModal, "[role='listbox'][aria-label='Default model for RD'] [role='option']", "opus"));
+  await click(find(roleModal, "button", "Save role"));
   assert.equal(JSON.parse(page.localStorage.getItem("troupe.roleDefaultModels") ?? "{}")["role:rd"], p2.id);
-  await click(find(drawer, "button[aria-label='Close role details']"));
+  await click(find(roleModal, "button", /^Close$/));
 
   await click(find(nav, "button", "Back to app"));
   assert.equal(view.querySelectorAll("aside[aria-label='App sidebar']").length, 1);
 
   await click(find(view, "aside.sidebar button[aria-label='New project']"));
   const modal = find(view, "[aria-label='Create Project & Team']");
-  await click(find(modal, "button[role='switch']"));
   await click(find(modal, "button.role-toggle", "QA"));
   const qaModelBtn = find(modal, "button[aria-label='QA model']");
   assert.match(qaModelBtn.textContent!, /opus/);
@@ -2447,7 +2698,7 @@ test("New role validates the form, preserves edits on RPC failure, then saves an
   const { scenario } = roleConfigScenario();
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, ".settings-nav-item", "Templates"));
+  await click(find(view, ".settings-nav-item", "Roles"));
   await click(find(view, "button", /^New role$/));
   const form = find(view, "dialog[open] form");
   const name = find<HTMLInputElement>(form, "#tpl-role-name");
@@ -2458,7 +2709,7 @@ test("New role validates the form, preserves edits on RPC failure, then saves an
   assert.deepEqual(scenario.requests("role.create"), []);
   await type(name, "  Writer  ");
   await type(instructions, "Write the release notes.");
-  await click(find(form, "input[type=checkbox]"));
+  await click(find(form, "button", /^Read-only$/));
   scenario.control.handle("role.create", () => { throw new FakeRpcError("Name already exists", -32602); });
   await click(find(form, "button", "Save role"));
   assert.match(find(form, "[role=alert]").textContent!, /Name already exists/);
@@ -2474,8 +2725,11 @@ test("New role validates the form, preserves edits on RPC failure, then saves an
     name: "Release writer", instructions: "Write the release notes.", writesCode: false,
   });
   assert.ok(find(view, ".toast-item[role='status']", /^Created role "Release writer"$/));
-  assert.ok(find(view, "button[aria-label='View role Release writer']"));
-  assert.equal(view.querySelector("dialog[open]"), null);
+  const createdModal = find(view, "dialog[open][aria-label='Global Roles']");
+  assert.equal(find<HTMLInputElement>(createdModal, "#tpl-role-name").value, "Release writer");
+  await click(find(createdModal, "button", /^Close$/));
+  assert.ok(find(view, "button[aria-label='Edit role Release writer']"));
+  assert.equal(view.querySelector("dialog[open]") === null, true);
 });
 
 test("Tracker URL guidance is available when creating a Project from the sidebar", limit, async t => {
@@ -2545,7 +2799,7 @@ test("Manager model switch notification includes launch flags and custom label",
   assert.equal(find(view, ".toast-item").textContent, "Manager switched to worker · gpt-6.3-astra · max · -p custom · Work");
 });
 
-test("+ New project modal preserves Git flag in sidebar, resets isGit on manual path edit, and saves non-colliding templates", limit, async t => {
+test("+ New project modal preserves Git flag in sidebar, resets isGit on manual path edit, and saves selected roles", limit, async t => {
   const scenario = v2Scenario();
   scenario.storeProfile({ id: "any", config: { cli: "agy", name: "Any", model: "legacy", flags: [] } });
   scenario.storeMachine({
@@ -2566,11 +2820,6 @@ test("+ New project modal preserves Git flag in sidebar, resets isGit on manual 
   });
   scenario.storeRole({ id: "role:rd", config: { name: "RD", instructions: "Write code", writesCode: true } });
   scenario.storeRole({ id: "role:rev", config: { name: "Reviewer", instructions: "Review PRs", writesCode: false } });
-  scenario.storeTeam({
-    id: "team:existing",
-    projectId: null,
-    config: { name: "Custom Team 2", roles: [{ roleId: "role:rd", count: 1, cliOrder: ["cli-profile:p1"], overrides: "", skills: [] }] },
-  });
   const existing: Project = {
     id: "project:existing", hostingAccess: "unsupported",
     config: { name: "existing", primaryMachineId: "machine:dev", repositories: [{ machineId: "machine:dev", path: "/srv/existing" }] },
@@ -2605,11 +2854,10 @@ test("+ New project modal preserves Git flag in sidebar, resets isGit on manual 
   await until(view, () => scenario.control.requests.some(request =>
     request.method === "project.probeDirectory" && request.params.input.path === "/srv/api-service"));
 
-  await click(find(modal, "button[role='switch']"));
-  await type(find(modal, "select[aria-label='RD count']"), "2");
-  await click(find(modal, "button", "+ Save as template"));
-  await until(view, () => scenario.requests("team.create").length === 1);
-  assert.equal((scenario.requests("team.create")[0] as { config: { name: string } }).config.name, "Custom Team 3");
+  await click(find(modal, "button.role-toggle", "RD"));
+  await click(find(modal, "button.role-toggle", "Reviewer"));
+  await pickStartup(startupButton(modal, "RD"), 2);
+  assert.deepEqual(scenario.requests("team.create"), []);
 
   await click(find(modal, "button", "Create & Start Chat"));
   await until(view, () => view.querySelectorAll("[aria-label='Create Project & Team']").length === 0);
@@ -2620,6 +2868,7 @@ test("+ New project modal preserves Git flag in sidebar, resets isGit on manual 
     repositories: [{ machineId: "machine:registered-desktop", path: "/srv/api-service" }],
   });
   assert.ok(find(view, ".tree-project-row", "api-service"));
+  assert.equal(scenario.requests("team.create").length, 1);
   for (const team of scenario.requests("team.create") as { config: Team["config"] }[]) {
     assert.deepEqual(team.config.roles.map(role => role.cliOrder), [["cli-profile:p1"], ["cli-profile:p1"]]);
   }
@@ -2631,7 +2880,7 @@ test("+ New project modal preserves Git flag in sidebar, resets isGit on manual 
   assert.ok(find(view, ".tree-project-kind svg"));
 });
 
-test("Templates editors reset state across entries and stale/empty role defaults fall back cleanly without mutating frozen worktree teams", limit, async t => {
+test("Role editors reset state across entries and stale/empty role defaults fall back cleanly without mutating frozen worktree teams", limit, async t => {
   const scenario = v2Scenario();
   scenario.storeMachine({
     id: "machine:dev",
@@ -2656,25 +2905,6 @@ test("Templates editors reset state across entries and stale/empty role defaults
   scenario.storeRole(rdRole);
   scenario.storeRole(revRole);
   scenario.storeRole(qaRole);
-
-  const alphaTeam: Team = {
-    id: "team:alpha",
-    projectId: null,
-    config: {
-      name: "Alpha Team",
-      roles: [{ roleId: "role:rd", count: 3, cliOrder: [p1.id], overrides: "Alpha override", skills: [] }],
-    },
-  };
-  const betaTeam: Team = {
-    id: "team:beta",
-    projectId: null,
-    config: {
-      name: "Beta Team",
-      roles: [{ roleId: "role:rev", count: 1, cliOrder: [p2.id], overrides: "Beta override", skills: [{ packId: "pack:1", skill: "audit" }] }],
-    },
-  };
-  scenario.storeTeam(alphaTeam);
-  scenario.storeTeam(betaTeam);
 
   const project: Project = {
     id: "project:p1",
@@ -2743,33 +2973,23 @@ test("Templates editors reset state across entries and stale/empty role defaults
   assert.equal(scenario.requests("team.update").length, 0);
 
   await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, "aside[aria-label='Settings navigation'] .settings-nav-item", "Templates"));
-  const templatesMain = find(view, "[aria-label='Settings: Templates']");
+  await click(find(view, "aside[aria-label='Settings navigation'] .settings-nav-item", "Roles"));
+  const rolesMain = find(view, "[aria-label='Settings: Roles']");
 
-  assert.match(find(templatesMain, "button[aria-label='Default model for Reviewer']").textContent!, /gpt-5\.4/);
+  assert.match(find(rolesMain, "button[aria-label='Edit role Reviewer']").textContent!, /gpt-5\.4/);
 
-  await click(find(await openTemplateDetails(templatesMain, "team", "Alpha Team"), "button", "Edit team"));
-  assert.equal(find<HTMLInputElement>(templatesMain, "#tpl-team-name").value, "Alpha Team");
-  await type(find(templatesMain, "#tpl-team-name"), "Unsaved team name");
-  await click(find(templatesMain, "button", /^Cancel$/));
-  await click(find(await openTemplateDetails(templatesMain, "team", "Beta Team"), "button", "Edit team"));
-  assert.equal(find<HTMLInputElement>(templatesMain, "#tpl-team-name").value, "Beta Team");
-  await click(find(templatesMain, "button", "Save template"));
-  await until(view, () => scenario.requests("team.update").length === 1);
-  assert.equal(scenario.teams.get("team:beta")!.config.name, "Beta Team");
-  assert.deepEqual(scenario.teams.get("team:beta")!.config.roles, betaTeam.config.roles);
-
-  await click(find(await openTemplateDetails(templatesMain, "role", "RD"), "button", "Edit role"));
-  assert.equal(find<HTMLInputElement>(templatesMain, "#tpl-role-name").value, "RD");
-  await type(find(templatesMain, "#tpl-role-name"), "Unsaved role name");
-  await click(find(templatesMain, "button", /^Cancel$/));
-  await click(find(await openTemplateDetails(templatesMain, "role", "Reviewer"), "button", "Edit role"));
-  assert.equal(find<HTMLInputElement>(templatesMain, "#tpl-role-name").value, "Reviewer");
-  await click(find(templatesMain, "button", "Save role"));
+  const rdDrawer = await openRoleDetails(rolesMain, "RD");
+  assert.equal(find<HTMLInputElement>(rdDrawer, "#tpl-role-name").value, "RD");
+  await type(find(rdDrawer, "#tpl-role-name"), "Unsaved role name");
+  await click(find(rdDrawer, "button", /^Close$/));
+  const revDrawer = await openRoleDetails(rolesMain, "Reviewer");
+  assert.equal(find<HTMLInputElement>(revDrawer, "#tpl-role-name").value, "Reviewer");
+  await type(find(revDrawer, "#tpl-role-instructions"), "Audit diffs carefully\nVerify checks");
+  await click(find(revDrawer, "button", "Save role"));
   await until(view, () => scenario.requests("role.update").length === 1);
   assert.ok(find(view, ".toast-item[role='status']", /^Updated role "Reviewer"$/));
   assert.equal(scenario.roles.get("role:rev")!.config.name, "Reviewer");
-  assert.equal(scenario.roles.get("role:rev")!.config.instructions, "Audit diffs carefully");
+  assert.equal(scenario.roles.get("role:rev")!.config.instructions, "Audit diffs carefully\nVerify checks");
   assert.equal(scenario.roles.get("role:rev")!.config.writesCode, false);
 });
 
@@ -2851,7 +3071,7 @@ test("useMachineRoutes isolates per-machine register failures, clears transient 
   assert.equal(removed.filter(id => id === "core:shared").length, 1);
 });
 
-test("deleted CliProfile IDs are filtered from cliOrder across template edit, template-to-project creation, draft IdleRole update, and Manager switch", limit, async t => {
+test("deleted CliProfile IDs are filtered from cliOrder across draft IdleRole update and Manager switch", limit, async t => {
   page.localStorage.removeItem("troupe.roleDefaultModels");
   const scenario = v2Scenario();
   scenario.storeMachine({
@@ -2877,20 +3097,6 @@ test("deleted CliProfile IDs are filtered from cliOrder across template edit, te
   scenario.storeRole(rdRole);
   scenario.storeRole(qaRole);
   scenario.storeRole(revRole);
-
-  const staleTemplate: Team = {
-    id: "team:stale-tpl",
-    projectId: null,
-    config: {
-      name: "Stale Template",
-      roles: [
-        { roleId: "role:rd", count: 2, cliOrder: ["cli-profile:deleted", p2.id], overrides: "Keep overrides", skills: [{ packId: "pack:1", skill: "tdd" }] },
-        { roleId: "role:qa", count: 1, cliOrder: ["cli-profile:deleted"], overrides: "", skills: [] },
-        { roleId: "role:rev", count: 1, cliOrder: ["cli-profile:deleted"], overrides: "", skills: [] },
-      ],
-    },
-  };
-  scenario.storeTeam(staleTemplate);
 
   const existingProject: Project = {
     id: "project:draft",
@@ -2956,49 +3162,6 @@ test("deleted CliProfile IDs are filtered from cliOrder across template edit, te
   await click(find(mgrPop2, "[role='option']", "opus"));
   await until(view, () => scenario.sessions.get("session:1")!.currentProfileId === p2.id);
   assert.deepEqual(scenario.managers.get("manager:m1")!.config.cliOrder, ["cli-profile:deleted", p1.id]);
-
-  await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, "aside[aria-label='Settings navigation'] .settings-nav-item", "Templates"));
-  const templatesMain = find(view, "[aria-label='Settings: Templates']");
-
-  await click(find(await openTemplateDetails(templatesMain, "team", "Stale Template"), "button", "Use in new project"));
-  const modal = find(view, "[aria-label='Create Project & Team']");
-  await type(find(modal, "#project-folder-input"), "/srv/from-stale");
-  await click(find(modal, "button", "+ Save as template"));
-  await until(view, () => scenario.requests("team.create").length === 1);
-  const savedTpl = scenario.requests("team.create")[0] as { config: Team["config"] };
-  assert.deepEqual(savedTpl.config.roles[0].cliOrder, [p2.id]);
-  assert.equal(savedTpl.config.roles[0].overrides, "Keep overrides");
-  assert.deepEqual(savedTpl.config.roles[0].skills, [{ packId: "pack:1", skill: "tdd" }]);
-  assert.deepEqual(savedTpl.config.roles[1].cliOrder, [p2.id]);
-  assert.deepEqual(savedTpl.config.roles[2].cliOrder, [p1.id]);
-
-  await click(find(modal, "button", "Create & Start Chat"));
-  await until(view, () => view.querySelectorAll("[aria-label='Create Project & Team']").length === 0);
-  assert.equal(scenario.requests("project.create").length, 1);
-  assert.equal(scenario.requests("team.create").length, 2);
-  assert.equal(scenario.requests("manager.create").length, 1);
-  assert.equal(scenario.requests("session.create").length, 1);
-  const createdProjTeam = scenario.requests("team.create")[1] as { config: Team["config"] };
-  assert.deepEqual(createdProjTeam.config.roles[0].cliOrder, [p2.id]);
-  assert.deepEqual(createdProjTeam.config.roles[1].cliOrder, [p2.id]);
-  assert.deepEqual(createdProjTeam.config.roles[2].cliOrder, [p1.id]);
-
-  await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, "aside[aria-label='Settings navigation'] .settings-nav-item", "Templates"));
-  const templatesMain2 = find(view, "[aria-label='Settings: Templates']");
-  await click(find(await openTemplateDetails(templatesMain2, "team", "Stale Template"), "button", "Edit team"));
-  await click(find(templatesMain2, "button", "Save template"));
-  await until(view, () => scenario.teams.get("team:stale-tpl")!.config.roles.every(r => !r.cliOrder.includes("cli-profile:deleted")));
-  assert.deepEqual(scenario.teams.get("team:stale-tpl")!.config.roles, [
-    { roleId: "role:rd", count: 2, cliOrder: [p2.id], overrides: "Keep overrides", skills: [{ packId: "pack:1", skill: "tdd" }] },
-    { roleId: "role:qa", count: 1, cliOrder: [p2.id], overrides: "", skills: [] },
-    { roleId: "role:rev", count: 1, cliOrder: [p1.id], overrides: "", skills: [] },
-  ]);
-  await click(find(templatesMain2, "button[aria-label='Use Stale Template in new project']"));
-  const fromShortcut = find(view, "[aria-label='Create Project & Team']");
-  assert.equal(find<HTMLSelectElement>(fromShortcut, "select[aria-label='RD count']").value, "2");
-  await click(find(fromShortcut, "button", "Cancel"));
 });
 
 function roleConfigScenario() {
@@ -3093,19 +3256,23 @@ test("Project home opens an available Manager team and uses the registered role 
   }));
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, ".settings-trigger", "Settings"));
-  await click(find(view, ".settings-nav-item", "Templates"));
-  await click(find(view, "button[aria-label='Default model for Reviewer']"));
-  await click(find(document.body, "[role='option']", deep.config.model));
+  await click(find(view, ".settings-nav-item", "Roles"));
+  const reviewerDrawer = await openRoleDetails(view, "Reviewer");
+  await click(find(reviewerDrawer, "button[aria-label='Default model for Reviewer']"));
+  await click(find(reviewerDrawer, "[role='option']", deep.config.model));
+  await click(find(reviewerDrawer, "button", "Save role"));
   await click(find(view, "button", "Back to app"));
   await click(find(view, ".tree-project-row"));
-  const edit = find<HTMLButtonElement>(view, "button[aria-label='Edit team']");
+  const edit = find<HTMLButtonElement>(view, "button[aria-label='Edit roles']");
   await until(view, () => !edit.disabled);
   await click(edit);
-  const panel = find(view, "[aria-label='Edit project team']");
+  const panel = find(view, "dialog.home-team-dialog");
   const managers = find<HTMLSelectElement>(panel, "select");
   assert.equal(managers.value, active.id);
-  assert.ok(find<HTMLOptionElement>(managers, "option", "Legacy (team unavailable)").disabled);
+  assert.ok(find<HTMLOptionElement>(managers, "option", "Legacy (roles unavailable)").disabled);
+  await click(find(panel, "button", /^Add role$/));
   await click(find(panel, "button[aria-label='Add Reviewer']"));
+  await click(find(panel, "[role='tab']", /^Models/));
   const model = find<HTMLButtonElement>(panel, "button[aria-label='Reviewer model 1']");
   assert.ok(model.querySelector(".dot-green[aria-label='online']"));
   assert.equal(find(model, ".model-id").textContent, "deep-model");
@@ -3116,6 +3283,16 @@ test("Project home opens an available Manager team and uses the registered role 
 
 test("Project home promotes a fallback when the primary model is no longer registered", limit, async t => {
   const { scenario, session, project, team, fast } = roleConfigScenario();
+  scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
+    resource: "skillPack",
+    value: {
+      id: "pack:review",
+      config: { name: "Review skills", source: { kind: "directory", path: "/skills/review" }, enabledSkills: ["audit"] },
+      installations: [],
+      skills: [{ name: "audit", description: "", path: "audit/SKILL.md", enabled: true, manualOnly: false, fileCount: 1, totalBytes: 64, scriptPaths: [], executablePaths: [], externalRefs: [] }],
+      teamIds: [team.id],
+    },
+  } } });
   const member = team.config.roles[0];
   member.cliOrder = ["profile:deleted", fast.id];
   const manager: Manager = { id: session.managerId, projectId: project.id, config: {
@@ -3126,44 +3303,138 @@ test("Project home promotes a fallback when the primary model is no longer regis
   scenario.control.handle("project.updateTeam", () => ({ ...board, revision: 2 }));
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, ".tree-project-row"));
-  const edit = find<HTMLButtonElement>(view, "[aria-label='Edit team']");
+  const edit = find<HTMLButtonElement>(view, "[aria-label='Edit roles']");
   await until(view, () => !edit.disabled);
   await click(edit);
-  const panel = find(view, "[aria-label='Edit project team']");
-  const save = find<HTMLButtonElement>(panel, "button", "Save team");
+  const panel = find(view, "dialog.home-team-dialog");
+  const save = find<HTMLButtonElement>(panel, "button", "Save roles");
   assert.ok(save.disabled);
+  await click(find(panel, "[role='tab']", /^Models/));
   const primary = find<HTMLButtonElement>(panel, "button[aria-label='Reviewer model 1']");
   assert.equal(find(primary, ".combo-placeholder").textContent, "Unavailable profile");
   await click(primary);
   const popover = find(document.body, "[role='listbox'][aria-label='Reviewer model 1']");
   await click(find(popover, "[role='option']", "fast-model"));
   assert.equal(save.disabled, false);
-  assert.equal(panel.querySelector("[aria-label='Reviewer model 2']"), null);
+  assert.equal(panel.querySelector("[aria-label='Reviewer model 2']") === null, true);
   await click(save);
   assert.deepEqual(scenario.requests("project.updateTeam"), [{
     projectId: project.id, managerId: manager.id, expectedRevision: 1, roles: [{ ...member, cliOrder: [fast.id] }],
   }]);
 });
 
+test("Clicking a Project reference in RoleConfigModal opens that Project Home team dialog with the Role pre-selected", limit, async t => {
+  const { scenario, session, project, team, reviewer, fast } = roleConfigScenario();
+  const rd: Role = { id: "role:rd", config: { name: "RD", instructions: "Build code", writesCode: true } };
+  scenario.storeRole(rd);
+  const multiRoleTeam: Team = {
+    ...team,
+    config: {
+      ...team.config,
+      roles: [
+        { roleId: rd.id, count: 1, cliOrder: [fast.id], overrides: "", skills: [] },
+        { roleId: reviewer.id, count: 0, cliOrder: [fast.id], overrides: "Check accessibility", skills: [] },
+      ],
+    },
+  };
+  scenario.storeTeam(multiRoleTeam);
+  const manager: Manager = { id: session.managerId, projectId: project.id, config: {
+    name: "Delivery", defaultTeamId: multiRoleTeam.id, cliOrder: [fast.id], scope: "", handbook: "",
+  } };
+  scenario.storeManager(manager);
+  const board = {
+    projectId: project.id, widgets: [], layout: [], snapshots: {}, customWidgets: [], approvals: [], diagnostics: {},
+    managers: [manager], teams: [multiRoleTeam], integrationBranch: "main", revision: 1, undoDepth: 0,
+  };
+  scenario.control.handle("projectBoard.get", () => board);
+  const { view } = await mountWorkspace(t, scenario);
+  await click(find(view, ".settings-trigger", "Settings"));
+  await click(find(view, ".settings-nav-item", "Roles"));
+  const modal = await openRoleDetails(view, "Reviewer");
+  await click(find(modal, "button", project.config.name));
+  await until(view, () => Boolean(view.querySelector("dialog.home-team-dialog")));
+  const teamDialog = find(view, "dialog.home-team-dialog");
+  assert.equal(teamDialog.querySelector(".home-team-detail-title h3")?.textContent, "Reviewer",
+    "Jumping from Role modal Used by Project must pre-select that Role in ProjectHomeTeam");
+});
+
+test("Navigating away while projectBoard.get is pending cancels openProjectTeamRequest so returning does not pop the Team dialog", limit, async t => {
+  const { scenario, session, project, team, reviewer, fast } = roleConfigScenario();
+  const multiRoleTeam: Team = {
+    ...team,
+    config: {
+      ...team.config,
+      roles: [{ roleId: reviewer.id, count: 0, cliOrder: [fast.id], overrides: "Check accessibility", skills: [] }],
+    },
+  };
+  scenario.storeTeam(multiRoleTeam);
+  const manager: Manager = { id: session.managerId, projectId: project.id, config: {
+    name: "Delivery", defaultTeamId: multiRoleTeam.id, cliOrder: [fast.id], scope: "", handbook: "",
+  } };
+  scenario.storeManager(manager);
+  const board: ProjectBoardState = {
+    projectId: project.id, widgets: [], layout: [], snapshots: {}, customWidgets: [], approvals: [], diagnostics: {},
+    managers: [manager], teams: [multiRoleTeam], integrationBranch: "main", revision: 1, undoDepth: 0,
+  };
+  let boardMode: "ready" | "empty" = "ready";
+  scenario.control.handle("projectBoard.get", () => (
+    boardMode === "empty" ? { ...board, managers: [], teams: [] } : board
+  ));
+  const releaseFirst = scenario.control.hold("projectBoard.get");
+
+  const { view } = await mountWorkspace(t, scenario);
+  await click(find(view, ".settings-trigger", "Settings"));
+  await click(find(view, ".settings-nav-item", "Roles"));
+  const drawer = await openRoleDetails(view, "Reviewer");
+  await click(find(drawer, "button", project.config.name));
+  await scenario.control.until(() => scenario.requests("projectBoard.get").length >= 1);
+  assert.ok(view.querySelector("main[aria-label='Project home']"));
+  assert.equal(view.querySelector("dialog.home-team-dialog") === null, true);
+
+  await click(find(view, ".settings-trigger", "Settings"));
+  await act(async () => releaseFirst());
+  await click(find(view, "button", "Back to app"));
+  await click(find(view, ".tree-project-row"));
+  await until(view, () => !find<HTMLButtonElement>(view, "button[aria-label='Edit roles']").disabled);
+  assert.equal(view.querySelector("dialog.home-team-dialog") === null, true,
+    "Leaving ProjectHome before projectBoard.get resolves must clear openProjectTeamRequest");
+
+  boardMode = "empty";
+  await click(find(view, ".settings-trigger", "Settings"));
+  await click(find(view, ".settings-nav-item", "Roles"));
+  const drawer2 = await openRoleDetails(view, "Reviewer");
+  await click(find(drawer2, "button", project.config.name));
+  await until(view, () => Boolean(view.querySelector("main[aria-label='Project home']")) && !view.textContent!.includes("Loading project board..."));
+  assert.equal(view.querySelector("dialog.home-team-dialog") === null, true);
+
+  boardMode = "ready";
+  await click(find(view, ".settings-trigger", "Settings"));
+  await click(find(view, "button", "Back to app"));
+  await click(find(view, ".tree-project-row"));
+  await until(view, () => !find<HTMLButtonElement>(view, "button[aria-label='Edit roles']").disabled);
+  assert.equal(view.querySelector("dialog.home-team-dialog") === null, true,
+    "An unmatched openProjectTeamRequest must be consumed and not reopen on later visits");
+});
+
 test("Project home saves registered team roles against the revision at edit time", limit, async t => {
   const { scenario, session, project, team, reviewer, fast, deep } = roleConfigScenario();
-  const shared = { ...team, projectId: null, config: { ...team.config, roles: [] } };
+  const emptyTeam = { ...team, projectId: project.id, config: { ...team.config, roles: [] } };
   const manager: Manager = { id: session.managerId, projectId: project.id, config: {
-    name: "Delivery", defaultTeamId: shared.id, cliOrder: [fast.id], scope: "", handbook: "",
+    name: "Delivery", defaultTeamId: emptyTeam.id, cliOrder: [fast.id], scope: "", handbook: "",
   } };
-  let board: ProjectBoardState = { projectId: project.id, widgets: [], layout: [], snapshots: {}, customWidgets: [], approvals: [], diagnostics: {}, managers: [manager], teams: [shared],
+  let board: ProjectBoardState = { projectId: project.id, widgets: [], layout: [], snapshots: {}, customWidgets: [], approvals: [], diagnostics: {}, managers: [manager], teams: [emptyTeam],
     integrationBranch: "main", revision: 5, undoDepth: 0 };
   scenario.control.handle("projectBoard.get", () => board);
   scenario.control.handle("project.updateTeam", input => {
     if (input.expectedRevision !== board.revision) {
       throw new FakeRpcError("Revision conflict", 1008, { currentRevision: board.revision });
     }
-    const updated = { ...shared, projectId: project.id, config: { ...shared.config, roles: input.roles } };
+    const updated = { ...emptyTeam, projectId: project.id, config: { ...emptyTeam.config, roles: input.roles } };
     return board = { ...board, revision: board.revision + 1, undoDepth: 1, teams: [updated] };
   });
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, ".tree-project-row"));
-  const edit = find<HTMLButtonElement>(view, "button[aria-label='Edit team']");
+  const edit = find<HTMLButtonElement>(view, "button[aria-label='Edit roles']");
   await until(view, () => !edit.disabled);
   async function chooseModel(panel: Element, label: string, modelText: string) {
     await click(find(panel, `button[aria-label='${label}']`));
@@ -3172,9 +3443,11 @@ test("Project home saves registered team roles against the revision at edit time
   }
   async function editRole() {
     await click(edit);
-    const panel = find(view, "[aria-label='Edit project team']");
+    const panel = find(view, "dialog.home-team-dialog");
     assert.equal(all(panel, "label", /^Manager$/).length, 0);
+    await click(find(panel, "button", /^Add role$/));
     await click(find(panel, "[aria-label='Add Reviewer']"));
+    await click(find(panel, "[role='tab']", /^Models/));
     await type(find(panel, "[aria-label='Reviewer startup']"), "3");
     await chooseModel(panel, "Reviewer model 1", "fast-model");
     const addFallback = find(panel, "button[aria-label='Add Reviewer fallback model']");
@@ -3187,22 +3460,23 @@ test("Project home saves registered team roles against the revision at edit time
   board = { ...board, revision: 6, integrationBranch: "release" };
   await act(async () => scenario.control.emit({ kind: "projectBoardChanged", projectId: project.id, revision: 6 }));
   await until(view, () => view.querySelector("[aria-label='Edit integration branch']")?.textContent === "release");
-  await click(find(first, "button", "Save team"));
-  await until(view, () => !first.isConnected && !!view.querySelector("[role='alert']"));
+  await click(find(first, "button", "Save roles"));
+  await until(view, () => first.isConnected && !!first.querySelector("[role='alert']"));
   const roles = [{ roleId: reviewer.id, count: 3, cliOrder: [deep.id, fast.id], overrides: "", skills: [] }];
   const params = { projectId: project.id, managerId: manager.id, roles };
   assert.deepEqual(scenario.requests("project.updateTeam"), [{ ...params, expectedRevision: 5 }]);
-  const second = await editRole();
-  await click(find(second, "button", "Save team"));
-  await until(view, () => !second.isConnected);
+  await click(find(first, "button", "Save roles"));
+  await until(view, () => !first.isConnected);
   assert.deepEqual(scenario.requests("project.updateTeam")[1], { ...params, expectedRevision: 6 });
   await click(edit);
-  const saved = find(view, "[aria-label='Edit project team']");
-  assert.equal(saved.querySelector(".home-team-notice"), null);
+  const saved = find(view, "dialog.home-team-dialog");
+  assert.equal(find(saved, "h2").textContent, `${project.config.name} Roles`);
+  await click(find(saved, "[role='tab']", /^Models/));
   assert.equal(find(find(saved, "button[aria-label='Reviewer model 1']"), ".model-id").textContent, "deep-model");
   assert.equal(find(find(saved, "button[aria-label='Reviewer model 2']"), ".model-id").textContent, "fast-model");
   assert.ok(find(saved, "button[aria-label='Remove Reviewer fallback 1']"));
   await click(find(saved, "[aria-label='Remove Reviewer']"));
+  await click(find(saved, "button", /^Add role$/));
   assert.ok(find(saved, "[aria-label='Add Reviewer']"));
 });
 
@@ -3306,13 +3580,18 @@ test("Active Roles stay on one row as instances grow, shrink and return to on ca
   const row = () => find(sidebar, ".role-strip-row");
   const single = find(row(), "button", /^ReviewerIdle$/);
   assert.equal(single.querySelector(".aggregate-dot"), null);
-  assert.equal(all(row(), ".inline-pills, [aria-expanded]:not([aria-haspopup='menu'])").length, 0);
+  assert.equal(all(row(), ".inline-pills, .role-summary-pill, [aria-expanded]:not([aria-haspopup='menu'])").length, 0);
   assert.equal(find(row(), "button.tree-more[aria-haspopup='menu']").getAttribute("aria-expanded"), "false");
   await click(single);
   assert.ok(find(view, "[aria-label='Pane Reviewer-1']"));
   await click(find(row(), "button[aria-label='Add Reviewer pane']"));
   assert.deepEqual(scenario.requests("pane.create"), [{ worktreeId: first.worktreeId, role: reviewer.id, name: "", machineId: null }]);
   assert.deepEqual(all(row(), ".inline-pills button").map(chip => chip.textContent), ["1", "2"]);
+  const summary = () => find(row(), "button.role-summary-pill");
+  assert.equal(summary().textContent, "2");
+  assert.equal(summary().getAttribute("aria-label"), "Open Reviewer terminals grid · 2 instances");
+  assert.equal(summary().querySelectorAll("svg").length, 0);
+  assert.equal(summary().getAttribute("data-activity"), null);
 
   await act(async () => {
     close(scenario.panes.get("pane:new1")!);
@@ -3328,6 +3607,12 @@ test("Active Roles stay on one row as instances grow, shrink and return to on ca
   const aggregate = find(row(), ".tree-role-row .tree-rail-slot .aggregate-dot");
   const groupButton = find(row(), ".tree-role-row", /^Reviewer$/);
   const overflow = find(row(), ".instance-pill", /^\+2$/);
+  assert.equal(summary().textContent, "6");
+  assert.equal(summary().title, "Open Reviewer terminals grid · 6 instances · 1 waiting for input");
+  assert.equal(summary().getAttribute("aria-label"), summary().title);
+  assert.equal(summary().getAttribute("data-activity"), "blocked");
+  assert.ok(summary().querySelector('svg[width="12"][aria-hidden="true"]'));
+  assert.equal(summary().getAttribute("aria-current"), null);
   assert.equal(groupButton.title, "Reviewer · Waiting for input", "Include the aggregate activity label in the Role tooltip");
   assert.equal(groupButton.getAttribute("aria-description"), "Waiting for input", "Announce the blocked aggregate on the Role button");
   assert.equal(overflow.getAttribute("data-activity"), null, "Only mark overflow when a hidden Pane is blocked");
@@ -3336,10 +3621,12 @@ test("Active Roles stay on one row as instances grow, shrink and return to on ca
   assert.equal(chips[1].getAttribute("data-activity"), "blocked");
   await click(chips[1]);
   assert.equal(chips[1].getAttribute("aria-current"), "true");
+  assert.equal(summary().getAttribute("aria-current"), "true");
   assert.ok(find(view, "[aria-label='Pane Reviewer-2']"));
-  for (const control of [find(row(), "button", /^Reviewer$/), find(row(), "button", /^\+2$/), find(row(), "button[aria-label='Open Reviewer terminals grid']")]) {
+  for (const control of [summary(), groupButton, overflow, find(row(), "button[aria-label='Open Reviewer terminals grid']")]) {
     await click(control);
     assert.ok(find(view, "[aria-label='Reviewer Terminals Grid']"));
+    assert.equal(summary().getAttribute("aria-current"), "true");
     await click(chips[0]);
   }
   await act(async () => {
@@ -3353,6 +3640,7 @@ test("Active Roles stay on one row as instances grow, shrink and return to on ca
   assert.equal(overflow.title, "Open all 6 instances (1 waiting for input)", "Include the hidden blocked Pane count in the overflow tooltip");
   await act(async () => scenario.storePane({ ...instances[4], state: scenario.panes.get(instances[5].id)!.state }));
   assert.equal(overflow.title, "Open all 6 instances (2 waiting for input)", "Count each blocked Pane beyond the first four");
+  assert.equal(summary().getAttribute("aria-label"), "Open Reviewer terminals grid · 6 instances · 2 waiting for input");
   await act(async () => scenario.storePane(instances[4]));
   await act(async () => close(instances[5]));
   const working = find(row(), ".tree-role-row", /^Reviewer$/);
@@ -3360,7 +3648,11 @@ test("Active Roles stay on one row as instances grow, shrink and return to on ca
   assert.equal(working.title, "Reviewer · Working", "Refresh the aggregate tooltip when activity changes");
   assert.equal(working.getAttribute("aria-description"), "Working", "Refresh the accessible description when the blocked Pane closes");
   assert.equal(find(row(), ".instance-pill", /^\+1$/).title, "Open all 5 instances", "Clear the blocked count when no hidden Pane needs input");
+  assert.equal(summary().title, "Open Reviewer terminals grid · 5 instances");
+  assert.equal(summary().querySelectorAll("svg").length, 0);
+  assert.equal(summary().getAttribute("data-activity"), null);
   await act(async () => instances.slice(1).forEach(close));
+  assert.equal(row().querySelectorAll(".role-summary-pill").length, 0);
   assert.ok(find(row(), "button", /^ReviewerIdle$/));
   await act(async () => close(first));
   assert.equal(all(sidebar, ".role-strip-row").length, 0);
@@ -3503,6 +3795,13 @@ test("Role config on an instance keeps its terminal mounted, restores focus and 
   assert.equal(terminalEscape.defaultPrevented, false);
   await click(toggle);
   const drawer = find(split, "[aria-label='Role configuration']");
+  assert.deepEqual(all(drawer, ".role-config-layer").map(layer => [
+    find(layer, "strong").textContent, find(layer, ".badge").textContent,
+  ]), [
+    ["1 · Global role", "Frozen"],
+    ["2 · Project rules", "Live · read on pane launch"],
+    ["3 · Project role rules", "Frozen"],
+  ]);
   assert.ok(screen.closest("[inert]"));
   const close = find(drawer, "button[aria-label='Close role config']");
   assert.equal(document.activeElement, close);
@@ -3631,9 +3930,9 @@ test("Role config follows template changes and switches from a live grid to a fr
     scenario.storeRole({ ...reviewer, config: { ...reviewer.config, instructions: "New instructions" } });
     scenario.storeProject({ ...project, config: { ...project.config, rules: "Latest project rules" } });
   });
-  assert.match(drawer.textContent!, /Template updated since task start/);
+  assert.match(drawer.textContent!, /Global role updated since task start/);
   await click(find(drawer, "button", "Composed preview"));
-  assert.equal(find(drawer, "pre").textContent, "## Review changes\n\nCheck error paths\n\nLatest project rules");
+  assert.equal(find(drawer, "pre").textContent, "## Review changes\n\nLatest project rules\n\nCheck error paths");
   await click(find(view, ".session-view-switch button[value=board]"));
   await click(find(view, ".pcb-hit", "Expert"));
   const standby = find(view, "[aria-label='Expert standby']");
@@ -3644,14 +3943,14 @@ test("Role config follows template changes and switches from a live grid to a fr
   assert.ok(standby.contains(addedDrawer), "Reopening the same standby role keeps its configuration open");
   assert.match(addedDrawer.textContent!, /Investigate incidents/);
   assert.match(addedDrawer.textContent!, /Trace results/);
-  assert.match(addedDrawer.textContent!, /Original role template was deleted/);
-  assert.equal(all(addedDrawer, "button", /Edit template/).length, 0);
+  assert.match(addedDrawer.textContent!, /Original global role was deleted/);
+  assert.equal(all(addedDrawer, "button", /Edit role/).length, 0);
   await click(find(addedDrawer, "button", "Composed preview"));
-  assert.equal(find(addedDrawer, "pre").textContent, "Investigate incidents\n\nTrace results\n\nLatest project rules");
+  assert.equal(find(addedDrawer, "pre").textContent, "Investigate incidents\n\nLatest project rules\n\nTrace results");
   assert.deepEqual(scenario.requests("team.resolveRole"), []);
 });
 
-test("Role config copies the resolved draft prompt and opens its template editor once", limit, async t => {
+test("Role config copies the resolved draft prompt and opens its role editor once", limit, async t => {
   const { scenario, team } = roleConfigScenario();
   const expert = { id: "role:expert", config: { name: "Expert", instructions: "Research incidents" } };
   scenario.storeRole(expert);
@@ -3675,27 +3974,27 @@ test("Role config copies the resolved draft prompt and opens its template editor
   await until(view, () => !!view.querySelector('.toast-item[role="alert"] textarea'));
   assert.equal(find<HTMLTextAreaElement>(view, '.toast-item[role="alert"] textarea').value, resolved);
   assert.match(drawer.textContent!, /Changes apply to new tasks/);
-  await click(find(drawer, "button", "Edit template in Settings"));
-  const templates = find(view, "[aria-label='Settings: Templates']");
-  const name = find<HTMLInputElement>(templates, "#tpl-role-name");
+  await click(find(drawer, "button", "Edit role in Settings"));
+  const rolesPage = find(view, "[aria-label='Settings: Roles']");
+  const name = find<HTMLInputElement>(rolesPage, "#tpl-role-name");
   assert.equal(name.value, "Reviewer");
-  assert.equal(document.activeElement, name);
-  await click(find(templates, "button", /^Cancel$/));
+  assert.equal(document.activeElement === name, true);
+  await click(find(rolesPage, "button", /^Close$/));
   await click(find(view, ".settings-nav-item", "Machines & Models"));
-  await click(find(view, ".settings-nav-item", "Templates"));
-  assert.ok(!view.querySelector("#tpl-role-name"), "Returning to Templates in Settings must preserve dismissal of initialRoleId");
+  await click(find(view, ".settings-nav-item", "Roles"));
+  assert.equal(view.querySelector("#tpl-role-name") === null, true, "Returning to Roles in Settings must preserve dismissal of initialRoleId");
   await click(find(view, "button", "Back to app"));
   await click(find(view, ".tree-idle-chip", "Expert"));
   await click(find(view, "button", /^Role config$/));
-  await click(find(view, "button", "Edit template in Settings"));
+  await click(find(view, "button", "Edit role in Settings"));
   const nextName = find<HTMLInputElement>(view, "#tpl-role-name");
   assert.equal(nextName.value, expert.config.name);
-  assert.equal(document.activeElement, nextName, "Focus the next Role requested from its configuration");
-  await click(find(view, "button", /^Cancel$/));
+  assert.equal(document.activeElement === nextName, true, "Focus the next Role requested from its configuration");
+  await click(find(view, "button", /^Close$/));
   await click(find(view, "button", "Back to app"));
   await click(find(view, "button.settings-trigger", "Settings"));
-  await click(find(view, ".settings-nav-item", "Templates"));
-  assert.equal(view.querySelector("#tpl-role-name"), null);
+  await click(find(view, ".settings-nav-item", "Roles"));
+  assert.equal(view.querySelector("#tpl-role-name") === null, true);
 });
 
 async function treeMenu(row: HTMLElement) {
@@ -3945,18 +4244,14 @@ function projectSettingsScenario() {
   const member = { ...team.config.roles[0], cliOrder: [fast.id, spare.id, deep.id] as [string, string, string] };
   const projectTeam = { ...team, config: { ...team.config, roles: [member] } };
   scenario.storeTeam(projectTeam);
-  const template: Team = { id: "team:shared", projectId: null, config: { name: "Shared QA", roles: [
-    { roleId: qa.id, count: 4, cliOrder: [deep.id, fast.id], overrides: "Exercise retries", skills: [] },
-  ] } };
-  scenario.storeTeam(template);
   const manager: Manager = { id: session.managerId, projectId: project.id, config: {
     name: "Review manager", scope: "Review", handbook: "Ask for tests", defaultTeamId: team.id, cliOrder: [fast.id],
   } };
   scenario.storeManager(manager);
   scenario.publish({ resource: "skillPack", value: { id: "pack:review", config: { name: "Review skills",
     source: { kind: "directory", path: "/skills" }, enabledSkills: ["audit", "report"] },
-    skills: ["audit", "report"].map(name => ({ name, path: name, enabled: true })), installations: [], teamIds: [team.id] } });
-  return { scenario, project, team: projectTeam, manager, member, template, fast, deep, spare };
+    skills: ["audit", "report"].map(name => ({ name, description: "", path: name, enabled: true, manualOnly: false, fileCount: 1, totalBytes: 64, scriptPaths: [], executablePaths: [], externalRefs: [] })), installations: [], teamIds: [team.id] } });
+  return { scenario, project, team: projectTeam, manager, member, fast, deep, spare };
 }
 
 async function openProjectSettings(t: TestContext, scenario: ReturnType<typeof v2Scenario>, name?: string) {
@@ -3967,7 +4262,7 @@ async function openProjectSettings(t: TestContext, scenario: ReturnType<typeof v
   const tab = (label: string) => click(find(dialog, "[role='tab']", label));
   const save = () => click(find(dialog, "button", "Save changes"));
   const teamName = () => find<HTMLInputElement>(dialog, "[name='teamName']");
-  const startup = (role: string) => find<HTMLSelectElement>(dialog, `[aria-label='${role} startup']`);
+  const startup = (role: string) => startupButton(dialog, role);
   assert.equal(find(dialog, "[role='tab'][aria-selected='true']").textContent, "General");
   return { client, view, dialog, tab, save, teamName, startup };
 }
@@ -3982,31 +4277,30 @@ test("Edit project settings edits the Manager's project Team and preserves Role 
   await tab("Team & roles");
   assert.equal(teamName().value, team.config.name);
   assert.match(dialog.textContent!, /Applies to new tasks\. Running Worktrees keep their frozen team\./);
-  const details = find<HTMLDetailsElement>(dialog, "details", "Overrides & skills");
+  const details = find<HTMLDetailsElement>(dialog, "details", "Project role rules & skills");
   assert.equal(details.open, false);
-  assert.equal(startup("Reviewer").value, "2");
-  assert.deepEqual([...startup("Reviewer").options].map(option => option.text), [
-    "On-demand (0)", "Pre-start ×1", "Pre-start ×2", "Pre-start ×3", "Pre-start ×4", "Pre-start ×5",
-  ]);
+  assert.equal(startup("Reviewer").textContent, "Pre-start ×2");
+  assert.ok(details.previousElementSibling?.matches(".member-grid-row"));
+  assert.ok(details.closest(".settings-group")?.querySelector(".role-strip"));
   await type(teamName(), "Review and QA");
-  await type(startup("Reviewer"), "0");
-  await type(startup("Reviewer"), "5");
+  await pickStartup(startup("Reviewer"), 0);
+  await pickStartup(startup("Reviewer"), 5);
   await click(find(dialog, "button[aria-label='QA']"));
-  assert.equal(startup("QA").value, "0");
-  assert.equal(find(find(dialog, ".project-team-role", "Reviewer"), ".badge").textContent, "Read-only");
-  assert.equal(find(find(dialog, ".project-team-role", "QA"), ".badge").textContent, "Code");
-  await type(startup("QA"), "3");
+  assert.equal(startup("QA").textContent, "On-demand");
+  assert.equal(find(find(dialog, ".member-grid-row", "Reviewer"), ".member-role-access").textContent, "Read-only");
+  assert.equal(find(find(dialog, ".member-grid-row", "QA"), ".member-role-access").textContent, "Code");
+  await pickStartup(startup("QA"), 3);
   const reset = find<HTMLButtonElement>(dialog, "button", "Set all to on-demand");
   await click(reset);
   assert.ok(reset.disabled);
-  assert.equal(startup("Reviewer").value, "0");
-  assert.equal(startup("QA").value, "0");
+  assert.equal(startup("Reviewer").textContent, "On-demand");
+  assert.equal(startup("QA").textContent, "On-demand");
   await click(find(dialog, "button[aria-label='QA']"));
   assert.equal(dialog.querySelector("[aria-label='QA startup']"), null);
   await click(find(dialog, "button[aria-label='Reviewer model']"));
   await click(find(document.body, "[role='option']", "new-model"));
   await click(find(details, "summary"));
-  const overrides = find<HTMLTextAreaElement>(details, "[aria-label='Reviewer overrides']");
+  const overrides = find<HTMLTextAreaElement>(details, "[aria-label='Reviewer project role rules']");
   assert.equal(overrides.value, member.overrides);
   await type(overrides, "Check retries too");
   assert.ok(find<HTMLInputElement>(find(details, "label", "audit"), "input").checked);
@@ -4014,7 +4308,7 @@ test("Edit project settings edits the Manager's project Team and preserves Role 
   await tab("General");
   await tab("Team & roles");
   assert.equal(teamName().value, "Review and QA");
-  assert.equal(startup("Reviewer").value, "0");
+  assert.equal(startup("Reviewer").textContent, "On-demand");
   assert.match(find(dialog, "button[aria-label='Reviewer model']").textContent!, /new-model/);
   await click(find(dialog, "button[aria-label='QA']"));
   await save();
@@ -4029,58 +4323,64 @@ test("Edit project settings edits the Manager's project Team and preserves Role 
   for (const method of ["project.update", "team.create", "manager.update"]) assert.deepEqual(scenario.requests(method), []);
 });
 
-test("Edit project settings applies a global template to the draft and saves an empty Manager-only Team", limit, async t => {
-  const { scenario, team, template } = projectSettingsScenario();
-  const { dialog, tab, save, teamName, startup } = await openProjectSettings(t, scenario);
+test("Edit project settings keeps an existing startup count above five until explicitly changed", limit, async t => {
+  const { scenario, team, member } = projectSettingsScenario();
+  scenario.storeTeam({ ...team, config: { ...team.config, roles: [{ ...member, count: 8 }] } });
+  const { dialog, tab, startup } = await openProjectSettings(t, scenario);
   await tab("Team & roles");
-  await click(find(dialog, "button", template.config.name));
+  const trigger = startup("Reviewer");
+  await click(trigger);
+  const selected = find(dialog, "[role='option'][aria-selected=true]");
+  assert.equal(selected.getAttribute("aria-label"), "Pre-start ×8");
+  assert.ok(document.activeElement === selected);
+  await menuKey(selected, "Escape");
+  assert.equal(trigger.textContent, "Pre-start ×8");
+  await pickStartup(trigger, 0);
+  assert.equal(trigger.textContent, "On-demand");
+  await click(trigger);
+  assert.equal(dialog.querySelector("[role='option'][value='8']"), null);
+  await tab("General");
+  assert.equal(dialog.querySelector("[role='listbox']"), null);
+  assert.deepEqual(scenario.requests("team.update"), []);
+});
+
+test("Edit project settings ignores a legacy global Team and saves an empty Manager-only Team", limit, async t => {
+  const { scenario, team } = projectSettingsScenario();
+  scenario.storeTeam({ ...team, id: "team:old", projectId: null, config: { ...team.config, name: "Shared QA" } });
+  const { dialog, tab, save, teamName } = await openProjectSettings(t, scenario);
+  await tab("Team & roles");
+  assert.doesNotMatch(dialog.textContent!, /Shared QA|Quick templates|team copy/i);
   assert.equal(teamName().value, team.config.name);
-  assert.equal(dialog.querySelector("[aria-label='Reviewer startup']"), null);
-  assert.equal(startup("QA").value, "4");
-  assert.match(find(dialog, "[aria-label='QA model']").textContent!, /deep-model/);
-  assert.equal(find<HTMLTextAreaElement>(dialog, "[aria-label='QA overrides']").value, template.config.roles[0].overrides);
-  await click(find(dialog, "button", /^Remove$/));
-  assert.equal(dialog.querySelector("select[aria-label$=' startup']"), null);
+  await click(find(dialog, "button[aria-label='Remove Reviewer']"));
+  assert.equal(dialog.querySelector("button[aria-label$=' startup']"), null);
+  assert.equal(dialog.querySelector("details"), null);
   assert.match(dialog.textContent!, /Manager.only/i);
   await save();
   assert.ok(!dialog.isConnected);
   assert.deepEqual(scenario.requests("team.update"), [{ id: team.id, config: { name: team.config.name, roles: [] } }]);
-  assert.deepEqual(scenario.teams.get(template.id), template);
+  assert.deepEqual(scenario.requests("team.create"), []);
 });
 
-for (const source of ["the project Team", "a quick template", "the Manager's global template"]) {
-  test(`Edit project settings repairs deleted model tiers from ${source}`, limit, async t => {
-    const { scenario, project, team, manager, member, template, fast, deep, spare } = projectSettingsScenario();
-    const sourceTeam = source === "the project Team" ? team : template;
-    const stale: Team = { ...sourceTeam, config: { ...sourceTeam.config, roles: [
-      { ...member, cliOrder: ["profile:removed-primary", spare.id, deep.id] },
-      { ...template.config.roles[0], cliOrder: [deep.id, "profile:removed-fallback", fast.id] },
-    ] } };
-    scenario.storeTeam(stale);
-    if (source === "the Manager's global template") {
-      scenario.storeManager({ ...manager, config: { ...manager.config, defaultTeamId: stale.id } });
-    }
-    const { dialog, tab, save, teamName } = await openProjectSettings(t, scenario);
-    await tab("Team & roles");
-    if (source === "a quick template") await click(find(dialog, "button", stale.config.name));
-    assert.match(find(dialog, "button[aria-label='Reviewer model']").textContent!, /spare-model/);
-    await type(teamName(), "Updated Team");
-    await save();
-    assert.ok(!dialog.isConnected);
-    const config = { name: "Updated Team", roles: [
-      { ...member, cliOrder: [spare.id, deep.id] },
-      { ...template.config.roles[0], cliOrder: [deep.id, fast.id] },
-    ] };
-    if (source === "the Manager's global template") {
-      assert.deepEqual(scenario.requests("team.create"), [{ projectId: project.id, config }]);
-      assert.deepEqual(scenario.requests("team.update"), []);
-    } else {
-      assert.deepEqual(scenario.requests("team.update"), [{ id: team.id, config }]);
-      assert.deepEqual(scenario.requests("team.create"), []);
-    }
-    if (!stale.projectId) assert.deepEqual(scenario.teams.get(stale.id), stale);
-  });
-}
+test("Edit project settings repairs deleted model tiers in the Project Team", limit, async t => {
+  const { scenario, team, member, fast, deep, spare } = projectSettingsScenario();
+  const qa = { roleId: "role:qa", count: 4, overrides: "Exercise retries", skills: [] };
+  scenario.storeTeam({ ...team, config: { ...team.config, roles: [
+    { ...member, cliOrder: ["profile:removed-primary", spare.id, deep.id] },
+    { ...qa, cliOrder: [deep.id, "profile:removed-fallback", fast.id] },
+  ] } });
+  const { dialog, tab, save, teamName } = await openProjectSettings(t, scenario);
+  await tab("Team & roles");
+  assert.match(find(dialog, "button[aria-label='Reviewer model']").textContent!, /spare-model/);
+  await type(teamName(), "Updated Team");
+  await save();
+  assert.ok(!dialog.isConnected);
+  const config = { name: "Updated Team", roles: [
+    { ...member, cliOrder: [spare.id, deep.id] },
+    { ...qa, cliOrder: [deep.id, fast.id] },
+  ] };
+  assert.deepEqual(scenario.requests("team.update"), [{ id: team.id, config }]);
+  assert.deepEqual(scenario.requests("team.create"), []);
+});
 
 test("Edit project settings validates a model deleted while editing before writing either tab", limit, async t => {
   const { scenario, project, team, member, fast, spare, deep } = projectSettingsScenario();
@@ -4088,7 +4388,7 @@ test("Edit project settings validates a model deleted while editing before writi
   const { client, dialog, tab, save, startup } = await openProjectSettings(t, scenario);
   await type(find(dialog, "[name='name']"), "Renamed project");
   await tab("Team & roles");
-  await type(startup("Reviewer"), "3");
+  await pickStartup(startup("Reviewer"), 3);
   await act(async () => { await client.call("cliProfile.delete", { id: fast.id }); });
   await tab("General");
   await save();
@@ -4096,7 +4396,7 @@ test("Edit project settings validates a model deleted while editing before writi
   assert.match(find(dialog, "[role='alert']").textContent!, /model/i);
   assert.deepEqual(scenario.requests("project.update"), []);
   assert.deepEqual(scenario.requests("team.update"), []);
-  assert.equal(startup("Reviewer").value, "3");
+  assert.equal(startup("Reviewer").textContent, "Pre-start ×3");
   await click(find(dialog, "button[aria-label='Reviewer model']"));
   await click(find(dialog, "[role='option']", "deep-model"));
   await act(async () => { await client.call("cliProfile.delete", { id: spare.id }); });
@@ -4118,14 +4418,14 @@ test("Edit project settings guides Role creation and model setup when those cata
     for (const id of [...scenario.roles.keys()]) await client.call("role.delete", { id });
     for (const id of [...scenario.profiles.keys()]) await client.call("cliProfile.delete", { id });
   });
-  assert.match(dialog.textContent!, /No roles defined yet\. Add roles in Settings → Templates\./);
+  assert.match(dialog.textContent!, /No roles defined yet\. Add roles in Settings → Roles\./);
   assert.equal(dialog.querySelector("button.role-toggle"), null);
   await act(async () => scenario.storeRole({ id: "role:qa", config: { name: "QA", instructions: "" } }));
   await click(find(dialog, "button[aria-label='QA']"));
   await save();
   assert.equal(find(dialog, "[role='tab'][aria-selected='true']").textContent, "Team & roles");
   assert.match(find(dialog, "[role='alert']").textContent!, /Enable at least one model in Machines & Models first\./);
-  assert.equal(startup("QA").value, "0");
+  assert.equal(startup("QA").textContent, "On-demand");
   assert.ok(find<HTMLButtonElement>(dialog, "button[aria-label='QA model']").disabled);
   assert.deepEqual(scenario.requests("project.update"), []);
   assert.deepEqual(scenario.requests("team.update"), []);
@@ -4227,26 +4527,27 @@ test("Edit project settings validates both tabs before saving and retries only t
   assert.deepEqual(scenario.requests("team.update"), Array(2).fill({ id: team.id, config: { ...team.config, name: "New Team name" } }));
 });
 
-test("Edit project settings saves General and forks the active global Team once before retrying the Manager", limit, async t => {
-  const { scenario, project, template, manager } = projectSettingsScenario();
-  scenario.storeManager({ ...manager, config: { ...manager.config, defaultTeamId: template.id } });
+test("Edit project settings saves General and creates a missing private Team once before retrying the Manager", limit, async t => {
+  const { scenario, project, manager, team, fast } = projectSettingsScenario();
+  for (const id of [team.id, "team:launch", "team:other"]) {
+    scenario.control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "team", id } } });
+  }
   scenario.control.handle("project.update", ({ config }) => ({ ...project, config }));
   scenario.control.handle("manager.update", () => { throw new FakeRpcError("Manager is busy.", -32602); });
   const { view, dialog, tab, save, teamName, startup } = await openProjectSettings(t, scenario);
   await type(find(dialog, "[name='rules']"), "Require an audit");
   await tab("Team & roles");
   assert.equal(teamName().value, project.config.name + " Team");
-  assert.equal(startup("QA").value, "4");
-  assert.match(dialog.textContent!, /copy/i);
-  assert.match(dialog.textContent!, /Manager/i);
-  await type(startup("QA"), "1");
+  await click(find(dialog, "button[aria-label='QA']"));
+  assert.equal(startup("QA").textContent, "On-demand");
+  await pickStartup(startup("QA"), 1);
   await save();
   assert.ok(dialog.isConnected);
   assert.match(find(dialog, "[role='alert']").textContent!, /General settings saved\. Team saved\..*Manager is busy/i);
   assert.equal(view.querySelector(".toast-item[role='status']"), null);
-  assert.equal(startup("QA").value, "1");
-  const copy = [...scenario.teams.values()].find(item => item.id !== template.id && item.config.name === project.config.name + " Team")!;
-  const config = { name: project.config.name + " Team", roles: [{ ...template.config.roles[0], count: 1 }] };
+  assert.equal(startup("QA").textContent, "Pre-start ×1");
+  const copy = [...scenario.teams.values()].find(item => item.config.name === project.config.name + " Team")!;
+  const config = { name: project.config.name + " Team", roles: [{ roleId: "role:qa", count: 1, cliOrder: [fast.id], overrides: "", skills: [] }] };
   assert.deepEqual(scenario.requests("team.create"), [{ projectId: project.id, config }]);
   assert.deepEqual(copy.config, config);
   scenario.control.handle("manager.update", ({ config }) => ({ ...manager, config }));
@@ -4257,7 +4558,6 @@ test("Edit project settings saves General and forks the active global Team once 
   assert.equal(scenario.requests("team.create").length, 1);
   assert.deepEqual(scenario.requests("team.update"), []);
   assert.deepEqual(scenario.requests("manager.update"), Array(2).fill({ id: manager.id, config: { ...manager.config, defaultTeamId: copy.id } }));
-  assert.deepEqual(scenario.teams.get(template.id), template);
 });
 
 test("Edit project settings can inspect a Project without a Manager or Team and close an unchanged draft", limit, async t => {
@@ -4266,7 +4566,7 @@ test("Edit project settings can inspect a Project without a Manager or Team and 
   scenario.storeProject(empty);
   const { dialog, tab, save } = await openProjectSettings(t, scenario, empty.config.name);
   await tab("Team & roles");
-  assert.equal(dialog.querySelector("select[aria-label$=' startup']"), null);
+  assert.equal(dialog.querySelector("button[aria-label$=' startup']"), null);
   await save();
   assert.ok(!dialog.isConnected);
   for (const method of ["project.update", "team.create", "team.update", "manager.update"]) assert.deepEqual(scenario.requests(method), []);
@@ -4341,10 +4641,14 @@ test("a tree row's context menu transfers to its actions button and the next cli
   }
 });
 
-test("Draft Team selection sends only the Team field", limit, async t => {
-  const { scenario } = roleConfigScenario();
+test("Draft Team selection lists only private Teams in this Project and sends only the Team field", limit, async t => {
+  const { scenario, team } = roleConfigScenario();
+  scenario.storeTeam({ ...team, id: "team:global", projectId: null });
+  scenario.storeTeam({ ...team, id: "team:foreign", projectId: "project:foreign" });
   const { client, view } = await mountWorkspace(t, scenario);
-  await type(find(view, ".draft-controls select"), "team:other");
+  const select = find<HTMLSelectElement>(view, ".draft-controls select");
+  assert.deepEqual([...select.options].map(option => option.value), ["team:launch", "team:other", team.id]);
+  await type(select, "team:other");
   await until(view, () => client.store.getState().snapshot.sessions.some(session => session.teamId === "team:other"));
   assert.deepEqual(scenario.requests("session.update"), [{ id: "session:demo", config: { teamId: "team:other" } }]);
 });
@@ -4812,27 +5116,27 @@ test("Sidebar preserves a pending Abandon confirmation across shortcuts, collaps
   assert.deepEqual(scenario.requests("worktree.abandon"), [{ id: "wt:demo" }]);
 });
 
-test("Settings preserves the template deletion dialog while its active tab changes", limit, async t => {
+test("Settings preserves the role deletion dialog while its active tab changes", limit, async t => {
   const { scenario } = roleConfigScenario();
-  scenario.storeTeam({ id: "team:global", config: { name: "Shared team", roles: [] } });
+  scenario.storeRole({ id: "role:solo", config: { name: "Solo", instructions: "" } });
   const { view } = await mountWorkspace(t, scenario);
   await click(find(view, "button.settings-trigger", "Settings"));
   const nav = find(view, "aside[aria-label='Settings navigation']");
-  await click(find(nav, ".settings-nav-item", "Templates"));
-  await click(find(await openTemplateDetails(view, "team", "Shared team"), "button", "Delete team"));
+  await click(find(nav, ".settings-nav-item", "Roles"));
+  await click(find(await openRoleDetails(view, "Solo"), "button", "Delete role"));
   const dialog = confirmationDialog();
   await settingsShortcut("metaKey");
   assert.ok(nav.isConnected && dialog.open, "Check for an open modal before leaving Settings through its shortcut.");
-  for (const tab of ["Machines & Models", "Skills & Import", "Plugins"]) {
+  for (const tab of ["Machines & Models", "Skills", "Plugins"]) {
     const target = find(nav, ".settings-nav-item", tab);
     await click(target);
     assert.equal(target.getAttribute("aria-current"), "page");
-    assert.ok(dialog.isConnected && dialog.open, "Keep the template deletion dialog mounted when rendering " + tab);
+    assert.ok(dialog.isConnected && dialog.open, "Keep the role deletion dialog mounted when rendering " + tab);
   }
   await answerConfirmation(false);
-  await click(find(nav, ".settings-nav-item", "Templates"));
+  await click(find(nav, ".settings-nav-item", "Roles"));
   assert.equal(document.querySelector("dialog.confirm-dialog"), null);
-  assert.deepEqual(scenario.requests("team.delete"), []);
+  assert.deepEqual(scenario.requests("role.delete"), []);
 });
 
 test("Tree menu opens the Manager terminal, switches tier and uses the offered recovery actions", limit, async t => {
@@ -5061,6 +5365,27 @@ test("Editing the primary machine updates the sleep warning and permits saving a
   assert.deepEqual(scenario.requests("project.update"), [{ id: project.id, config: { ...project.config, primaryMachineId: "machine:remote" } }]);
 });
 
+test("New task and Draft reject a legacy default until a project Team is chosen", limit, async t => {
+  const { scenario, session, team } = roleConfigScenario();
+  scenario.storeTeam({ ...team, id: "team:launch", projectId: null, config: { ...team.config, name: "Retired roster" } });
+  session.update({ teamId: "team:launch" });
+  const { view } = await mountWorkspace(t, scenario);
+  const draft = find<HTMLSelectElement>(view, ".draft-controls select");
+  assert.equal(draft.selectedOptions[0].disabled, true);
+  assert.equal(draft.selectedOptions[0].text, "Team unavailable");
+  await chooseTreeAction(find(view, ".tree-project-row"), "New task");
+  const dialog = find(view, "[aria-label^='New task for']");
+  const picker = find<HTMLSelectElement>(dialog, "#new-task-team");
+  assert.doesNotMatch(picker.textContent!, /Manager default Team|Retired roster/);
+  await type(find(dialog, "input[name=name]"), "Review");
+  await click(find(dialog, "button", "Create task"));
+  assert.match(dialog.textContent!, /Select a team in this project/);
+  assert.deepEqual(scenario.requests("session.create"), []);
+  await type(picker, team.id);
+  await click(find(dialog, "button", "Create task"));
+  assert.deepEqual(scenario.requests("session.create"), [{ managerId: session.managerId, teamId: team.id, name: "Review" }]);
+});
+
 test("New task follows its project's primary machine and can start with the sleep warning visible", limit, async t => {
   const { scenario, session, project } = roleConfigScenario();
   const { view } = await mountWorkspace(t, scenario);
@@ -5149,6 +5474,7 @@ async function machineSyncSettings(t: TestContext, warm: (target: string) => Pro
   desktop.machines.warmControlTrpCache = warm;
   const { client, view } = await mountWorkspace(t, scenario, desktop);
   await click(find(view, "button.settings-trigger", "Settings"));
+  await click(find(view, "aside[aria-label='Settings navigation'] .settings-nav-item", "Machines & Models"));
   const update = (value: Machine) => act(async () => scenario.storeMachine(value));
   return { client, view, scenario, expected, ready, failed, update };
 }
@@ -5180,7 +5506,7 @@ test("Machine sync does not promise a reconnect update for failed registration o
   assert.equal(find(view, ".machine-trp").textContent, "trp 0.9.0");
 });
 
-for (const destination of ["another Machine", "Templates"]) {
+for (const destination of ["another Machine", "Roles"]) {
   test("Machine sync keeps one upload and retries the original Machine after visiting " + destination, limit, async t => {
     let finish!: () => void;
     const uploads: string[] = [];
@@ -5191,8 +5517,8 @@ for (const destination of ["another Machine", "Templates"]) {
     await update(failed);
     await update({ ...failed, id: "machine:other", hcMachineId: "other", config: { name: "other", canSleep: true } });
     const switchMachine = destination === "another Machine";
-    const leave = () => click(switchMachine ? find(view, ".host-tab", "other") : find(view, ".settings-nav-item", "Templates"));
-    const back = () => click(switchMachine ? find(view, ".host-tab", "worker") : find(view, ".settings-nav-item", "Machines & Models"));
+    const leave = () => click(switchMachine ? find(view, ".host-tab", /^other/) : find(view, ".settings-nav-item", "Roles"));
+    const back = () => click(switchMachine ? find(view, ".host-tab", /^worker/) : find(view, ".settings-nav-item", "Machines & Models"));
     const releaseCheck = scenario.control.hold("machine.check");
     scenario.control.handle("machine.check", () => failed);
     await click(find(view, "button", uploadLabel));

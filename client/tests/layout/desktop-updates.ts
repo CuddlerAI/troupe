@@ -71,7 +71,7 @@ export async function checkRailFooter(page: Page, width: number, update?: string
   });
   assert.ok(layout, "Place the app footer inside the Project rail");
   assert.deepEqual(layout.labels, ["Settings", ...(update ? [update] : []), "Keyboard shortcuts"],
-    "Keep Settings first and keyboard shortcuts last, with an update button only when available");
+    "Keep only Settings and keyboard shortcuts on the Project rail, with an update button between them when available");
   assert.ok(layout.docked, "Center the app footer at the bottom of the Project rail at " + width + "px");
   assert.ok(layout.stacked, "Stack centered 30×30px or larger actions without overlap or clipping at " + width + "px");
 }
@@ -116,7 +116,9 @@ export async function checkUpdates(page: Page, size: string, width: number, out:
   }
   await footer.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = page.getByRole("complementary", { name: "Settings navigation" });
-  await settings.getByRole("button", { name: "Check for updates" }).click({ trial: true });
+  await settings.getByRole("button", { name: /Control Plane/ }).click();
+  const systemPage = page.getByLabel("Settings: Control Plane & Updates");
+  await systemPage.getByRole("button", { name: "Check for updates" }).click({ trial: true });
   assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1));
   await capture("settings");
   await settings.getByRole("button", { name: "Back to app" }).click();

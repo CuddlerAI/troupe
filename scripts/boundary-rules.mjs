@@ -110,9 +110,100 @@ function doubleAssertion(language) {
   };
 }
 
+function unwrapExpression(language, inner) {
+  const wrappers = language === "TypeScript"
+    ? "parenthesized_expression, non_null_expression, as_expression, satisfies_expression, type_assertion"
+    : "parenthesized_expression, non_null_expression, as_expression, satisfies_expression";
+  return {
+    any: [
+      inner,
+      {
+        kind: wrappers,
+        has: { ...inner, stopBy: { not: { kind: wrappers } } },
+      },
+    ],
+  };
+}
+
+function querySelectorNullAssert(language) {
+  const querySelectorCall = {
+    kind: "call_expression",
+    has: {
+      field: "function",
+      kind: "member_expression",
+      has: { field: "property", kind: "property_identifier", regex: "^querySelector$" },
+    },
+  };
+  const nullish = { any: [{ kind: "null" }, { kind: "undefined" }] };
+  const qsArg = unwrapExpression(language, querySelectorCall);
+  const nullArg = unwrapExpression(language, nullish);
+  const arg = (position, rule) => ({
+    ...rule,
+    nthChild: { position, ofRule: { not: { kind: "comment" } } },
+  });
+  return {
+    kind: "call_expression",
+    all: [
+      {
+        has: {
+          field: "function",
+          kind: "member_expression",
+          all: [
+            {
+              has: {
+                field: "object",
+                any: [
+                  { kind: "identifier", regex: "^assert$" },
+                  {
+                    kind: "member_expression",
+                    all: [
+                      { has: { field: "object", kind: "identifier", regex: "^assert$" } },
+                      { has: { field: "property", kind: "property_identifier", regex: "^strict$" } },
+                    ],
+                  },
+                ],
+              },
+            },
+            {
+              has: {
+                field: "property",
+                kind: "property_identifier",
+                regex: "^(?:strictEqual|equal|notStrictEqual|notEqual)$",
+              },
+            },
+          ],
+        },
+      },
+      {
+        has: {
+          field: "arguments",
+          any: [
+            { all: [{ has: arg(1, qsArg) }, { has: arg(2, nullArg) }] },
+            { all: [{ has: arg(1, nullArg) }, { has: arg(2, qsArg) }] },
+          ],
+        },
+      },
+    ],
+  };
+}
+
 export const layoutEffectFix = "Do not use useLayoutEffect in place of useEffect for asynchronous requests or non-DOM effects. Use useSyncExternalStore to subscribe to external stores or use event callbacks.";
 
 export const boundaryRules = [
+  {
+    id: "control-async",
+    scope: "crates/trp/src/{control.rs,control/**/*.rs}",
+    language: "Rust",
+    checks: [{
+      id: "blocking-wait",
+      rule: {
+        kind: "call_expression",
+        has: { field: "function", regex: "(?:^|::|\\.)\\s*(?:thread\\s*::\\s*scope|block_on)$" },
+        not: inTestCode,
+      },
+      fix: "Keep the control LocalSet responsive. Release State and SQL transactions, then await remote I/O. Start runtimes only at CLI entry points.",
+    }],
+  },
   {
     id: "cli-parsers-pure",
     scope: "crates/trp/src/cli_parsers/**/*.rs",
@@ -166,6 +257,18 @@ export const boundaryRules = [
         fix: "Avoid new as unknown as casts in tests. Narrow production inputs to a minimal interface or type fixtures explicitly.",
       },
     ],
+  },
+  {
+    id: "happy-dom-query",
+    scope: "client/tests/*.{ts,tsx}",
+    language: ["TypeScript", "Tsx"],
+    debtFile: "scripts/happy-dom-query-debt.json",
+    perHunk: true,
+    checks: [{
+      id: "query-selector-null",
+      rule: querySelectorNullAssert,
+      fix: "Do not pass a querySelector(...) node directly to assert.equal/strictEqual/notEqual/notStrictEqual against null or undefined; use assert.equal(el.querySelectorAll(...).length, 0) or assert.ok(!el.querySelector(...)).",
+    }],
   },
   {
     id: "client-model-order",

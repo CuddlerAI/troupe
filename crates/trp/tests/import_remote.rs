@@ -439,6 +439,116 @@ fn project_directories_prefer_upgraded_trp_on_control_machine() {
 }
 
 #[test]
+fn project_directories_search_beyond_the_remote_listing_limit() {
+    let rig = Rig::new();
+    install_trp(&rig);
+    let server = rig.start();
+    let mut client = Client::connect(&rig.dir);
+    client.handshake("directory-search", None);
+    let machine = add_machine(&mut client)["id"].clone();
+    let parent = rig.remote.root().join("Remote Projects");
+    fs::create_dir(&parent).unwrap();
+    for index in 0..2000 {
+        fs::create_dir(parent.join(format!("project-{index:04}"))).unwrap();
+    }
+    let target = parent.join("Zebra Notebook");
+    fs::create_dir(&target).unwrap();
+    let method = "project.listDirectories";
+    let list = ok(
+        &mut client,
+        method,
+        json!({"machineId":machine,"path":parent}),
+    );
+    let entries = list["entries"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        2000,
+        "machine.exec must return the full page"
+    );
+    assert_eq!(entries[1999]["name"], "project-1999");
+    assert_eq!(list["truncated"], true);
+    let filtered = ok(
+        &mut client,
+        method,
+        json!({"machineId":machine,"path":parent,"query":"  BRA no  "}),
+    );
+    assert_eq!(
+        filtered["entries"],
+        json!([{"name":"Zebra Notebook","path":target,"kind":"plain"}])
+    );
+    assert_eq!(filtered["truncated"], false);
+    drop(client);
+    drop(server);
+    rig.close();
+}
+
+#[test]
+fn project_directories_forward_only_valid_nonempty_arguments_to_remote_trp() {
+    let rig = Rig::new();
+    let server = rig.start();
+    let mut client = Client::connect(&rig.dir);
+    client.handshake("directory-arguments", None);
+    let machine = add_machine(&mut client)["id"].clone();
+    let home = rig.remote.root();
+    let path = home.join("My Projects");
+    fs::create_dir(&path).unwrap();
+    let real = env!("CARGO_BIN_EXE_trp");
+    stub_trp(
+        &rig.remote,
+        &format!(
+            r#"if [ "$1" = list-directories ]; then
+    printf '%s\n' "$@" >> "$HOME/arguments"
+fi
+exec "{real}" "$@""#
+        ),
+    );
+    let method = "project.listDirectories";
+    for input in [
+        json!({"machineId":machine,"query":"y PRO"}),
+        json!({"machineId":machine,"path":"","query":"  y PRO  "}),
+    ] {
+        let found = ok(&mut client, method, input);
+        assert_eq!(found["path"], json!(home));
+        assert_eq!(
+            found["entries"],
+            json!([{"name":"My Projects","path":path,"kind":"plain"}])
+        );
+    }
+    let invalid = client.rpc(method, json!({"machineId":machine,"query":"abc\n"}));
+    assert_directory_error(&invalid, -32602, "control characters");
+    assert_eq!(
+        fs::read_to_string(home.join("arguments")).unwrap(),
+        "list-directories\n--query\ny PRO\n".repeat(2)
+    );
+
+    stub_trp(
+        &rig.remote,
+        &format!(
+            r#"if [ "$1" = list-directories ] && [ "$#" -ne 1 ]; then
+    [ "$#" -eq 2 ] && [ "$2" = "$HOME/My Projects" ] || exit 2
+fi
+exec "{real}" "$@""#
+        ),
+    );
+    for input in [
+        json!({"machineId":machine}),
+        json!({"machineId":machine,"path":"","query":"   "}),
+        json!({"machineId":machine,"path":path}),
+        json!({"machineId":machine,"path":path,"query":""}),
+    ] {
+        let expected = if input["path"] == json!(path) {
+            &path
+        } else {
+            home
+        };
+        assert_eq!(ok(&mut client, method, input)["path"], json!(expected));
+    }
+    drop(client);
+    drop(server);
+    rig.close();
+}
+
+#[test]
 fn project_directories_distinguish_bad_input_from_machine_failures() {
     let rig = Rig::new();
     let home = rig.remote.root();
@@ -627,7 +737,10 @@ fn project_directories_use_the_selected_online_machine() {
             "project.probeDirectory",
             json!({"machineId":machine,"path":git}),
         );
-        assert_eq!(probe, json!({"exists":true,"kind":"git","branch":"main"}));
+        assert_eq!(
+            probe,
+            json!({"exists":true,"kind":"git","branch":"main","hasDotTroupe":false})
+        );
     }
     rig.disconnect_remote();
     let parent = rig.remote.root();
@@ -699,11 +812,11 @@ fn projects_probe_their_primary_machine_and_publish_directory_kind() {
     };
     assert_eq!(
         probe(&mut client, worker_id, &git),
-        json!({"exists":true,"kind":"git","branch":"main"})
+        json!({"exists":true,"kind":"git","branch":"main","hasDotTroupe":false})
     );
     assert_eq!(
         probe(&mut client, &local_id, &plain),
-        json!({"exists":true,"kind":"plain"})
+        json!({"exists":true,"kind":"plain","hasDotTroupe":false})
     );
     let absent = probe(&mut client, worker_id, &missing);
     assert_eq!(absent["exists"], false);
@@ -733,7 +846,7 @@ fn projects_probe_their_primary_machine_and_publish_directory_kind() {
     assert_eq!(cached["directoryKind"], "git", "{cached}");
     assert_eq!(
         probe(&mut client, worker_id, &git),
-        json!({"exists":true,"kind":"plain"})
+        json!({"exists":true,"kind":"plain","hasDotTroupe":false})
     );
     let next_path = rig.remote.root().join("notes");
     fs::create_dir(&next_path).unwrap();

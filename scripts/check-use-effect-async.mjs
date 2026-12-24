@@ -6,7 +6,9 @@ import ts from "typescript";
 import { layoutEffectFix } from "./boundary-rules.mjs";
 
 const effectNames = new Set(["useEffect", "useLayoutEffect"]);
+const trackedHookNames = new Set(["useEffect", "useLayoutEffect", "useSyncExternalStore"]);
 const fix = "Avoid new async effects or abort controllers in useEffect. Manage requests and cancellation in a Zustand store, event callbacks or useSyncExternalStore.";
+const syncStoreFix = "Do not disguise async effects with useSyncExternalStore(..., () => const) or timer calls in subscribe; use an external store with real state or event callbacks.";
 const options = { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
 const git = (...args) => execFileSync("git", args, options);
 const paths = (...args) => git(...args, "-z", "--", "client/src").split("\0").filter(Boolean);
@@ -32,6 +34,29 @@ function isVoidCallOperand(node) {
   return ts.isCallExpression(value);
 }
 
+function isConstantExpr(node) {
+  const value = unwrap(node);
+  if (ts.isNumericLiteral(value) || ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isBigIntLiteral(value)) return true;
+  if (value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (ts.isIdentifier(value) && value.text === "undefined") return true;
+  if (ts.isPrefixUnaryExpression(value) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.ExclamationToken].includes(value.operator)) {
+    return isConstantExpr(value.operand);
+  }
+  return false;
+}
+
+function isConstantFunction(node) {
+  const value = unwrap(node);
+  if (!ts.isArrowFunction(value) && !ts.isFunctionExpression(value)) return false;
+  if (!ts.isBlock(value.body)) return isConstantExpr(value.body);
+  const stmts = value.body.statements;
+  if (stmts.length === 0) return true;
+  if (stmts.length === 1 && ts.isReturnStatement(stmts[0])) {
+    return !stmts[0].expression || isConstantExpr(stmts[0].expression);
+  }
+  return false;
+}
+
 function scan(file, text) {
   const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
@@ -41,6 +66,9 @@ function scan(file, text) {
     getSourceFile: name => name === file ? source : undefined,
   }).getTypeChecker();
   const hits = [];
+  function report(id, hook, node) {
+    hits.push({ id, hook, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1 });
+  }
   function binding(node) {
     if (!ts.isIdentifier(node)) return;
     for (const decl of checker.getSymbolAtLocation(node)?.declarations ?? []) {
@@ -52,7 +80,7 @@ function scan(file, text) {
       if (!ts.isImportSpecifier(decl)) return;
       const name = (decl.propertyName ?? decl.name).text;
       if (name === "default") return "React";
-      return effectNames.has(name) ? name : undefined;
+      return trackedHookNames.has(name) || name === "useCallback" ? name : undefined;
     }
     return node.text;
   }
@@ -62,46 +90,87 @@ function scan(file, text) {
     if (!property) return binding(target);
     if (["window", "globalThis", "self"].includes(binding(unwrap(target.expression)))) return property.text;
   }
-  function effectName(call) {
+  function hookName(call) {
     const target = unwrap(call.expression);
     const property = member(target);
     const name = property && binding(unwrap(target.expression)) === "React" ? property.text : binding(target);
-    return effectNames.has(name) ? name : undefined;
+    return trackedHookNames.has(name) ? name : undefined;
+  }
+  function resolveCallback(node) {
+    const value = unwrap(node);
+    if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) return value;
+    if (ts.isCallExpression(value)) {
+      const target = unwrap(value.expression);
+      const property = member(target);
+      const name = property && binding(unwrap(target.expression)) === "React" ? property.text : binding(target);
+      if (name === "useCallback" && value.arguments[0]) return resolveCallback(value.arguments[0]);
+      return undefined;
+    }
+    if (!ts.isIdentifier(value)) return undefined;
+    for (const decl of checker.getSymbolAtLocation(value)?.declarations ?? []) {
+      if (ts.isFunctionDeclaration(decl) && decl.body) return decl;
+      if (ts.isVariableDeclaration(decl) && decl.initializer) return resolveCallback(decl.initializer);
+    }
+    return undefined;
+  }
+  function inspectSubscribeTimers(fnNode) {
+    function walk(node) {
+      if (ts.isCallExpression(node)) {
+        const name = globalName(node.expression);
+        if (["setTimeout", "setInterval", "queueMicrotask"].includes(name)) {
+          report("subscribe-async-timer", "useSyncExternalStore", member(unwrap(node.expression)) ?? unwrap(node.expression));
+        }
+      }
+      ts.forEachChild(node, walk);
+    }
+    walk(fnNode.body);
+  }
+  function inspectSyncStore(call) {
+    const [subscribeArg, snapshotArg] = call.arguments;
+    if (snapshotArg) {
+      const resolvedSnapshot = resolveCallback(snapshotArg);
+      if (resolvedSnapshot && isConstantFunction(resolvedSnapshot)) {
+        report("constant-snapshot", "useSyncExternalStore", snapshotArg);
+      }
+    }
+    if (subscribeArg) {
+      const resolvedSubscribe = resolveCallback(subscribeArg);
+      if (resolvedSubscribe && resolvedSubscribe.body) inspectSubscribeTimers(resolvedSubscribe);
+    }
   }
   function inspect(node, hook) {
-    function report(id, node) {
-      hits.push({ id, hook, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1 });
-    }
     if (ts.isFunctionLike(node)) {
       const asyncToken = ts.getModifiers(node)?.find(mod => mod.kind === ts.SyntaxKind.AsyncKeyword);
-      if (asyncToken) report("async-await", asyncToken);
+      if (asyncToken) report("async-await", hook, asyncToken);
     } else if (ts.isAwaitExpression(node)) {
-      report("async-await", node);
+      report("async-await", hook, node);
     } else if (ts.isForOfStatement(node) && node.awaitModifier) {
-      report("async-await", node.awaitModifier);
+      report("async-await", hook, node.awaitModifier);
     } else if (ts.isVoidExpression(node) && isVoidCallOperand(node.expression)) {
-      report("void-call", node);
+      report("void-call", hook, node);
     } else if (ts.isNewExpression(node)) {
       const name = globalName(node.expression);
-      if (name === "AbortController") report("abort-controller", node);
-      if (name === "Promise") report("promise-chain", node);
+      if (name === "AbortController") report("abort-controller", hook, node);
+      if (name === "Promise") report("promise-chain", hook, node);
     } else if (ts.isCallExpression(node)) {
       const target = unwrap(node.expression);
       const property = member(target);
       const name = globalName(target);
-      if (name === "fetch" || target.kind === ts.SyntaxKind.ImportKeyword) report("network-or-import", property ?? target);
-      if (["setTimeout", "setInterval", "queueMicrotask"].includes(name)) report("async-timer", property ?? target);
+      if (name === "fetch" || target.kind === ts.SyntaxKind.ImportKeyword) report("network-or-import", hook, property ?? target);
+      if (["setTimeout", "setInterval", "queueMicrotask"].includes(name)) report("async-timer", hook, property ?? target);
       if (!property) return;
       const owner = globalName(target.expression);
       if (property.text === "abort" || (owner === "AbortSignal" && ["timeout", "any"].includes(property.text))) {
-        report("abort-controller", property);
+        report("abort-controller", hook, property);
       }
-      if (owner === "Promise" || ["then", "catch", "finally"].includes(property.text)) report("promise-chain", property);
+      if (owner === "Promise" || ["then", "catch", "finally"].includes(property.text)) report("promise-chain", hook, property);
     }
   }
   function visit(node, hook) {
     if (hook) inspect(node, hook);
-    const effect = ts.isCallExpression(node) && effectName(node);
+    const detected = ts.isCallExpression(node) ? hookName(node) : undefined;
+    if (detected === "useSyncExternalStore") inspectSyncStore(node);
+    const effect = detected && effectNames.has(detected) ? detected : undefined;
     ts.forEachChild(node, child => visit(child, effect && child === node.arguments[0] ? effect : hook));
   }
   visit(source);
@@ -183,6 +252,12 @@ function changedFiles(base, cache) {
   return files;
 }
 
+function fixFor(hook) {
+  if (hook === "useLayoutEffect") return layoutEffectFix;
+  if (hook === "useSyncExternalStore") return syncStoreFix;
+  return fix;
+}
+
 function check() {
   const { base: commit, error } = comparisonBase();
   if (error) return [error];
@@ -193,7 +268,7 @@ function check() {
     if (!current.length) continue;
     const added = before ? addedFindings(file, current, before, git("show", `${commit}:${before}`)) : current;
     for (const { id, line, hook } of added) {
-      errors.push(`${file}:${line} [use-effect-async/${id}] ${hook === "useLayoutEffect" ? layoutEffectFix : fix}`);
+      errors.push(`${file}:${line} [use-effect-async/${id}] ${fixFor(hook)}`);
     }
   }
   return errors;

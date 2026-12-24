@@ -20,13 +20,13 @@ export function ProgressRing({ done, total }: { done: number; total: number }) {
   const c = 2 * Math.PI * r;
   const offset = c * (1 - (total ? done / total : 0));
   return <svg className="checklist-ring" viewBox="0 0 16 16" aria-hidden="true">
-    <circle cx="8" cy="8" r={r} fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="1.8" />
+    <circle cx="8" cy="8" r={r} fill="none" stroke="var(--border-strong)" strokeWidth="1.8" />
     <circle
       cx="8"
       cy="8"
       r={r}
       fill="none"
-      stroke={done === total ? "#22c55e" : "#f0f0f0"}
+      stroke={done === total ? "var(--green)" : "var(--foreground)"}
       strokeWidth="1.8"
       strokeLinecap="round"
       strokeDasharray={c.toFixed(1)}
@@ -79,7 +79,7 @@ export function Onboarding({
   onNotify?: Notify;
 }) {
   const formId = useId();
-  const [draft, setDraft] = useState<ProjectDraftState>(() => initialProjectDraft(snapshot, undefined, roleDefaultModels));
+  const [draft, setDraft] = useState<ProjectDraftState>(() => initialProjectDraft(snapshot));
   const [busy, setBusy] = useState(false);
 
   return (

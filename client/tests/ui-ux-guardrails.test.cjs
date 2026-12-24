@@ -182,6 +182,23 @@ test("only direct declarations of a top-level :root in style.css can define the 
   assert.deepEqual(await linesFor(theme, [":root { position: fixed }"], "fixed-drag-region"), [1]);
 });
 
+test("theme palettes allow only top-level custom colors in the main stylesheet", async () => {
+  const lines = [
+    ':root[data-theme="light"] { --ink: #111 }',
+    ":root[data-theme='dark'] { --ink: white }",
+    ":root[data-theme=light] { --ink: rgb(20 20 20) }",
+    ":root[data-theme=auto] { --ink: #111 }",
+    ":root[data-theme=light] .card { --ink: red }",
+    ":root[data-theme=light], body { --ink: #111 }",
+    "@media screen { :root[data-theme=dark] { --ink: #111 } }",
+    ":root[data-theme=dark] { .nested { --ink: #111 } }",
+    ":root[data-theme=light] { color: #111; font-size: 13px; border-radius: 6px }",
+  ];
+  assert.deepEqual(await linesFor(theme, lines, "raw-color"), [4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(await linesFor(style, lines, "raw-color"), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  for (const rule of ["font-size-token", "raw-radius"]) assert.deepEqual(await linesFor(theme, lines, rule), [9]);
+});
+
 test("raw colors count declarations, including nested functions, named colors and variable fallbacks", async () => {
   const bad = [
     ...["#abc", "#A12e", "#112233", "#9876ABcd"].map(value => `--ink: ${value}`),
@@ -506,4 +523,28 @@ test("a single commit without remotes still rejects new text icons", t => {
   check(0);
   write(view, "<button>×</button>");
   check(1, [view, "text-icon"]);
+});
+
+test("undefined-var flags missing custom properties including nested fallbacks while allowing defined CSS and runtime TSX vars", async t => {
+  const { scanUi } = await scanner;
+  const defined = new Set(["--card", "--blue", "--sidebar-width"]);
+  const lines = [
+    ".ok { background: var(--card); width: var(--sidebar-width, 300px); }",
+    ".bad { background: var(--selected); }",
+    ".nested { color: color-mix(in srgb, var(--missing-a) 40%, var(--blue)); }",
+    ".fallback { background: var(--card, var(--missing-b)); }",
+  ];
+  assert.deepEqual(
+    scanUi(style, lines.join("\n"), { definedVars: defined }).filter(hit => hit.rule === "undefined-var").map(hit => hit.line),
+    [2, 3, 4],
+  );
+
+  const { check, write } = repository(t, {
+    [theme]: ":root { --card: #171717; --blue: #60a5fa; }\n",
+    "client/src/layout.tsx": 'export const panel = (w: number) => ({ "--panel-w": `${w}px` });\n',
+    [style]: ".box { background: var(--card); width: var(--panel-w); }\n",
+  });
+  check(0);
+  write(style, ".box { background: var(--card); width: var(--panel-w); }\n.active { background: var(--selected); }\n");
+  check(1, [style + ":2 [undefined-var]", ":root", "client/src/style.css"]);
 });

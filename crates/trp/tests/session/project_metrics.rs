@@ -150,7 +150,7 @@ fn first_board_open_detects_a_git_directory_registered_while_its_machine_was_off
     let team = call(
         &mut client,
         "team.create",
-        json!({"config":{"name":"Offline team","roles":[]}}),
+        json!({"projectId":id,"config":{"name":"Offline team","roles":[]}}),
     );
     let manager = call(
         &mut client,

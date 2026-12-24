@@ -8,7 +8,7 @@ import { ControlClient } from "../src/control-client";
 import { ConnectionStatus, ControlConnectionsContext, type ControlConnections } from "../src/connection-status";
 import type { ControlApi, ControlState, TailscaleDiscovery } from "../src/control-profiles";
 import { answerConfirmation, confirmationDialog } from "./confirm-dialog";
-import { button, click, fill } from "./org-dom";
+import { button, click, fill } from "./dom";
 import { useToastStack } from "../src/toast-stack";
 
 const office = { id: "work", name: "Office", host: "work.example" };

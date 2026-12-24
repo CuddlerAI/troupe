@@ -7,8 +7,9 @@ import { ControlClient } from "../src/control-client";
 import { detectComposerTrigger, insertSuggestion } from "../src/composer-suggestions";
 import { editMessage, setDraftQuote, unsentMessages } from "../src/conversation-drafts";
 import { ExplorerPanel } from "../src/explorer-panel";
-import { ExplorerStore } from "../src/explorer-store";
+import { archiveDisplayPath, ExplorerStore, type ExplorerOpenRequest } from "../src/explorer-store";
 import type { ExplorerEntry, ExplorerFileContent, ExplorerRoot, Machine, RpcMethods } from "../src/generated/contract";
+import type { ErrorToastActions } from "../src/toast-stack";
 import { page } from "./dom";
 import { FakeControl, FakeRpcError } from "./fake-control";
 import { sessionScenario } from "./session-scenario";
@@ -23,6 +24,13 @@ const agent: ExplorerRoot = { ...project, id: "agent:rd", label: "rd", kind: "ag
 function entry(path: string, kind: ExplorerEntry["kind"] = "file"): ExplorerEntry {
   const name = path.split("/").at(-1)!;
   return { path, name, kind, hidden: name.startsWith(".") };
+}
+
+async function pressFileLink(root: Element, label: string) {
+  const match = [...root.querySelectorAll<HTMLElement>('.explorer-markdown .markdown-file-link[role="button"]')]
+    .find(item => item.textContent?.trim() === label);
+  assert.ok(match, `Expected a Markdown file link matching ${label}`);
+  await act(async () => match.click());
 }
 
 function directoryFixture(control: FakeControl) {
@@ -503,6 +511,23 @@ test("empty and offline roots and failed directory reads show retryable English 
   assert.ok(button(view, "README.md"));
 });
 
+test("Alt-clicking a Markdown web link in Explorer opens the Browser in the same Session", async t => {
+  const scenario = sessionScenario();
+  scenario.update({ name: "Markdown preview" });
+  directoryFixture(scenario.control);
+  scenario.control.handle("explorer.readFile", ({ rootId, path }) => ({ rootId: rootId ?? "project", path,
+    content: "[Guide](https://example.org/guide)", sizeBytes: 34, truncated: false, binary: false }));
+  const { view } = await openWorkspace(t, scenario.control, undefined, sessionId);
+  await press(view, "Show right sidebar");
+  await press(view.querySelector('[role="tablist"][aria-label="Right sidebar tabs"]')!, "Explorer");
+  await press(view.querySelector('[aria-label="Explorer panel"]')!, "README.md");
+  const link = view.querySelector(".explorer-markdown a")!;
+  const event = new window.MouseEvent("click", { altKey: true, bubbles: true, cancelable: true });
+  await act(async () => { link.dispatchEvent(event); });
+  assert.ok(event.defaultPrevented);
+  assert.equal(view.querySelector<HTMLInputElement>(".browser-url-text")?.value, "https://example.org/guide");
+});
+
 test("mention from the Board opens Manager chat, preserves the draft and quote, and focuses the composer", async t => {
   const scenario = sessionScenario();
   scenario.update({ name: "Explorer project" });
@@ -637,4 +662,999 @@ test("multi-machine Explorer labels each root with its Machine and disables only
   await press(view, "Refresh");
   assert.match(view.querySelector('[role="alert"]')?.textContent ?? "", /Machine gpu-box is offline\./);
   assert.equal(view.querySelector(".explorer-root")?.getAttribute("data-offline"), "true");
+});
+
+test("Session root labels omit Project suffix and show previous offline session roots cleanly", async t => {
+  const control = new FakeControl();
+  const machines: Machine[] = [
+    {
+      id: "machine:primary",
+      address: { kind: "ssh", host: "127.0.0.1" },
+      config: { name: "mac-studio", canSleep: false },
+      hcMachineId: "primary",
+      hcVersionStatus: "supported",
+      connection: "online",
+      setup: { kind: "ready" },
+      cliHealth: [],
+      toolHealth: [],
+    },
+    {
+      id: "machine:worker",
+      address: { kind: "ssh", host: "10.0.0.2" },
+      config: { name: "gpu-box", canSleep: false },
+      hcMachineId: "worker",
+      hcVersionStatus: "supported",
+      connection: "offline",
+      setup: { kind: "ready" },
+      cliHealth: [],
+      toolHealth: [],
+    },
+  ];
+  const sessionRoot: ExplorerRoot = {
+    id: "session",
+    label: "Session",
+    kind: "session",
+    path: "/runs/abc/troupe/demo",
+    machineId: "machine:primary",
+    branch: null,
+    available: true,
+  };
+  const previousSessionRoot: ExplorerRoot = {
+    id: "session:remote:0",
+    label: "Session (previous)",
+    kind: "session",
+    path: "/remote/runs/demo",
+    machineId: "machine:worker",
+    branch: null,
+    available: false,
+  };
+  control.handle("explorer.roots", () => ({
+    roots: [sessionRoot, previousSessionRoot, project],
+    defaultRootId: sessionRoot.id,
+  }));
+  control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? "session",
+    path: path ?? "",
+    entries: [entry("delivery-phase1.md")],
+    truncated: false,
+  }));
+
+  const client = new ControlClient(control.open, "explorer-session-root");
+  await act(async () => client.start());
+  const view = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(view);
+  t.after(() => act(() => { root.unmount(); client.stop(); view.remove(); }));
+
+  await act(async () => root.render(
+    <ExplorerPanel rpc={client} sessionId={sessionId} machines={machines} controlMachineId="machine:primary"
+      onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  const options = [...view.querySelectorAll("option")];
+  assert.equal(options[0].textContent, "Session · mac-studio");
+  assert.doesNotMatch(options[0].textContent ?? "", /\(Project\)/);
+  assert.equal(options[1].textContent, "Session (previous) · gpu-box (Offline)");
+  assert.equal(options[1].disabled, true);
+  assert.equal(options[2].textContent, "Troupe (Project) · mac-studio · integration");
+});
+
+test("Markdown preview supports Preview/Source toggle, nested relative link navigation, Back history stack and rapid-click cancellation", async t => {
+  const { view, control, rpc, holdNext } = await mount(t);
+  const sessionRoot: ExplorerRoot = {
+    id: "session",
+    label: "Session",
+    kind: "session",
+    path: "/runs/s1",
+    machineId: "machine:primary",
+    branch: null,
+    available: true,
+  };
+  control.handle("explorer.roots", () => ({ roots: [sessionRoot, project], defaultRootId: sessionRoot.id }));
+  control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? "session",
+    path: path ?? "",
+    entries: rootId === "session" ? [entry("delivery-phase1.md")] : [entry("CONTRIBUTING.md")],
+    truncated: false,
+  }));
+  control.handle("explorer.readFile", ({ rootId, path }) => {
+    if (path === "delivery-phase1.md") {
+      return {
+        rootId: rootId ?? "session",
+        path,
+        content: "# Delivery\nSee [README](oss-snapshot-preview/README.md) and [Slow](slow.md) and [Fast](fast.md).",
+        sizeBytes: 90,
+        truncated: false,
+        binary: false,
+      };
+    }
+    if (path === "oss-snapshot-preview/README.md") {
+      return {
+        rootId: rootId ?? "session",
+        path,
+        content: "# Snapshot\nRead [Contributing](../../CONTRIBUTING.md).",
+        sizeBytes: 56,
+        truncated: false,
+        binary: false,
+      };
+    }
+    if (path === "CONTRIBUTING.md") {
+      return {
+        rootId: rootId ?? "project",
+        path,
+        content: "# Contributing\nLine two.",
+        sizeBytes: 24,
+        truncated: false,
+        binary: false,
+      };
+    }
+    return {
+      rootId: rootId ?? "session",
+      path,
+      content: `# ${path}`,
+      sizeBytes: path.length + 2,
+      truncated: false,
+      binary: false,
+    };
+  });
+  control.handle("explorer.resolvePath", input => {
+    if (input.target === "oss-snapshot-preview/README.md") {
+      return { status: "file", rootId: "session", path: "oss-snapshot-preview/README.md", displayPath: "/runs/s1/oss-snapshot-preview/README.md" };
+    }
+    if (input.target === "../../CONTRIBUTING.md") {
+      return { status: "file", rootId: "project", path: "CONTRIBUTING.md", displayPath: "/work/troupe/CONTRIBUTING.md" };
+    }
+    if (input.target === "slow.md") {
+      return { status: "file", rootId: "session", path: "slow.md", displayPath: "/runs/s1/slow.md" };
+    }
+    return { status: "file", rootId: "session", path: "fast.md", displayPath: "/runs/s1/fast.md" };
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  await act(async () => root.render(<ExplorerPanel rpc={rpc} sessionId={sessionId} onMention={() => {}} onNotify={() => {}} />));
+  assert.ok(view);
+
+  await press(host, "delivery-phase1.md");
+  assert.ok(host.querySelector(".explorer-markdown h1"));
+  assert.equal(button(host, "Preview").getAttribute("aria-pressed"), "true");
+  assert.equal(button(host, "Source").getAttribute("aria-pressed"), "false");
+
+  const readsBeforeToggle = requests(control, "explorer.readFile").length;
+  await press(host, "Source");
+  assert.ok(host.querySelector(".explorer-source"));
+  assert.equal(requests(control, "explorer.readFile").length, readsBeforeToggle);
+  await press(host, "Preview");
+  assert.ok(host.querySelector(".explorer-markdown"));
+
+  await pressFileLink(host, "README");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Snapshot");
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "oss-snapshot-preview/README.md",
+    baseRootId: "session",
+    basePath: "delivery-phase1.md",
+  });
+
+  await pressFileLink(host, "Contributing");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Contributing");
+  assert.equal(host.querySelector<HTMLSelectElement>('select[aria-label="Root directory"]')?.value, "project");
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "../../CONTRIBUTING.md",
+    baseRootId: "session",
+    basePath: "oss-snapshot-preview/README.md",
+  });
+
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Snapshot");
+  assert.equal(host.querySelector<HTMLSelectElement>('select[aria-label="Root directory"]')?.value, "session");
+
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Delivery");
+
+  const releaseSlow = holdNext("explorer.resolvePath");
+  await pressFileLink(host, "Slow");
+  await pressFileLink(host, "Fast");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "fast.md");
+  await releaseSlow();
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "fast.md",
+    "Late resolvePath response from an earlier nested link click must not overwrite a newer navigation.");
+
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Delivery");
+  await press(host, "Back");
+  assert.ok(button(host, "delivery-phase1.md"));
+});
+
+test("line range open defaults Markdown to Source, highlights every line in range without grouping, and expands reads to 512 KiB", async t => {
+  const { control, rpc } = await mount(t);
+  directoryFixture(control);
+  const longLines = Array.from({ length: 2400 }, (_, i) => `row ${i + 1}`);
+  const fullText = longLines.join("\n");
+  const shortText = longLines.slice(0, 65).join("\n");
+  control.handle("explorer.readFile", ({ rootId, path, maxBytes }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: maxBytes ? fullText : shortText,
+    sizeBytes: fullText.length,
+    truncated: !maxBytes,
+    binary: false,
+  }));
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  const scroll = t.mock.method(window.HTMLElement.prototype, "scrollIntoView", () => {});
+
+  const request: ExplorerOpenRequest = {
+    seq: 1,
+    target: { kind: "file", rootId: "project", path: "README.md", startLine: 70, endLine: 74 },
+  };
+  await act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={request} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  assert.equal(button(host, "Source").getAttribute("aria-pressed"), "true");
+  const readSizes = control.requests.filter(r => r.method === "explorer.readFile").map(r => r.params.input.maxBytes);
+  assert.deepEqual(readSizes, [undefined, 524288]);
+  const highlighted = [...host.querySelectorAll('[aria-current="location"]')].map(el => el.getAttribute("data-line"));
+  assert.deepEqual(highlighted, ["70", "71", "72", "73", "74"]);
+  const anchor = host.querySelector('[data-line="70"][aria-current="location"]');
+  assert.ok(scroll.mock.calls.some(call => call.this === anchor && typeof call.arguments[0] === "object" && call.arguments[0].block === "center"));
+});
+
+test("image preview supports zoom controls 50%-250%, Fit toggle and >5 MiB notice", async t => {
+  const { control, rpc } = await mount(t);
+  directoryFixture(control);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  let oversized = false;
+  control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: "",
+    binary: true,
+    sizeBytes: oversized ? 5_500_000 : 68,
+    truncated: oversized,
+    imageMime: "image/png",
+    imageBase64: oversized ? null : tinyPngBase64,
+  }));
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+
+  const openShot: ExplorerOpenRequest = {
+    seq: 1,
+    target: { kind: "file", rootId: "project", path: "shot.png" },
+  };
+  await act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={openShot} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  const img = host.querySelector<HTMLImageElement>(".explorer-image-stage img")!;
+  assert.ok(img);
+  assert.match(img.src, /^blob:/);
+  assert.match(host.querySelector(".explorer-image-meta")?.textContent ?? "", /PNG · 68 B/);
+  assert.equal(button(host, "Fit").getAttribute("aria-pressed"), "true");
+  assert.equal(host.querySelector(".explorer-image-stage")?.getAttribute("data-zoom"), "fit");
+
+  await press(host, "Zoom in");
+  assert.equal(host.querySelector(".explorer-image-stage")?.getAttribute("data-zoom"), "125");
+  assert.equal(button(host, "Fit").getAttribute("aria-pressed"), "false");
+  for (let i = 0; i < 6; i++) await press(host, "Zoom in");
+  assert.equal(host.querySelector(".explorer-image-stage")?.getAttribute("data-zoom"), "250");
+  assert.equal(button(host, "Zoom in").disabled, true);
+
+  await press(host, "Actual size (100%)");
+  assert.equal(host.querySelector(".explorer-image-stage")?.getAttribute("data-zoom"), "100");
+  await press(host, "Zoom out");
+  await press(host, "Zoom out");
+  assert.equal(host.querySelector(".explorer-image-stage")?.getAttribute("data-zoom"), "50");
+  assert.equal(button(host, "Zoom out").disabled, true);
+
+  await press(host, "Fit");
+  assert.equal(button(host, "Fit").getAttribute("aria-pressed"), "true");
+
+  oversized = true;
+  await press(host, "Refresh");
+  assert.equal(host.querySelector(".explorer-image-stage"), null);
+  assert.match(host.textContent ?? "", /Image exceeds 5 MiB preview limit \(5\.2 MiB\)\./);
+});
+
+test("archived read-only copy renders UTF-8 Markdown and PNG magic bytes even when roots are empty, disables Mention and resolves nested links with session base", async t => {
+  const { control, rpc } = await mount(t);
+  control.handle("explorer.roots", () => ({ roots: [], defaultRootId: null }));
+  const mdText = "# Archived Report\nSee [Shot](shot.png) and [Missing](gone.md) and [Outside](/etc/hosts) and [Removed](old.md) and [Offline](remote.md).";
+  const mdBytes = Buffer.from(mdText, "utf8");
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  control.handle("archive.readFile", ({ fileId, offset }) => {
+    const data = fileId === "file-md" ? mdBytes : pngBytes;
+    if (offset === 0 && data.length > 24) {
+      return { base64: data.subarray(0, 24).toString("base64"), nextOffset: 24 };
+    }
+    return { base64: data.subarray(offset).toString("base64"), nextOffset: null };
+  });
+  let offlineResolved = false;
+  control.handle("explorer.resolvePath", input => {
+    if (input.target === "shot.png") {
+      return { status: "archiveFile", fileId: "file-png", path: "/runs/0123456789abcdef/shot.png", sizeBytes: pngBytes.length };
+    }
+    if (input.target === "gone.md") {
+      return { status: "missing", rootId: "session", path: "gone.md", displayPath: "/runs/0123456789abcdef/gone.md" };
+    }
+    if (input.target === "/etc/hosts") {
+      return { status: "outsideRoots", path: "/etc/hosts" };
+    }
+    if (input.target === "old.md") {
+      return { status: "archivedUnavailable", path: "old.md", reason: "Session directory was cleaned up during archive and no copy was saved." };
+    }
+    if (input.target === "remote.md") {
+      if (!offlineResolved) {
+        return { status: "offline", rootId: "session:remote:0", path: "remote.md", displayPath: "/remote/remote.md", machineId: "machine:worker" };
+      }
+      return { status: "archiveFile", fileId: "file-png", path: "/runs/0123456789abcdef/shot.png", sizeBytes: pngBytes.length };
+    }
+    return { status: "missing", rootId: null, path: input.target, displayPath: input.target };
+  });
+
+  const machines: Machine[] = [{
+    id: "machine:worker",
+    address: { kind: "ssh", host: "10.0.0.2" },
+    config: { name: "gpu-box", canSleep: false },
+    hcMachineId: "worker",
+    hcVersionStatus: "supported",
+    connection: "offline",
+    setup: { kind: "ready" },
+    cliHealth: [],
+    toolHealth: [],
+  }];
+  const errors: { message: string; actions?: ErrorToastActions }[] = [];
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+
+  const openArchive: ExplorerOpenRequest = {
+    seq: 1,
+    target: {
+      kind: "archiveFile",
+      fileId: "file-md",
+      path: "/runs/0123456789abcdef/delivery-phase1.md",
+      sizeBytes: mdBytes.length,
+    },
+  };
+  await act(async () => root.render(
+    <ExplorerPanel
+      rpc={rpc}
+      sessionId={sessionId}
+      machines={machines}
+      openRequest={openArchive}
+      onMention={() => {}}
+      onNotify={(message: string, level?: "info" | "success" | "error", _copyText?: string, actions?: ErrorToastActions) => {
+        if (level === "error") errors.push({ message, actions });
+      }}
+    />,
+  ));
+
+  assert.match(host.querySelector(".explorer-archive-banner")?.textContent ?? "", /Archived copy.*Read only/);
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Archived Report");
+  assert.equal(button(host, "@ Mention").disabled, true);
+  assert.equal(button(host, "Copy path").disabled, false);
+
+  await pressFileLink(host, "Outside");
+  await pressFileLink(host, "Missing");
+  await pressFileLink(host, "Removed");
+  await pressFileLink(host, "Offline");
+  assert.deepEqual(errors.map(item => [item.message, item.actions?.copyPath]), [
+    ["Outside session directories. This path is outside the allowed roots.", "/etc/hosts"],
+    ["File not found.", "/runs/0123456789abcdef/gone.md"],
+    ["Session directory was cleaned up during archive and no copy was saved.", "old.md"],
+    ["Machine gpu-box is offline.", "/remote/remote.md"],
+  ]);
+
+  offlineResolved = true;
+  await act(async () => errors[3].actions?.onRetry?.());
+  assert.ok(host.querySelector(".explorer-image-stage img"));
+  assert.match(host.querySelector(".explorer-image-meta")?.textContent ?? "", /PNG/);
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "remote.md",
+    baseRootId: "session",
+    basePath: "delivery-phase1.md",
+  });
+
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Archived Report");
+  await pressFileLink(host, "Shot");
+  assert.ok(host.querySelector(".explorer-image-stage img"));
+  await press(host, "Back");
+  await press(host, "Back");
+  assert.match(host.textContent ?? "", /No directory is associated with this session\./);
+});
+
+test("reconnected offline root refreshes roots before opening via openRequest or nested link and revokes previous blob URL", async t => {
+  const { control, rpc } = await mount(t);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const sessionRoot: ExplorerRoot = {
+    id: "session",
+    label: "Session",
+    kind: "session",
+    path: "/runs/s1",
+    machineId: "machine:primary",
+    branch: null,
+    available: true,
+  };
+  let projectOnline = false;
+  control.handle("explorer.roots", () => ({
+    roots: [sessionRoot, { ...project, available: projectOnline }],
+    defaultRootId: sessionRoot.id,
+  }));
+  control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? sessionRoot.id,
+    path: path ?? "",
+    entries: rootId === "session" ? [entry("shot.png"), entry("notes.md")] : [entry("src/main.rs")],
+    truncated: false,
+  }));
+  control.handle("explorer.readFile", ({ rootId, path }) => {
+    if (path === "shot.png") {
+      return {
+        rootId: rootId ?? "session",
+        path,
+        content: "",
+        binary: true,
+        sizeBytes: 68,
+        truncated: false,
+        imageMime: "image/png",
+        imageBase64: tinyPngBase64,
+      };
+    }
+    if (path === "notes.md") {
+      return {
+        rootId: rootId ?? "session",
+        path,
+        content: "# Notes\nOpen [main](../project/src/main.rs).",
+        binary: false,
+        sizeBytes: 40,
+        truncated: false,
+      };
+    }
+    return {
+      rootId: rootId ?? "project",
+      path,
+      content: "fn main() {}",
+      binary: false,
+      sizeBytes: 12,
+      truncated: false,
+    };
+  });
+  control.handle("explorer.resolvePath", () => ({
+    status: "file",
+    rootId: "project",
+    path: "src/main.rs",
+    displayPath: "/work/troupe/src/main.rs",
+  }));
+
+  const created: string[] = [];
+  const revoked: string[] = [];
+  let blobSeq = 0;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const url = `blob:test-reconnect-${++blobSeq}`;
+    created.push(url);
+    return url;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+  };
+  t.after(() => {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  const renderPanel = (openRequest?: ExplorerOpenRequest) => act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={openRequest} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  await renderPanel({ seq: 1, target: { kind: "file", rootId: "session", path: "shot.png" } });
+  assert.deepEqual(created, ["blob:test-reconnect-1"]);
+  assert.deepEqual(revoked, []);
+
+  projectOnline = true;
+  const rootsBefore = requests(control, "explorer.roots").length;
+  const readsBefore = requests(control, "explorer.readFile").length;
+  await renderPanel({ seq: 2, target: { kind: "file", rootId: "project", path: "src/main.rs" } });
+  assert.equal(requests(control, "explorer.roots").length, rootsBefore + 1);
+  assert.equal(requests(control, "explorer.readFile").length, readsBefore + 1);
+  assert.match(host.textContent ?? "", /fn main\(\) \{\}/);
+  assert.deepEqual(revoked, ["blob:test-reconnect-1"]);
+
+  projectOnline = false;
+  await renderPanel({ seq: 3, target: { kind: "file", rootId: "session", path: "notes.md" } });
+  await press(host, "Refresh");
+  projectOnline = true;
+  const rootsBeforeNested = requests(control, "explorer.roots").length;
+  await pressFileLink(host, "main");
+  assert.equal(requests(control, "explorer.roots").length, rootsBeforeNested + 1);
+  assert.match(host.textContent ?? "", /fn main\(\) \{\}/);
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Notes");
+});
+
+test("Back from archive image revokes blob URL and recovers or shows offline state when previous root is offline or missing", async t => {
+  const { control, rpc } = await mount(t);
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  let rootsResponse: { roots: ExplorerRoot[]; defaultRootId: string | null } = {
+    roots: [project],
+    defaultRootId: project.id,
+  };
+  control.handle("explorer.roots", () => rootsResponse);
+  control.handle("explorer.list", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path: path ?? "",
+    entries: [entry("README.md")],
+    truncated: false,
+  }));
+  control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: "# Project\nOpen [Archived Shot](shot.png).",
+    binary: false,
+    sizeBytes: 40,
+    truncated: false,
+  }));
+  control.handle("explorer.resolvePath", () => ({
+    status: "archiveFile",
+    fileId: "file-shot",
+    path: "/runs/0123456789abcdef/shot.png",
+    sizeBytes: pngBytes.length,
+  }));
+  control.handle("archive.readFile", () => ({
+    base64: pngBytes.toString("base64"),
+    nextOffset: null,
+  }));
+
+  const created: string[] = [];
+  const revoked: string[] = [];
+  let blobSeq = 0;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const url = `blob:test-back-${++blobSeq}`;
+    created.push(url);
+    return url;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+  };
+  t.after(() => {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  });
+
+  const store = new ExplorerStore(rpc, sessionId);
+  const stop = store.subscribe(() => {});
+  t.after(() => stop());
+  await control.until(() => store.getSnapshot().rootId === "project");
+
+  await store.openFile("README.md");
+  await store.openNestedLink({ target: "shot.png", rawHref: "shot.png", kindHint: "image" }, { onNotify: () => {} });
+  await control.until(() => store.getSnapshot().preview?.source.kind === "archive" && Boolean(store.getSnapshot().preview?.imageUrl));
+  assert.deepEqual(created, ["blob:test-back-1"]);
+
+  rootsResponse = { roots: [{ ...project, available: false }], defaultRootId: project.id };
+  store.applyOpenRequest({ seq: 99, target: { kind: "file", rootId: "missing", path: "x" } });
+  await control.until(() => store.getSnapshot().roots[0]?.available === false);
+  assert.deepEqual(revoked, ["blob:test-back-1"]);
+
+  rootsResponse = { roots: [project], defaultRootId: project.id };
+  store.refresh();
+  await control.until(() => store.getSnapshot().roots[0]?.available === true);
+  await store.openFile("README.md");
+  await store.openNestedLink({ target: "shot.png", rawHref: "shot.png", kindHint: "image" }, { onNotify: () => {} });
+  await control.until(() => store.getSnapshot().preview?.source.kind === "archive" && Boolean(store.getSnapshot().preview?.imageUrl));
+  assert.deepEqual(created, ["blob:test-back-1", "blob:test-back-2"]);
+
+  const offlineRoots: ExplorerRoot[] = [{ ...project, available: false }];
+  rootsResponse = { roots: offlineRoots, defaultRootId: project.id };
+  store.getSnapshot().roots[0].available = false;
+  store.back();
+  await control.until(() => !store.getSnapshot().rootsLoading && store.getSnapshot().preview === null);
+  assert.deepEqual(revoked, ["blob:test-back-1", "blob:test-back-2"]);
+  assert.equal(store.getSnapshot().preview, null);
+  assert.equal(store.getSnapshot().roots[0]?.available, false);
+
+  rootsResponse = { roots: [project], defaultRootId: project.id };
+  store.refresh();
+  await control.until(() => store.getSnapshot().roots[0]?.available === true);
+  await store.openFile("README.md");
+  await store.openNestedLink({ target: "shot.png", rawHref: "shot.png", kindHint: "image" }, { onNotify: () => {} });
+  await control.until(() => store.getSnapshot().preview?.source.kind === "archive" && Boolean(store.getSnapshot().preview?.imageUrl));
+
+  store.getSnapshot().roots[0].available = false;
+  store.back();
+  await control.until(() => store.getSnapshot().preview?.source.kind === "file" && !store.getSnapshot().preview?.loading);
+  assert.equal(store.getSnapshot().preview?.path, "README.md");
+  assert.deepEqual(revoked, ["blob:test-back-1", "blob:test-back-2", "blob:test-back-3"]);
+
+  await store.openNestedLink({ target: "shot.png", rawHref: "shot.png", kindHint: "image" }, { onNotify: () => {} });
+  await control.until(() => store.getSnapshot().preview?.source.kind === "archive" && Boolean(store.getSnapshot().preview?.imageUrl));
+
+  rootsResponse = { roots: [], defaultRootId: null };
+  store.getSnapshot().roots.length = 0;
+  store.back();
+  await control.until(() => !store.getSnapshot().rootsLoading && store.getSnapshot().roots.length === 0);
+  assert.equal(store.getSnapshot().preview, null);
+  assert.deepEqual(revoked, ["blob:test-back-1", "blob:test-back-2", "blob:test-back-3", "blob:test-back-4"]);
+});
+
+test("nested link offline Retry preserves original base context across preview changes and aborts after unmount", async t => {
+  const { control, rpc } = await mount(t);
+  const sessionRoot: ExplorerRoot = {
+    id: "session",
+    label: "Session",
+    kind: "session",
+    path: "/runs/s1",
+    machineId: "machine:primary",
+    branch: null,
+    available: true,
+  };
+  control.handle("explorer.roots", () => ({ roots: [sessionRoot], defaultRootId: sessionRoot.id }));
+  control.handle("explorer.list", ({ path }) => ({
+    rootId: "session",
+    path: path ?? "",
+    entries: [entry("docs/guide.md"), entry("other/notes.md")],
+    truncated: false,
+  }));
+  control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "session",
+    path,
+    content: path === "docs/guide.md"
+      ? "# Guide\nOpen [Remote](sub/remote.md) and [Other](../other/notes.md)."
+      : path === "other/notes.md"
+        ? "# Other Notes"
+        : "# Remote Loaded",
+    binary: false,
+    sizeBytes: 64,
+    truncated: false,
+  }));
+  let remoteOnline = false;
+  control.handle("explorer.resolvePath", input => {
+    if (input.target === "../other/notes.md") {
+      return { status: "file", rootId: "session", path: "other/notes.md", displayPath: "/runs/s1/other/notes.md" };
+    }
+    if (!remoteOnline) {
+      return { status: "offline", rootId: "session:remote:0", path: "docs/sub/remote.md", displayPath: "/remote/docs/sub/remote.md", machineId: "machine:worker" };
+    }
+    return { status: "file", rootId: "session", path: "docs/sub/remote.md", displayPath: "/runs/s1/docs/sub/remote.md" };
+  });
+
+  const errors: { message: string; actions?: ErrorToastActions }[] = [];
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  let mounted = true;
+  t.after(() => {
+    if (mounted) act(() => { root.unmount(); });
+    host.remove();
+  });
+
+  await act(async () => root.render(
+    <ExplorerPanel
+      rpc={rpc}
+      sessionId={sessionId}
+      openRequest={{ seq: 1, target: { kind: "file", rootId: "session", path: "docs/guide.md" } }}
+      onMention={() => {}}
+      onNotify={(message: string, level?: "info" | "success" | "error", _copyText?: string, actions?: ErrorToastActions) => {
+        if (level === "error") errors.push({ message, actions });
+      }}
+    />,
+  ));
+
+  await pressFileLink(host, "Remote");
+  assert.equal(errors.length, 1);
+  const firstRetry = errors[0].actions?.onRetry;
+  assert.ok(firstRetry);
+
+  await pressFileLink(host, "Other");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Other Notes");
+
+  remoteOnline = true;
+  await act(async () => firstRetry());
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "sub/remote.md",
+    baseRootId: "session",
+    basePath: "docs/guide.md",
+  });
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Remote Loaded");
+
+  await press(host, "Back");
+  await press(host, "Back");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Guide");
+
+  remoteOnline = false;
+  await pressFileLink(host, "Remote");
+  assert.equal(errors.length, 2);
+  const treeRetry = errors[1].actions?.onRetry;
+  assert.ok(treeRetry);
+  await press(host, "Back");
+  assert.ok(button(host, "docs/guide.md"));
+
+  remoteOnline = true;
+  await act(async () => treeRetry());
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "sub/remote.md",
+    baseRootId: "session",
+    basePath: "docs/guide.md",
+  });
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Remote Loaded");
+
+  await act(() => { root.unmount(); mounted = false; });
+  const resolvesBeforeUnmountRetry = requests(control, "explorer.resolvePath").length;
+  await act(async () => treeRetry());
+  assert.equal(requests(control, "explorer.resolvePath").length, resolvesBeforeUnmountRetry);
+});
+
+test("image blob URLs are revoked 1:1 across switching images, Refresh, Back, root switch and unmount", async t => {
+  const { control, rpc } = await mount(t);
+  directoryFixture(control);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  control.handle("explorer.readFile", ({ rootId, path }) => {
+    if (path.endsWith(".png")) {
+      return {
+        rootId: rootId ?? "project",
+        path,
+        content: "",
+        binary: true,
+        sizeBytes: 68,
+        truncated: false,
+        imageMime: "image/png",
+        imageBase64: tinyPngBase64,
+      };
+    }
+    return {
+      rootId: rootId ?? "project",
+      path,
+      content: "# Doc\nSee [Shot B](b.png).",
+      binary: false,
+      sizeBytes: 24,
+      truncated: false,
+    };
+  });
+  control.handle("explorer.resolvePath", ({ target }) => ({
+    status: "file",
+    rootId: "project",
+    path: target,
+    displayPath: `/work/troupe/${target}`,
+  }));
+
+  const created: string[] = [];
+  const revoked: string[] = [];
+  const active = new Set<string>();
+  let seq = 0;
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => {
+    const url = `blob:lifecycle-${++seq}`;
+    created.push(url);
+    active.add(url);
+    return url;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revoked.push(url);
+    active.delete(url);
+  };
+  t.after(() => {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  let mounted = true;
+  t.after(() => {
+    if (mounted) act(() => { root.unmount(); });
+    host.remove();
+  });
+  const renderPanel = (openRequest: ExplorerOpenRequest) => act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={openRequest} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  await renderPanel({ seq: 1, target: { kind: "file", rootId: "project", path: "a.png" } });
+  assert.equal(active.size, 1);
+
+  await renderPanel({ seq: 2, target: { kind: "file", rootId: "project", path: "b.png" } });
+  assert.equal(active.size, 1);
+  assert.deepEqual(revoked, ["blob:lifecycle-1"]);
+
+  await press(host, "Refresh");
+  assert.equal(active.size, 1);
+  assert.deepEqual(revoked, ["blob:lifecycle-1", "blob:lifecycle-2"]);
+
+  await press(host, "Back");
+  assert.equal(active.size, 0);
+  assert.deepEqual(revoked, ["blob:lifecycle-1", "blob:lifecycle-2", "blob:lifecycle-3"]);
+
+  await renderPanel({ seq: 3, target: { kind: "file", rootId: "project", path: "README.md" } });
+  await pressFileLink(host, "Shot B");
+  assert.equal(active.size, 1);
+  await press(host, "Back");
+  assert.equal(active.size, 0);
+
+  await renderPanel({ seq: 4, target: { kind: "file", rootId: "project", path: "a.png" } });
+  assert.equal(active.size, 1);
+  await selectRoot(host, agent.id);
+  assert.equal(active.size, 0);
+
+  await renderPanel({ seq: 5, target: { kind: "file", rootId: "project", path: "a.png" } });
+  assert.equal(active.size, 1);
+  await act(() => { root.unmount(); mounted = false; });
+  assert.equal(active.size, 0);
+  assert.equal(revoked.length, created.length);
+});
+
+test("corrupt base64 in live and archived previews enters retryable alert state without unhandled rejection", async t => {
+  const { control, rpc } = await mount(t);
+  directoryFixture(control);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  let corruptLive = true;
+  control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: "",
+    binary: true,
+    sizeBytes: 68,
+    truncated: false,
+    imageMime: "image/png",
+    imageBase64: corruptLive ? "%%%not-base64%%%" : tinyPngBase64,
+  }));
+  let archiveMode: "corrupt-first" | "corrupt-second-image" | "corrupt-second-text" | "valid" = "corrupt-first";
+  const pngBytes = Buffer.from(tinyPngBase64, "base64");
+  const textBytes = Buffer.from("# Archive OK", "utf8");
+  control.handle("archive.readFile", ({ fileId, offset }) => {
+    if (archiveMode === "corrupt-first") {
+      return { base64: "%%%not-base64%%%", nextOffset: null };
+    }
+    if (archiveMode === "corrupt-second-image") {
+      if (offset === 0) return { base64: pngBytes.subarray(0, 16).toString("base64"), nextOffset: 16 };
+      return { base64: "%%%bad-chunk-2%%%", nextOffset: null };
+    }
+    if (archiveMode === "corrupt-second-text") {
+      if (offset === 0) return { base64: textBytes.subarray(0, 4).toString("base64"), nextOffset: 4 };
+      return { base64: "%%%bad-text-chunk-2%%%", nextOffset: null };
+    }
+    const payload = fileId === "bad-archive-text" ? textBytes : pngBytes;
+    return { base64: payload.toString("base64"), nextOffset: null };
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  const renderPanel = (openRequest: ExplorerOpenRequest) => act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={openRequest} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  await renderPanel({ seq: 1, target: { kind: "file", rootId: "project", path: "bad.png" } });
+  assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Could not preview this file\./);
+  assert.doesNotMatch(host.textContent ?? "", /Loading file/);
+
+  corruptLive = false;
+  await press(host, "Retry");
+  assert.ok(host.querySelector(".explorer-image-stage img"));
+
+  await renderPanel({
+    seq: 2,
+    target: { kind: "archiveFile", fileId: "bad-archive", path: "/runs/0123456789abcdef/bad.png", sizeBytes: pngBytes.length },
+  });
+  assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Could not preview this archived copy\./);
+  assert.doesNotMatch(host.textContent ?? "", /Loading file/);
+
+  archiveMode = "corrupt-second-image";
+  await press(host, "Retry");
+  assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Could not preview this archived copy\./);
+
+  archiveMode = "valid";
+  await press(host, "Retry");
+  assert.ok(host.querySelector(".explorer-image-stage img"));
+
+  archiveMode = "corrupt-second-text";
+  await renderPanel({
+    seq: 3,
+    target: { kind: "archiveFile", fileId: "bad-archive-text", path: "/runs/0123456789abcdef/bad.md", sizeBytes: textBytes.length },
+  });
+  assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /Could not preview this archived copy\./);
+
+  archiveMode = "valid";
+  await press(host, "Retry");
+  assert.equal(host.querySelector(".explorer-markdown h1")?.textContent, "Archive OK");
+});
+
+test("when URL.createObjectURL is unavailable non-truncated images show unavailable notice instead of 5 MiB limit", async t => {
+  const { control, rpc } = await mount(t);
+  directoryFixture(control);
+  const tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  control.handle("explorer.readFile", ({ rootId, path }) => ({
+    rootId: rootId ?? "project",
+    path,
+    content: "",
+    binary: true,
+    sizeBytes: 68,
+    truncated: false,
+    imageMime: "image/png",
+    imageBase64: tinyPngBase64,
+  }));
+  control.handle("archive.readFile", () => ({
+    base64: tinyPngBase64,
+    nextOffset: null,
+  }));
+
+  const descriptor = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: undefined });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(URL, "createObjectURL", descriptor);
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  const renderPanel = (openRequest: ExplorerOpenRequest) => act(async () => root.render(
+    <ExplorerPanel rpc={rpc} sessionId={sessionId} openRequest={openRequest} onMention={() => {}} onNotify={() => {}} />,
+  ));
+
+  await renderPanel({ seq: 1, target: { kind: "file", rootId: "project", path: "small.png" } });
+  assert.match(host.textContent ?? "", /Image preview is unavailable\./);
+  assert.doesNotMatch(host.textContent ?? "", /5 MiB/);
+
+  await renderPanel({
+    seq: 2,
+    target: { kind: "archiveFile", fileId: "small-arch", path: "/runs/0123456789abcdef/small.png", sizeBytes: 68 },
+  });
+  assert.match(host.textContent ?? "", /Image preview is unavailable\./);
+  assert.doesNotMatch(host.textContent ?? "", /5 MiB/);
+});
+
+test("archive display path and nested base context preserve 16+ hex commit subdirectories under session runs", async t => {
+  const canonicalPath = "/home/user/.local/share/troupe/runs/0123456789abcdef/project/123456789abcdef0/abcdef0123456789/report.md";
+  assert.equal(archiveDisplayPath(canonicalPath), "abcdef0123456789/report.md");
+  assert.equal(archiveDisplayPath("/runs/0123456789abcdef/abcdef0123456789/report.md"), "abcdef0123456789/report.md");
+
+  const { control, rpc } = await mount(t);
+  control.handle("explorer.roots", () => ({ roots: [], defaultRootId: null }));
+  const mdBytes = Buffer.from("# Commit Report\nSee [Sibling](detail.md).", "utf8");
+  control.handle("archive.readFile", () => ({ base64: mdBytes.toString("base64"), nextOffset: null }));
+  control.handle("explorer.resolvePath", () => ({
+    status: "missing",
+    rootId: "session",
+    path: "abcdef0123456789/detail.md",
+    displayPath: "/home/user/.local/share/troupe/runs/0123456789abcdef/project/123456789abcdef0/abcdef0123456789/detail.md",
+  }));
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  await act(async () => root.render(
+    <ExplorerPanel
+      rpc={rpc}
+      sessionId={sessionId}
+      openRequest={{
+        seq: 1,
+        target: { kind: "archiveFile", fileId: "commit-report", path: canonicalPath, sizeBytes: mdBytes.length },
+      }}
+      onMention={() => {}}
+      onNotify={() => {}}
+    />,
+  ));
+
+  assert.equal(host.querySelector(".explorer-preview-path")?.textContent, "abcdef0123456789/report.md");
+  await pressFileLink(host, "Sibling");
+  assert.deepEqual(requests(control, "explorer.resolvePath").at(-1), {
+    sessionId,
+    target: "detail.md",
+    baseRootId: "session",
+    basePath: "abcdef0123456789/report.md",
+  });
 });

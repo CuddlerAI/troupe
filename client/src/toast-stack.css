@@ -27,10 +27,12 @@ body:has([role="alert"]:not([hidden], [hidden] *, [aria-hidden="true"], [aria-hi
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   background: var(--popover);
+  box-shadow: var(--shadow-popover);
   color: var(--foreground);
   font-size: var(--text-base);
   overflow-wrap: anywhere;
   pointer-events: auto;
+  -webkit-app-region: no-drag;
   animation: toast-appear 180ms ease-out;
 }
 
@@ -38,11 +40,24 @@ body:has([role="alert"]:not([hidden], [hidden] *, [aria-hidden="true"], [aria-hi
 .toast-item[data-level="error"] { border-color: var(--red); }
 .toast-warning { color: var(--red); flex: none; margin-top: 2px; }
 .toast-content { flex: 1; min-width: 0; }
+.toast-path {
+  margin-top: 4px;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
 .toast-content textarea {
   display: block;
   width: 100%;
   min-width: min(240px, 100%);
-  margin-top: 4px;
+  margin-top: 6px;
   background: var(--background);
   color: var(--foreground);
   border: 1px solid var(--border-strong);
@@ -52,6 +67,28 @@ body:has([role="alert"]:not([hidden], [hidden] *, [aria-hidden="true"], [aria-hi
 }
 
 .toast-item button {
+  -webkit-app-region: no-drag;
+}
+
+.toast-item .toast-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--card-elevated);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+}
+
+.toast-item .toast-action:hover {
+  background: var(--secondary);
+  border-color: var(--selected-border);
+}
+
+.toast-item .toast-dismiss {
   display: grid;
   place-items: center;
   width: 24px;
@@ -62,9 +99,8 @@ body:has([role="alert"]:not([hidden], [hidden] *, [aria-hidden="true"], [aria-hi
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--foreground);
-  -webkit-app-region: no-drag;
 }
 
-.toast-item button:hover { background: var(--secondary); }
+.toast-item .toast-dismiss:hover { background: var(--secondary); }
 @keyframes toast-appear { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .toast-item { animation: none; } }

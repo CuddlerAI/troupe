@@ -215,7 +215,7 @@ test("task grouping loads from the window preference and writes both modes witho
   assert.equal(sidebar.querySelector(".task-lane"), null);
   await press(sidebar, "Grouped");
   assert.equal(values.get(SIDEBAR_GROUPING_KEY), "grouped");
-  assert.equal(button(sidebar, "Toggle Draft / Idle tasks").getAttribute("aria-expanded"), "true");
+  assert.equal(button(sidebar, "Toggle Waiting tasks").getAttribute("aria-expanded"), "true");
   await press(sidebar, "Flat");
   assert.equal(values.get(SIDEBAR_GROUPING_KEY), "flat");
   assert.deepEqual(names(sidebar, '.tree-task-row[aria-current="true"] .tree-task-name'), ["Review deployment"]);
@@ -238,9 +238,9 @@ test("sidebar text matches Projects or their Tasks without expanding a Team or c
   });
   assert.equal(button(sidebar, "Toggle Ship toolbar team").getAttribute("aria-expanded"), "false");
   assert.equal(button(sidebar, "Grouped").getAttribute("aria-pressed"), "true");
-  await press(sidebar, "Toggle Draft / Idle tasks");
+  await press(sidebar, "Toggle Waiting tasks");
   assert.deepEqual(names(sidebar, ".tree-task-header .tree-task-name"), []);
-  await press(sidebar, "Toggle Draft / Idle tasks");
+  await press(sidebar, "Toggle Waiting tasks");
   await filterText(sidebar, "  TOOLbAr  ");
   assert.deepEqual(names(sidebar, ".tree-project-name"), ["Troupe"]);
   assert.deepEqual(names(sidebar, ".tree-task-header .tree-task-name"), ["Ship toolbar"]);
@@ -254,7 +254,7 @@ test("sidebar text matches Projects or their Tasks without expanding a Team or c
   assert.equal(button(sidebar, "Toggle Ship toolbar team").getAttribute("aria-expanded"), "false");
   await press(sidebar, "Flat");
   assert.equal(button(sidebar, "Flat").getAttribute("aria-pressed"), "true");
-  assert.equal(sidebar.querySelector('[aria-label="Toggle Draft / Idle tasks"]'), null);
+  assert.equal(sidebar.querySelector('[aria-label="Toggle Waiting tasks"]'), null);
   assert.deepEqual(new Set(names(sidebar, ".tree-task-header .tree-task-name")), new Set(["Ship toolbar", "Inspect focus"]));
   await press(sidebar, "Focus project: Documentation");
   assert.deepEqual(names(sidebar, ".tree-project-name"), ["Documentation"]);
@@ -262,21 +262,25 @@ test("sidebar text matches Projects or their Tasks without expanding a Team or c
   assert.deepEqual(names(sidebar, ".tree-project-name"), ["Troupe"]);
 });
 
-test("Waiting uses current pending targets, combines with keywords, allows zero, and clears both filters", async t => {
+test("Waiting includes blocked and idle tasks, updates dot state, allows zero, and clears both filters", async t => {
   const scenario = sessionScenario();
   const session = scenario.update({ name: "Review interface", managerState: { kind: "known",
     activity: { kind: "blocked", reason: "question", message: "Approve changes?", actions: ["openTerminal"] } } });
-  scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "session",
-    value: { ...session, id: "session:idle", name: "Inspect focus", managerState: { kind: "known", activity: { kind: "idle" } } } } } });
+  const idleSession = { ...session, id: "session:idle", name: "Inspect focus",
+    managerState: { kind: "known" as const, activity: { kind: "idle" as const } } };
+  scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "session", value: idleSession } } });
   const { view, client } = await openWorkspace(t, scenario.control);
   const sidebar = view.querySelector("aside.sidebar")!;
-  await press(sidebar, "Wait 1");
-  assert.equal(button(sidebar, "Wait 1").getAttribute("aria-pressed"), "true");
-  assert.deepEqual(names(sidebar, ".tree-task-name"), ["Review interface"]);
+  await press(sidebar, "Wait 2");
+  assert.equal(button(sidebar, "Wait 2").getAttribute("aria-pressed"), "true");
+  assert.ok(button(sidebar, "Wait 2").querySelector(".wait-alert-dot"));
+  assert.deepEqual(names(sidebar, ".tree-task-name"), ["Review interface", "Inspect focus"]);
   await filterText(sidebar, "focus");
+  assert.deepEqual(names(sidebar, ".tree-task-name"), ["Inspect focus"]);
+  await filterText(sidebar, "missing");
   assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No matching projects or tasks.");
   await press(sidebar, "Clear search text");
-  assert.deepEqual(names(sidebar, ".tree-task-name"), ["Review interface"]);
+  assert.deepEqual(names(sidebar, ".tree-task-name"), ["Review interface", "Inspect focus"]);
   await act(async () => {
     scenario.update({ managerState: { kind: "known", activity: { kind: "idle" } } });
     await scenario.control.until(() => {
@@ -284,8 +288,16 @@ test("Waiting uses current pending targets, combines with keywords, allows zero,
       return state?.kind === "known" && state.activity.kind === "idle";
     });
   });
+  assert.equal(button(sidebar, "Wait 2").getAttribute("aria-pressed"), "true");
+  assert.equal(button(sidebar, "Wait 2").querySelector(".wait-alert-dot"), null);
+  await act(async () => {
+    scenario.update({ conversationState: { kind: "replying" } });
+    scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "session",
+      value: { ...idleSession, conversationState: { kind: "replying" } } } } });
+    await scenario.control.until(() => client.store.getState().snapshot.sessions.every(item => item.conversationState.kind === "replying"));
+  });
   assert.equal(button(sidebar, "Wait 0").getAttribute("aria-pressed"), "true");
-  assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No tasks waiting for input.");
+  assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No waiting tasks.");
   await press(sidebar, "Wait 0");
   assert.equal(button(sidebar, "All 2").getAttribute("aria-pressed"), "true");
   await press(sidebar, "Wait 0");
@@ -299,7 +311,7 @@ test("Waiting uses current pending targets, combines with keywords, allows zero,
 
 test("Closed Projects filters archives separately, omits empty results and stays out of Waiting", async t => {
   const scenario = sessionScenario();
-  const session = scenario.update({ name: "Active task" });
+  const session = scenario.update({ name: "Active task", conversationState: { kind: "replying" } });
   const { view, client } = await openWorkspace(t, scenario.control);
   const sidebar = view.querySelector("aside.sidebar")!;
   const { projects: [project], managers: [manager] } = client.store.getState().snapshot;
@@ -340,11 +352,11 @@ test("Closed Projects filters archives separately, omits empty results and stays
   await press(sidebar, "Wait 0");
   assert.equal(sidebar.querySelector(".closed-projects"), null);
   assert.equal(sidebar.querySelector(".archived-sessions"), null);
-  assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No tasks waiting for input.");
+  assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No waiting tasks.");
 });
 
-function archiveScenario() {
-  const { control, update, managerId } = sessionScenario();
+function archiveScenario(scenario = sessionScenario()) {
+  const { control, update, managerId } = scenario;
   const base = update({ name: "Active task" });
   const publish = (entity: Entity) => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });
   function addProject(name: string, closed: boolean) {
@@ -401,6 +413,102 @@ test("archive buckets merge open Projects by time and keep Closed Projects flat 
   assert.equal(closed.querySelector(".archive-bucket, .archived-project-tag"), null);
 });
 
+test("Today stays collapsible with a selected archive and remembers its state across refresh, filtering and Project switches", async t => {
+  const { control, add } = archiveScenario();
+  add("Recent", new Date().toISOString());
+  const { view, client } = await openWorkspace(t, control, undefined, "session:Recent");
+  const sidebar = view.querySelector("aside.sidebar")!;
+  const today = () => button(sidebar, "Today1");
+  const selected = () => names(sidebar, '.archive-bucket [aria-current="true"] .tree-task-name');
+  assert.deepEqual(selected(), ["Recent"]);
+  assert.equal(today().disabled, false);
+  await press(sidebar, "Today1");
+  assert.equal(today().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(names(sidebar, ".archive-bucket .tree-task-name"), []);
+  await act(async () => {
+    add("Earlier");
+    await control.until(() => client.store.getState().snapshot.archives.length === 2);
+  });
+  assert.equal(today().getAttribute("aria-expanded"), "false");
+  await filterText(sidebar, "recent");
+  assert.equal(today().disabled, true);
+  assert.equal(today().getAttribute("aria-expanded"), "true");
+  assert.deepEqual(selected(), ["Recent"]);
+  await press(sidebar, "Clear search text");
+  assert.equal(today().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(selected(), []);
+  await press(sidebar, "Today1");
+  assert.equal(today().getAttribute("aria-expanded"), "true");
+  assert.deepEqual(selected(), ["Recent"]);
+  await press(sidebar, "Today1");
+  await press(sidebar, "All projects overview");
+  assert.equal(today().getAttribute("aria-expanded"), "true");
+  await press(sidebar, "Focus project: Troupe");
+  assert.equal(today().getAttribute("aria-expanded"), "false");
+  assert.deepEqual(names(sidebar, ".archive-bucket .tree-task-name"), ["Earlier"]);
+  await act(async () => sidebar.querySelector<HTMLElement>(".archived-sessions summary")!.click());
+  await press(sidebar, "Today1");
+  assert.equal(today().getAttribute("aria-expanded"), "true");
+  assert.deepEqual(names(sidebar, ".archive-bucket .tree-task-name"), ["Recent", "Earlier"]);
+});
+
+test("selecting another archive in Today from All reveals the collapsed Project bucket once", async t => {
+  const { control, add } = archiveScenario();
+  const now = new Date().toISOString();
+  add("First", now);
+  add("Second", now);
+  const { view } = await openWorkspace(t, control, undefined, "session:First");
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await press(sidebar, "Today2");
+  assert.equal(button(sidebar, "Today2").getAttribute("aria-expanded"), "false");
+  await press(sidebar, "All projects overview");
+  await press(sidebar, /^Second/);
+  assert.equal(button(sidebar, "Focus project: Troupe").getAttribute("aria-current"), "true");
+  assert.equal(button(sidebar, "Today2").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(names(sidebar, ".archived-sessions .active .tree-task-name"), ["Second"]);
+  await press(sidebar, "Today2");
+  assert.equal(button(sidebar, "Today2").getAttribute("aria-expanded"), "false");
+});
+
+test("archiving the active Session reveals a collapsed Today bucket once without a selection change", async t => {
+  const scenario = sessionScenario();
+  const { control, add, activeId } = archiveScenario(scenario);
+  scenario.start();
+  const archivedAt = new Date().toISOString();
+  add("Recent", archivedAt);
+  const { view, client } = await openWorkspace(t, control, undefined, activeId);
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await act(async () => sidebar.querySelector<HTMLElement>(".archived-sessions summary")!.click());
+  await press(sidebar, "Today1");
+  assert.equal(button(sidebar, "Today1").getAttribute("aria-expanded"), "false");
+  await act(async () => {
+    scenario.archive({ archivedAt, outcome: "merged", files: [], prs: [], pending: [], leftovers: [], screens: [], summary: [] });
+    await control.until(() => client.store.getState().snapshot.sessions.find(item => item.id === activeId)?.phase === "archived");
+  });
+  assert.equal(button(sidebar, "Today2").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(names(sidebar, ".archived-sessions .active .tree-task-name"), ["Active task"]);
+  await press(sidebar, "Today2");
+  assert.equal(button(sidebar, "Today2").getAttribute("aria-expanded"), "false");
+  assert.deepEqual(names(sidebar, ".archived-sessions .tree-task-name"), []);
+});
+
+test("the command palette reveals a collapsed bucket even when selecting the same archive again", async t => {
+  const { control, add } = archiveScenario();
+  add("Recent", new Date().toISOString());
+  const { view } = await openWorkspace(t, control, undefined, "session:Recent");
+  const sidebar = view.querySelector("aside.sidebar")!;
+  await press(sidebar, "Today1");
+  assert.equal(button(sidebar, "Today1").getAttribute("aria-expanded"), "false");
+  await press(sidebar, "Search workspace");
+  const option = view.querySelector<HTMLElement>('[role="option"] .palette-option-name[title="Recent"]');
+  assert.ok(option);
+  await act(async () => option.click());
+  assert.equal(button(sidebar, "Today1").getAttribute("aria-expanded"), "true");
+  assert.deepEqual(names(sidebar, ".archived-sessions .active .tree-task-name"), ["Recent"]);
+  await press(sidebar, "Today1");
+  assert.equal(button(sidebar, "Today1").getAttribute("aria-expanded"), "false");
+});
+
 test("Older collapses above 15 mixed archives, remembers per view, and reveals matches and selection", async t => {
   const { control, add, activeId } = archiveScenario();
   for (let i = 1; i <= 15; i++) add("Legacy " + i);
@@ -419,14 +527,31 @@ test("Older collapses above 15 mixed archives, remembers per view, and reveals m
   await press(sidebar, /^Older/);
   await filterText(sidebar, "legacy 12");
   assert.equal(expanded(), "true");
+  assert.equal(button(sidebar, /^Older/).disabled, true);
   assert.deepEqual(names(sidebar, ".archived-sessions .tree-task-name"), ["Legacy 12"]);
   await press(sidebar, "Clear search text");
   assert.equal(expanded(), "false");
-  await filterText(sidebar, "legacy 12");
-  await press(sidebar, /^Legacy 12/);
-  await press(sidebar, "Clear search text");
+  async function selectLegacy() {
+    await filterText(sidebar, "legacy 12");
+    await press(sidebar, /^Legacy 12/);
+    await press(sidebar, "Clear search text");
+    assert.equal(expanded(), "true");
+    assert.equal(button(sidebar, /^Older/).disabled, false);
+    assert.deepEqual(names(sidebar, ".archived-sessions .active .tree-task-name"), ["Legacy 12"]);
+  }
+  await selectLegacy();
+  await press(sidebar, /Active task/);
+  assert.equal(expanded(), "false", "Return to the default collapse after leaving Older");
+  await selectLegacy();
+  await press(sidebar, /^Older/);
+  assert.equal(expanded(), "false");
+  assert.deepEqual(names(sidebar, ".archived-sessions .tree-task-name"), ["Recent"]);
+  await press(sidebar, /^Older/);
   assert.equal(expanded(), "true");
   assert.deepEqual(names(sidebar, ".archived-sessions .active .tree-task-name"), ["Legacy 12"]);
+  await press(sidebar, /^Legacy 11/);
+  await press(sidebar, /Active task/);
+  assert.equal(expanded(), "true", "Keep an explicit expansion after leaving Older");
 });
 
 test("Older stays expanded for exactly 15 mixed archives or for a large undated history", async t => {

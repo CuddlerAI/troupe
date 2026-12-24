@@ -317,7 +317,7 @@ impl Provider {
                     "--limit",
                     "30",
                     "--json",
-                    "databaseId,conclusion,startedAt,updatedAt",
+                    "databaseId,conclusion,createdAt,startedAt,updatedAt,headBranch",
                 ])
                 .await?;
             return serde_json::from_value(result).map_err(Into::into);
@@ -334,12 +334,18 @@ impl Provider {
             } else {
                 let id = row["id"].as_u64().context("Missing pipeline ID")?;
                 let provider = self.clone();
-                let listed = row.clone();
+                let mut listed = row.clone();
                 jobs.spawn(async move {
-                    provider
-                        .gl(&format!("pipelines/{id}"))
-                        .await
-                        .unwrap_or(listed)
+                    if let Ok(Value::Object(details)) =
+                        provider.gl(&format!("pipelines/{id}")).await
+                    {
+                        for (key, value) in details {
+                            if !value.is_null() {
+                                listed[key] = value;
+                            }
+                        }
+                    }
+                    listed
                 });
             }
         }

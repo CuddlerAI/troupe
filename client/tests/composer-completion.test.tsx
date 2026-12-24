@@ -355,3 +355,53 @@ test("suggestions with empty descriptions omit the description row and keep thei
   assert.deepEqual(descriptions, { "/compact": "Summarize the conversation.", "/clear": "Clear the conversation.", "/help": null,
     "$tdd": "Design tests first.", "$pack-only": null }, "Render a description row only when the suggestion has description text.");
 });
+
+test("Variant B renders Pack name pill with package icon, filters by packName, and falls back to Pack when missing", async t => {
+  const catalog: ConversationSuggestions = {
+    cli: "claude",
+    commands: [{ name: "compact", description: "Summarize the conversation." }],
+    skills: [
+      { name: "implement", description: "Implement a spec.", source: "pack", packName: "matt-pocock" },
+      { name: "sql-runner", description: "Run warehouse SQL.", source: "pack", packName: "ops-tools" },
+      { name: "nameless-pack", description: "No pack name.", source: "pack" },
+      { name: "blank-pack", description: "Whitespace pack name.", source: "pack", packName: "   " },
+      { name: "brainstorming", description: "Explore ideas.", source: "user" },
+      { name: "release-check", description: "Verify release.", source: "project" },
+    ],
+  };
+  const { input, type, menu, key, control } = await setup(t, catalog);
+  control.handle("conversation.suggestions", () => catalog);
+
+  await type("/");
+  const options = () => [...menu()!.querySelectorAll<HTMLElement>('[role="option"]')];
+  const byToken = (token: string) => options().find(opt => opt.querySelector("strong")?.textContent === token)!;
+
+  const implementOpt = byToken("/implement");
+  assert.ok(implementOpt.querySelector(".suggestion-title.suggestion-title-command"));
+  const packPill = implementOpt.querySelector<HTMLElement>(".suggestion-source-pack");
+  assert.ok(packPill, "Pack skill with packName must render .suggestion-source-pack");
+  assert.equal(packPill.getAttribute("title"), "Skill Pack: matt-pocock");
+  assert.ok(packPill.querySelector("svg.troupe-icon"), "Pack pill must render vector package Icon");
+  assert.equal(packPill.querySelector(".suggestion-source-pack-name")?.textContent, "matt-pocock");
+
+  for (const fallbackToken of ["/nameless-pack", "/blank-pack"]) {
+    const opt = byToken(fallbackToken);
+    assert.equal(opt.querySelector(".suggestion-source-pack"), null);
+    assert.equal(opt.querySelector(".suggestion-source")?.textContent, "Pack");
+  }
+  assert.equal(byToken("/compact").querySelector(".suggestion-source")?.textContent, "Built-in");
+  assert.equal(byToken("/brainstorming").querySelector(".suggestion-source")?.textContent, "User");
+  assert.equal(byToken("/release-check").querySelector(".suggestion-source")?.textContent, "Project");
+
+  await type("/matt");
+  assert.equal(menu()!.querySelector('[aria-selected="true"] strong')?.textContent, "/implement");
+  const skillOptions = [...menu()!.querySelectorAll<HTMLElement>('[role="group"][aria-label="Skills"] [role="option"] strong')].map(el => el.textContent);
+  assert.deepEqual(skillOptions, ["/implement"]);
+  await type("/matt-p");
+  assert.deepEqual(
+    options().map(opt => opt.querySelector("strong")?.textContent),
+    ["/implement"],
+  );
+  await key("Enter");
+  assert.equal(input.value, "/implement ");
+});

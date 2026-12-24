@@ -10,3 +10,4 @@ pub mod ids;
 pub mod openrpc;
 pub mod params;
 pub mod project_board;
+pub mod repo_config;

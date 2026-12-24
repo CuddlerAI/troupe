@@ -51,7 +51,7 @@ check-types:
 	npm run typecheck -w @troupe/client $(if $(CACHE_FLAG),-- $(CACHE_FLAG))
 
 check-python:
-	python3.11 -m unittest crates/testkit/supervise_test.py scripts/check_hc_leaks_test.py scripts/run_rust_tests_test.py scripts/probe_contract_test.py scripts/probe_cli_test.py
+	python3.11 -m unittest crates/testkit/supervise_test.py scripts/check_hc_leaks_test.py scripts/run_rust_tests_test.py scripts/ci_scope_test.py scripts/ci_backend_slot_test.py scripts/probe_contract_test.py scripts/probe_cli_test.py
 
 probe-cli:
 	python3.11 scripts/probe_cli.py $(PROBE_ARGS)
@@ -87,9 +87,9 @@ check-hc:
 	TP_HC_FIXTURE_CREATOR='client/tests/hc/*.test.ts' cargo run --locked -q -p troupe-testkit --bin with-hc -- --remote worker --remote spare -- sh -c 'node --test --test-concurrency=1 client/dist/tests/hc/*.test.js'
 
 LAYOUT_SCRIPTS := flow-layout.js control-layout.js pane-layout.js project-home-layout.js attachment-layout.js \
-	board-nav-layout.js org-layout.js sidebar-rail-layout.js efficiency-layout.js catch-up-layout.js \
+	board-nav-layout.js roles-layout.js sidebar-rail-layout.js efficiency-layout.js \
 	form-validation-layout.js right-split-browser-layout.js board-pcb-layout.js project-terminal-layout.js right-sidebar-explorer-layout.js \
-	offline-layout.js skill-layout.js plugin-layout.js ui-baseline-layout.js
+	offline-layout.js skill-layout.js plugin-layout.js settings-layout.js appearance-layout.js ui-baseline-layout.js
 
 layout-check: build-client
 	$(MAKE) layout-check-built

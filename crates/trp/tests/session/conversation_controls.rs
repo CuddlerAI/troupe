@@ -95,7 +95,7 @@ exec "$HOME/bin/real-trp" "$@"
     let started = std::time::Instant::now();
     let result = suggestions(&mut c, &session);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    let pack = json!({"name":"tdd","description":"Test changes incrementally","source":"pack"});
+    let pack = json!({"name":"tdd","description":"Test changes incrementally","source":"pack","packName":"P"});
     assert_eq!(result["cli"], "claude");
     assert_eq!(result["skills"], json!([pack]));
     assert!(!result["commands"].as_array().unwrap().is_empty());
@@ -170,7 +170,7 @@ fn restarted_local_control_returns_enabled_packs_when_hc_is_unavailable() -> Res
     let (_server, mut c) = control_with(&core, &[("HC_SOCKET", missing.to_str().unwrap())]);
     assert_eq!(
         suggestions(&mut c, &session)["skills"],
-        json!([{"name":"tdd","description":"Test changes incrementally","source":"pack"}]),
+        json!([{"name":"tdd","description":"Test changes incrementally","source":"pack","packName":"Local pack"}]),
         "Recover the local control-plane machine from skill_installs to offer its enabled packs after an offline restart"
     );
     Ok(())
@@ -229,11 +229,89 @@ fn upgraded_offline_pack_recovers_only_missing_descriptions_from_its_local_git_c
     assert_eq!(
         suggestions(&mut c, &session)["skills"],
         json!([
-            {"name":"first","description":"Read from the locked tree","source":"pack"},
-            {"name":"second","description":"","source":"pack"},
+            {"name":"first","description":"Read from the locked tree","source":"pack","packName":"Legacy"},
+            {"name":"second","description":"","source":"pack","packName":"Legacy"},
         ])
     );
     assert_eq!(cached()?, original);
+    Ok(())
+}
+
+#[test]
+fn pack_suggestions_include_custom_pack_names_while_user_and_project_omit_pack_name() -> Result<()>
+{
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "claude",
+        json!([{"state":"idle"},{"wait_input":true}]),
+    )?;
+    let pack_a = core.root().join("pack-a");
+    manifest(&pack_a.join("implement"), "implement", "Build from spec")?;
+    manifest(&pack_a.join("tdd"), "tdd", "Test first")?;
+    let pack_b = core.root().join("pack-b");
+    manifest(&pack_b.join("sql-run"), "sql-run", "Run warehouse SQL")?;
+    let created_a = call(
+        &mut c,
+        "skillPack.create",
+        json!({"name":"matt-pocock","source":{"kind":"directory","path":pack_a},"lockedCommit":null,"enabledSkills":["implement","tdd"]}),
+    );
+    call(
+        &mut c,
+        "skillPack.create",
+        json!({"name":"ops-tools","source":{"kind":"directory","path":pack_b},"lockedCommit":null,"enabledSkills":["sql-run"]}),
+    );
+    manifest(
+        &core.root().join(".claude/skills/implement"),
+        "implement",
+        "User copy",
+    )?;
+    manifest(
+        &core.root().join(".claude/skills/brainstorming"),
+        "brainstorming",
+        "Personal brainstorm",
+    )?;
+    manifest(
+        &core.root().join("repo/.claude/skills/tdd"),
+        "tdd",
+        "Repo tdd override",
+    )?;
+    let initial = suggestions(&mut c, &session)["skills"].clone();
+    assert_eq!(
+        initial,
+        json!([
+            {"name":"brainstorming","description":"Personal brainstorm","source":"user"},
+            {"name":"implement","description":"Build from spec","source":"pack","packName":"matt-pocock"},
+            {"name":"sql-run","description":"Run warehouse SQL","source":"pack","packName":"ops-tools"},
+            {"name":"tdd","description":"Repo tdd override","source":"project"},
+        ])
+    );
+    call(
+        &mut c,
+        "skillPack.update",
+        json!({
+            "id": created_a["id"],
+            "config": {
+                "name": "  Matt Custom Pack  ",
+                "source": {"kind": "directory", "path": pack_a},
+                "lockedCommit": created_a["config"]["lockedCommit"],
+                "enabledSkills": ["implement", "tdd"],
+            }
+        }),
+    );
+    let renamed = suggestions(&mut c, &session)["skills"].clone();
+    assert_eq!(
+        renamed,
+        json!([
+            {"name":"brainstorming","description":"Personal brainstorm","source":"user"},
+            {"name":"implement","description":"Build from spec","source":"pack","packName":"Matt Custom Pack"},
+            {"name":"sql-run","description":"Run warehouse SQL","source":"pack","packName":"ops-tools"},
+            {"name":"tdd","description":"Repo tdd override","source":"project"},
+        ])
+    );
     Ok(())
 }
 

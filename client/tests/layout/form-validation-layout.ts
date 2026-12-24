@@ -6,23 +6,21 @@ import { checkUiBaseline, eachWindow } from "./browser";
 
 function stage() {
   const control = creationScenario("development-machine-".repeat(9) + "01");
+  const model = "gpt-5.4-codex-2026-03-05-extra-long-context";
+  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "cliProfile",
+    value: { id: "cli-profile:p1", config: { name: model, cli: "codex", model, reasoning: "high", flags: [], machineId: "machine:m1" } },
+  } } });
   const projectId = "project:troupe";
   const path = "/workspace/troupe";
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "project",
     value: { id: projectId, directoryKind: "git", hostingAccess: "ready", config: { name: "Troupe",
       primaryMachineId: "machine:m1", repository: path, integrationBranch: "main", repositories: [{ machineId: "machine:m1", path }] } },
   } } });
-  for (const name of ["Reviewer", "Designer", "QA", "Documentation", "Release", "Retired"]) {
+  for (const name of ["Reviewer", "Designer", "QA", "Documentation", "Release"]) {
     control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "role",
       value: { id: "role:" + name.toLowerCase(), config: { name, instructions: "Review the project." } },
     } } });
   }
-  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "team",
-    value: { id: "team:release", config: { name: "Release review", roles: ["role:qa", "role:retired"].map(roleId => ({
-      roleId, count: 0, cliOrder: ["cli-profile:p1"], overrides: "", skills: [],
-    })) } },
-  } } });
-  control.emit({ kind: "domainChanged", change: { operation: "delete", key: { resource: "role", id: "role:retired" } } });
   const widgetId = "builtin:ci-health";
   control.handle("projectBoard.get", () => ({ projectId, revision: 0, undoDepth: 0, integrationBranch: "main",
     managers: [], teams: [], approvals: [], customWidgets: [], diagnostics: {},
@@ -30,14 +28,18 @@ function stage() {
     snapshots: { [widgetId]: { status: "ok", kpi: { headline: "Passing", sub: "Latest build" } } },
   }));
   control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", branch: "main" }));
-  control.handle("project.listDirectories", () => {
+  control.handle("project.listDirectories", ({ query }) => {
     const home = "/home/developer";
     const path = home + "/projects/" + "deep-directory/".repeat(8) + "workspace";
     const name = "long-project-name-".repeat(7);
     return {
       home, path, parent: path.slice(0, path.lastIndexOf("/")), truncated: true,
       shortcuts: ["Home", "workspace", "Code", "projects", "Documents"].map(label => ({ label, path: home + "/" + label })),
-      entries: [{ name, path: path + "/" + name, kind: "git", branch: "feature/" + name }],
+      entries: [
+        { name, path: path + "/" + name, kind: "git", branch: "feature/" + name },
+        { name: "project-docs", path: path + "/project-docs", kind: "plain" },
+        ...(query ? [] : [{ name: "reports", path: path + "/reports", kind: "plain" as const }]),
+      ],
     };
   });
   return control;
@@ -84,13 +86,13 @@ function contrast(error: Element) {
   return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
 }
 
-async function checkDialog(page: Page, dialog: Locator) {
+async function checkDialog(page: Page, dialog: Locator, scrollSelector = ".modal-body") {
   const viewport = page.viewportSize()!;
   const box = (await dialog.boundingBox())!;
   assert.ok(await dialog.evaluate(el => el.matches("dialog:modal")), "Open the form in the native modal layer.");
   assert.ok(box.y >= 44 && box.x >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
     "Keep the complete dialog inside the viewport and below the macOS traffic lights.");
-  const scroll = await dialog.locator(".modal-body").evaluate(el => {
+  const scroll = await dialog.locator(scrollSelector).evaluate(el => {
     const initial = el.scrollTop;
     const distance = el.scrollHeight - el.clientHeight;
     el.scrollTop = el.scrollHeight;
@@ -175,6 +177,14 @@ async function checkBrowser(page: Page, create: Locator, size: string, out: stri
   await create.getByRole("button", { name: "Browse..." }).click();
   const browser = page.locator("dialog.folder-browser-dialog");
   await browser.getByRole("img", { name: "online", exact: true }).waitFor();
+  const filter = browser.getByRole("textbox", { name: "Filter folders" });
+  await filter.fill("project");
+  await filter.press("Enter");
+  await browser.getByText(/Showing the first 2 matching folders/).waitFor();
+  await checkUiBaseline(page, size + " truncated folder search");
+  await page.screenshot({ path: join(out, "folder-search-" + size + ".png"), scale: "css" });
+  await filter.clear();
+  await browser.getByText(/Showing the first 3 folders/).waitFor();
   await browser.getByRole("option", { name: /long-project-name.*Git · feature/ }).click();
   for (const viewport of [original, { width: 380, height: 600 }]) {
     const { width } = viewport;
@@ -187,7 +197,7 @@ async function checkBrowser(page: Page, create: Locator, size: string, out: stri
       const crumbs = dialog.querySelector(".folder-crumbs")!;
       const current = crumbs.lastElementChild!.getBoundingClientRect();
       const trail = crumbs.getBoundingClientRect();
-      const visible = [...dialog.querySelectorAll(".modal-head, .modal-body, .modal-foot, .folder-path-bar, .folder-tools, .folder-shortcuts, .folder-list, [role=option], .modal-foot button")];
+      const visible = [...dialog.querySelectorAll(".modal-head, .modal-body, .modal-foot, .folder-path-bar, .folder-tools, .folder-shortcuts, .folder-list, [role=option], .modal-foot button, .folder-limit, .folder-limit button")];
       return dialog.matches(":modal") && box.left >= 0 && box.right <= window.innerWidth && box.top >= 44 && box.bottom <= window.innerHeight
         && current.left >= trail.left - 1 && current.right <= trail.right + 1
         && list.clientHeight >= 60 && visible.every(el => {
@@ -198,11 +208,11 @@ async function checkBrowser(page: Page, create: Locator, size: string, out: stri
     });
     assert.ok(fits, "Keep the folder browser and its selected row, toolbar and actions unclipped at " + width + "px.");
     await checkUiBaseline(page, width + "px folder browser");
-    if (size === "1280x800") await page.screenshot({ path: join(out, "folder-browser-" + width + ".png"), scale: "css" });
+    if (width === original.width || size === "1280x800") await page.screenshot({ path: join(out, "folder-browser-" + width + ".png"), scale: "css" });
     console.log(size + " folder browser width=" + width + "px aligned, unclipped");
   }
   const edit = browser.getByRole("button", { name: "Edit path", exact: true });
-  await edit.click();
+  await browser.getByRole("button", { name: "enter a path", exact: true }).click();
   const input = browser.getByRole("textbox", { name: "Folder path", exact: true });
   await input.fill("/discard");
   const cancel = browser.locator(".folder-path-bar").getByRole("button", { name: "Cancel" });
@@ -256,63 +266,34 @@ async function checkBranchPointer(page: Page, home: Locator) {
   return result;
 }
 
-async function checkRoleSelection(page: Page) {
-  await page.getByRole("button", { name: "New team template", exact: true }).click();
-  const editor = page.getByRole("dialog", { name: "New team template" });
-  await editor.getByLabel("Team template name").fill("Coordination");
-  const remove = editor.getByRole("button", { name: "Remove", exact: true });
-  const members = await remove.count();
-  assert.ok(members > 0);
-  for (let i = 0; i < members; i++) await remove.first().click();
-
+async function checkRoleSelection(editor: Locator) {
   const group = editor.getByRole("group", { name: "Pick roles" });
   const choices = group.getByRole("button");
+  await choices.first().focus();
   await choices.first().press("Tab");
   assert.ok(await choices.nth(1).evaluate(el => el === document.activeElement), "Move focus between adjacent Role choices inside the group.");
-  assert.equal(await editor.locator(".field-error").count(), 0, "Keep the valid empty Role selection free of errors while tabbing within Pick roles.");
+  assert.equal(await editor.locator(".field-error").count(), 0, "Keep the valid empty Role selection free of errors while tabbing within catalog roles.");
   assert.ok(await group.evaluate(el => {
     const style = document.createElement("span").style;
     style.color = getComputedStyle(el).getPropertyValue("--red");
     return [el, ...el.querySelectorAll("button")].every(choice => !choice.hasAttribute("aria-invalid")
       && choice.getAttribute("data-invalid") !== "true" && getComputedStyle(choice).borderTopColor !== style.color);
   }), "Keep ordinary Role buttons and their group free of validation attributes and red borders.");
-  await editor.getByRole("button", { name: "Save template" }).click();
-  await page.getByRole("button", { name: "View team Coordination" }).getByText("Manager only").waitFor();
-}
-
-async function checkUnavailableRole(page: Page) {
-  await page.getByRole("button", { name: "View team Release review" }).click();
-  await page.getByRole("dialog", { name: "Release review" }).getByRole("button", { name: "Edit team" }).click();
-  const editor = page.getByRole("dialog", { name: "Edit team template" });
-  const row = editor.locator(".member-grid-row").filter({ hasText: "role:retired" });
-  const remove = row.getByRole("button", { name: "Remove", exact: true });
-  await editor.getByRole("button", { name: "Save template" }).press("Enter");
-  assert.ok(await remove.evaluate(el => el === document.activeElement && el.matches(":focus-visible")),
-    "Focus the actual Remove action for the deleted Role when submitting the template.");
-  assert.equal(await editor.locator('button:not([role])[aria-invalid], [role="button"][aria-invalid], [role="group"][aria-invalid]').count(), 0,
-    "Keep aria-invalid off ordinary action buttons and groups, including the invalid Remove action.");
-  assert.equal(await remove.getAttribute("data-invalid"), "true");
-  const error = row.getByText("Remove this unavailable role before saving.", { exact: true });
-  await error.waitFor();
-  const errorId = await error.getAttribute("id");
-  assert.ok(errorId && (await remove.getAttribute("aria-describedby"))?.split(/\s+/).includes(errorId),
-    "Associate the unavailable Role error with its own Remove action.");
-  const clearsFocusRing = await remove.evaluate((el, id) => {
-    const style = getComputedStyle(el);
-    const stroke = parseFloat(style.outlineWidth);
-    const outset = stroke + parseFloat(style.outlineOffset);
-    const button = el.getBoundingClientRect();
-    const text = document.createRange();
-    const message = document.getElementById(id)!;
-    text.selectNodeContents(message);
-    const lines = [...text.getClientRects()];
-    return style.outlineStyle !== "none" && stroke > 0 && lines.length > 0
-      && el.contains(document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2))
-      && lines.every(line => message.contains(document.elementFromPoint(line.left + line.width / 2, line.top + line.height / 2))
-        && (line.right <= button.left - outset || line.left >= button.right + outset
-          || line.bottom <= button.top - outset || line.top >= button.bottom + outset));
-  }, errorId);
-  assert.ok(clearsFocusRing, "Leave a gap between the Remove button's keyboard focus ring and every line of its associated error.");
+  await group.getByRole("button", { name: "RD", exact: true }).click();
+  await group.getByRole("button", { name: "Reviewer", exact: true }).click();
+  const startup = editor.getByRole("button", { name: "RD startup" });
+  assert.equal(await startup.count(), 1);
+  await editor.getByRole("button", { name: "RD model" }).press("Tab");
+  assert.ok(await startup.evaluate(el => document.activeElement === el), "Tab from Model to Startup.");
+  await startup.press("ArrowDown");
+  await editor.getByRole("listbox", { name: "RD startup" }).waitFor();
+  await checkUiBaseline(editor.page(), "Create Project Startup before validation");
+  await editor.page().keyboard.press("End");
+  await editor.page().keyboard.press("Enter");
+  assert.equal(await startup.innerText(), "Pre-start ×5");
+  assert.equal(await editor.locator(".field-error").count(), 0, "Enter in Startup must not submit or validate the form.");
+  await startup.press("Tab");
+  assert.ok(await editor.getByRole("button", { name: "Remove RD" }).evaluate(el => document.activeElement === el));
 }
 
 async function evidence(page: Page, size: string, out: string, name: string, ratio: string, geometry?: string) {
@@ -324,10 +305,14 @@ async function evidence(page: Page, size: string, out: string, name: string, rat
 
 async function check(page: Page, size: string, out: string) {
   await page.locator(".shell.has-traffic-lights").waitFor();
+  if (size === "800x600") {
+    await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
+    assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);
+  }
   await page.getByRole("button", { name: "New project", exact: true }).click();
   const create = page.getByRole("dialog", { name: "Create Project & Team" });
   await checkProjectLayout(create);
-  await create.getByRole("switch", { name: "Configure a team for this project" }).click();
+  await checkRoleSelection(create);
   const folder = create.locator("#project-folder-input");
   const createRatio = await checkField(create, folder, "Create & Start Chat", "", "/workspace/app");
   await evidence(page, size, out, "create-project", createRatio, await checkDialog(page, create));
@@ -343,20 +328,16 @@ async function check(page: Page, size: string, out: string) {
   await evidence(page, size, out, "project-branch", branchRatio);
 
   await page.locator(".settings-trigger").click();
-  await page.getByRole("button", { name: /Templates/ }).click();
-  await page.getByRole("button", { name: "Local", exact: true }).click();
-  await page.getByRole("button", { name: "New team template", exact: true }).click();
-  const team = page.getByRole("dialog", { name: "New team template" });
-  const templateRatio = await checkField(team, team.locator("#tpl-team-name"), "Save template", "", "Release team", async () => {
-    const available = await team.locator('.role-toggle[aria-pressed="false"]').allTextContents();
-    for (const name of available) await team.getByRole("button", { name, exact: true }).click();
-  });
-  await evidence(page, size, out, "template-editor", templateRatio, await checkDialog(page, team));
-  await team.getByRole("button", { name: "Cancel" }).click();
-  await checkRoleSelection(page);
-  await checkUnavailableRole(page);
+  await page.getByRole("button", { name: /^Roles/ }).click();
+  await page.getByRole("button", { name: "New role", exact: true }).click();
+  const role = page.getByRole("dialog", { name: "Global Roles" });
+  const roleRatio = await checkField(role, role.locator("#tpl-role-name"), "Save role", "", "Release");
+  await checkUiBaseline(page, size + " role form validation");
+  await evidence(page, size, out, "role-editor", roleRatio, await checkDialog(page, role, ".home-team-detail-scroll"));
+  await role.getByRole("button", { name: "Close", exact: true }).click();
+  await role.waitFor({ state: "hidden" });
   console.log(size + " branch Save dy=" + pointer.saveShift + "px, Cancel dy=" + pointer.cancelShift + "px, single-click closed=" + pointer.closed
-    + ", Manager-only template saved, deleted Role Remove focus ring clear");
+    + ", role selection and validation passed");
 }
 
 eachWindow(stage, check, setup, undefined, 2).catch(error => { console.error(error); process.exitCode = 1; });

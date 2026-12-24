@@ -62,7 +62,7 @@ impl CollectionOutcome {
     pub(crate) fn from_remote(raw: &[u8], modes: &[WidgetMode]) -> Result<Self> {
         let value: Value = serde_json::from_slice(raw)?;
         if contains_sensitive_value(&value)
-            || crate::org_publish_scan::contains_credentials(&value.to_string())
+            || crate::config::portable_scan::contains_credentials(&value.to_string())
         {
             return Ok(Self::blocked(None, value["truncated"] == true));
         }
@@ -123,12 +123,21 @@ fn missing(value: &Value, modes: &[WidgetMode]) -> Vec<String> {
                             fields.push(format!("{key}.{array}[{i}].{name}"));
                         }
                     }
-                    if key == "progress"
+                    if matches!(key, "progress" | "series")
                         && let Some(tone) = row.get("tone").filter(|tone| !tone.is_null())
                         && serde_json::from_value::<HealthStatus>(tone.clone()).is_err()
                         && fields.len() < 64
                     {
-                        fields.push(format!("progress.items[{i}].tone"));
+                        fields.push(format!("{key}.{array}[{i}].tone"));
+                    }
+                    if key == "series"
+                        && !row["stack"].is_null()
+                        && !row["stack"]
+                            .as_f64()
+                            .is_some_and(|n| n.is_finite() && n >= 0.0)
+                        && fields.len() < 64
+                    {
+                        fields.push(format!("series.points[{i}].stack"));
                     }
                 }
             }
@@ -166,7 +175,7 @@ fn credential_variable(name: &str) -> bool {
 }
 
 fn contains_credentials(text: &str, protected: &[String]) -> bool {
-    crate::org_publish_scan::contains_credentials(text)
+    crate::config::portable_scan::contains_credentials(text)
         || protected.iter().any(|secret| text.contains(secret))
         || text.split_whitespace().any(|word| {
             word.split_once('=').is_some_and(|(name, value)| {
@@ -201,7 +210,7 @@ fn assess(out: process::Capture, modes: &[WidgetMode], protected: &[String]) -> 
     };
     let normalized = value.to_string();
     if contains_sensitive_value(&value)
-        || crate::org_publish_scan::contains_credentials(&normalized)
+        || crate::config::portable_scan::contains_credentials(&normalized)
         || protected.iter().any(|secret| {
             let encoded = Value::String(secret.clone()).to_string();
             normalized.contains(&encoded[1..encoded.len() - 1])

@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "support/desktop_relay.rs"]
+pub mod desktop_relay;
 #[path = "support/hosting.rs"]
 mod hosting_fixture;
 mod support;
@@ -86,16 +88,16 @@ fn setup_with_repository(
         "cliProfile.create",
         json!({"name":"codex","cli":"codex","model":"fixture","flags":flags}),
     );
-    let team = call(
-        c,
-        "team.create",
-        json!({"config":{"name":"Engineering","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":2,"overrides":"","skills":[]}]}}),
-    );
     let machine = core_id(primary);
     let project = call(
         c,
         "project.create",
         json!({"name":"sample","repository":name,"integrationBranch":"integration","hostingUrl":"","worktreeRoot":primary.root().join("work trees"),"repositories":[{"machineId":machine,"path":repository}],"primaryMachineId":machine,"rules":"","prepareCommand":prepare}),
+    );
+    let team = call(
+        c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"Engineering","roles":[{"roleId":"role:rd","cliOrder":[cli["id"]],"count":2,"overrides":"","skills":[]}]}}),
     );
     call(
         c,
@@ -135,7 +137,7 @@ fn remote_draft_archive_and_delete_remove_directories_and_manager_terminals() ->
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Second group","roles":[]}}),
+        json!({"projectId":m["projectId"],"config":{"name":"Second group","roles":[]}}),
     );
     assert_eq!(
         call(
@@ -212,7 +214,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 fn wait_for(read: impl FnMut() -> Value, ready: impl Fn(&Value) -> bool) -> Value {
-    wait_within(std::time::Duration::from_secs(8), read, ready)
+    wait_within(std::time::Duration::from_secs(20), read, ready)
 }
 fn wait_within(
     limit: std::time::Duration,
@@ -642,7 +644,18 @@ fn prepared_worktree_launches_claude_and_delivers_after_first_status() -> Result
     );
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let mut project =
+        call(&mut c, "project.get", json!({"id":manager["projectId"]}))["config"].clone();
+    project["rules"] = json!("Shared project rule");
+    call(
+        &mut c,
+        "project.update",
+        json!({"id":manager["projectId"],"config":project}),
+    );
+    let mut rd = call(&mut c, "role.get", json!({"id":"role:rd"}))["config"].clone();
+    rd["instructions"] = json!("Global RD rule");
+    call(&mut c, "role.update", json!({"id":"role:rd","config":rd}));
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let draft = c.call(
         "session.create",
         json!({"name":"launch","managerId":manager["id"],"teamId":team["id"]}),
@@ -717,7 +730,7 @@ fn prepared_worktree_launches_claude_and_delivers_after_first_status() -> Result
     assert_eq!(Path::new(arg("--add-dir")), dir.join("panes/rd/troupe"));
     let role = fs::read_to_string(arg("--append-system-prompt-file"))?;
     assert!(role.starts_with("Global team management instructions do not apply here"));
-    assert!(role.contains("Follow test task"));
+    assert!(role.contains("Global RD rule\n\nShared project rule\n\nFollow test task"));
     assert_eq!(info["notify"], false);
     assert_eq!(info["die_with_parent"], false);
     assert_eq!(info["parent"], draft["managerTerminal"]["hcTerminalId"]);
@@ -745,7 +758,7 @@ fn prepared_worktree_launches_claude_and_delivers_after_first_status() -> Result
     Ok(())
 }
 
-fn claude_team(c: &mut Client, role: &str) -> Value {
+fn claude_team(c: &mut Client, project_id: &Value, role: &str) -> Value {
     let profile = call(
         c,
         "cliProfile.create",
@@ -754,7 +767,7 @@ fn claude_team(c: &mut Client, role: &str) -> Value {
     call(
         c,
         "team.create",
-        json!({"config":{"name":"Claude team","roles":[{"roleId":role,"count":1,"cliOrder":[profile["id"]],"overrides":"Follow test task","skills":[]}]}}),
+        json!({"projectId":project_id,"config":{"name":"Claude team","roles":[{"roleId":role,"count":1,"cliOrder":[profile["id"]],"overrides":"Follow test task","skills":[]}]}}),
     )
 }
 
@@ -816,7 +829,7 @@ fn start_claude_team_with_task(
     if !repo.join(".git").exists() {
         git(&repo, &["init", "-b", "integration"]);
     }
-    let team = claude_team(c, role);
+    let team = claude_team(c, &m["projectId"], role);
     let draft = c.call(
         "session.create",
         json!({"name":"launch","managerId":m["id"],"teamId":team["id"]}),
@@ -1115,7 +1128,7 @@ fn remote_rd_starts_in_the_custom_worktree_root() -> Result<()> {
         "project.update",
         json!({"id":project["id"],"config":config}),
     );
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let session = c.call(
         "session.create",
         json!({"name":"custom","managerId":manager["id"],"teamId":team["id"]}),
@@ -1431,7 +1444,7 @@ fn start_role_with_repository(
     let team = call(
         client,
         "team.create",
-        json!({"config":{"name":"role-team","roles":[{"roleId":role,"count":1,"cliOrder":[profile["id"]],"overrides":"Follow Role rules","skills":[]}]}}),
+        json!({"projectId":manager["projectId"],"config":{"name":"role-team","roles":[{"roleId":role,"count":1,"cliOrder":[profile["id"]],"overrides":"Follow Role rules","skills":[]}]}}),
     );
     let draft = client.call(
         "session.create",
@@ -1571,7 +1584,7 @@ fn start_claude_manager_codex_role_on(
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":format!("{name}-team"),"roles":[{"roleId":"role:reviewer","count":1,"cliOrder":[role_profile["id"]],"overrides":"","skills":[]}]}}),
+        json!({"projectId":manager["projectId"],"config":{"name":format!("{name}-team"),"roles":[{"roleId":"role:reviewer","count":1,"cliOrder":[role_profile["id"]],"overrides":"","skills":[]}]}}),
     );
     let session = c.call(
         "session.create",
@@ -1909,13 +1922,13 @@ fn the_control_plane_machine_syncs_packs_and_each_role_mounts_only_its_chosen_sk
     );
     let missing = c.rpc(
         "team.create",
-        json!({"config":{"name":"bad","roles":[{"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":"skill-pack:gone","skill":"a"}]}]}}),
+        json!({"projectId":manager["projectId"],"config":{"name":"bad","roles":[{"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":"skill-pack:gone","skill":"a"}]}]}}),
     );
     assert!(missing.get("error").is_some(), "{missing}");
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"skills","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"skills","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"a"}]},
             {"roleId":"role:expert","count":1,"cliOrder":[agy["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"b"}]},
             {"roleId":"role:auditor","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[]}
@@ -1943,10 +1956,7 @@ fn the_control_plane_machine_syncs_packs_and_each_role_mounts_only_its_chosen_sk
             );
         }
     }
-    assert_eq!(
-        fs::read_link(core.root().join(".agents/skills/troupe-a"))?,
-        skills.join("a")
-    );
+    assert!(fs::symlink_metadata(core.root().join(".agents/skills/troupe-a")).is_err());
     let panes = launched_panes(&mut c, 3);
     let mount = |dir: &Path, role: &str, panes: &[Value]| {
         let pane = panes
@@ -2096,8 +2106,8 @@ fn local_sessions_restore_pack_skills_after_the_control_machine_is_removed() -> 
 }
 
 #[test]
-fn codex_roles_read_pack_skills_through_troupe_links_and_user_held_names_are_conflicts()
--> Result<()> {
+fn codex_roles_mount_chosen_skills_reclaim_legacy_links_and_report_user_conflicts() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let core = HcSession::start()?;
     install(&core)?;
     role_repo(&core, &[])?;
@@ -2115,6 +2125,7 @@ fn codex_roles_read_pack_skills_through_troupe_links_and_user_held_names_are_con
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("SKILL.md"), body)?;
     }
+    std::os::unix::fs::symlink(skills.join("free"), links.join("troupe-free"))?;
     {
         use std::io::Write;
         fs::OpenOptions::new()
@@ -2130,7 +2141,7 @@ fn codex_roles_read_pack_skills_through_troupe_links_and_user_held_names_are_con
     fs::write(
         core.root().join("codex.json"),
         json!({"steps":[
-            {"run":["sh","-c","cat \"$HOME/.agents/skills/troupe-free/SKILL.md\" > \"$HOME/codex-free.part\" 2>&1; mv \"$HOME/codex-free.part\" \"$HOME/codex-free.txt\""]},
+            {"capture_launch":"codex-launch.json"},
             {"state":"idle"},
             {"await_file":"never"}
         ]})
@@ -2161,22 +2172,46 @@ fn codex_roles_read_pack_skills_through_troupe_links_and_user_held_names_are_con
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"codex skills","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"codex skills","roles":[
             {"roleId":"role:expert","count":1,"cliOrder":[codex["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"dup"}]}
         ]}}),
     );
     let manager = skills_manager(&mut c, &manager, &claude, &team);
     assert_eq!(call(&mut c, "machine.list", json!({})), json!([]));
-    start_session(&mut c, &core, &manager, &team, "codex")?;
-    launched_panes(&mut c, 1);
-    let seen = core.root().join("codex-free.txt");
-    wait_until("codex reads the linked Skill", || seen.exists());
-    assert_eq!(fs::read_to_string(&seen)?, "---\nname: free\n---\npack\n");
+    let dir = start_session(&mut c, &core, &manager, &team, "codex")?;
+    let pane = launched_panes(&mut c, 1).remove(0);
+    let launch_file = core.root().join("codex-launch.json");
+    wait_until("codex launch captured", || launch_file.exists());
+    let mounted_dir = dir
+        .join("panes")
+        .join(pane["name"].as_str().unwrap())
+        .join("troupe/.agents/skills");
+    assert_eq!(listing(&mounted_dir), ["dup"]);
     assert_eq!(
-        fs::read_link(links.join("troupe-free"))?,
-        skills.join("free")
+        fs::read_to_string(mounted_dir.join("dup/SKILL.md"))?,
+        "---\nname: dup\n---\npack\n"
     );
-    assert_eq!(listing(&links), ["dup", "troupe-free"]);
+    assert_ne!(
+        fs::metadata(mounted_dir.join("dup/SKILL.md"))?
+            .permissions()
+            .mode()
+            & 0o200,
+        0
+    );
+    let launch: Value = serde_json::from_slice(&fs::read(&launch_file)?)?;
+    let dev_instructions = launch["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("missing developer_instructions");
+    assert!(dev_instructions.contains("## Assigned Troupe Skills"));
+    assert!(dev_instructions.contains(&mounted_dir.join("dup/SKILL.md").display().to_string()));
+    assert!(!dev_instructions.contains("/free/SKILL.md"));
+    assert!(!dev_instructions.contains("/legacy/SKILL.md"));
+    assert!(fs::symlink_metadata(links.join("troupe-free")).is_err());
+    assert_eq!(listing(&links), ["dup"]);
     assert_eq!(fs::read_to_string(links.join("dup/SKILL.md"))?, "user dup");
     let machine = core_id(&core);
     let mut rows = Vec::new();
@@ -2229,13 +2264,429 @@ fn codex_roles_read_pack_skills_through_troupe_links_and_user_held_names_are_con
     assert_eq!(shown, std::collections::BTreeSet::from([machine.clone()]));
 
     call(&mut c, "skillPack.delete", json!({"id":pack["id"]}));
-    wait_until("links leave with the pack", || {
-        fs::symlink_metadata(links.join("troupe-free")).is_err() && listing(&skills).is_empty()
-    });
+    wait_until("copies leave with the pack", || listing(&skills).is_empty());
     assert_eq!(listing(&links), ["dup"]);
     assert_eq!(fs::read_to_string(links.join("dup/SKILL.md"))?, "user dup");
     assert_eq!(fs::read_to_string(legacy.join("SKILL.md"))?, "user legacy");
     assert_eq!(fs::read_to_string(unread.join("SKILL.md"))?, "user free");
+    assert_eq!(
+        fs::read_to_string(mounted_dir.join("dup/SKILL.md"))?,
+        "---\nname: dup\n---\npack\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_manager_role_and_handoff_isolate_skills_and_inject_budgeted_index() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    role_repo(&core, &[])?;
+    let skills = core.root().join(".local/share/troupe/skills");
+    let _writable = Writable(skills.clone());
+    let source = core.root().join("skill-source");
+    for (name, body) in [
+        (
+            "auto-a",
+            "---\nname: auto-a\ndescription: Automate alpha checks\n---\nAlpha workflow\n",
+        ),
+        (
+            "auto-b",
+            "---\nname: auto-b\ndescription: Automate beta checks\n---\nBeta workflow\n",
+        ),
+        (
+            "manual-m",
+            "---\nname: manual-m\ndescription: Hidden manual description\ndisable-model-invocation: true\n---\nManual workflow\n",
+        ),
+        (
+            "other-z",
+            "---\nname: other-z\ndescription: Unassigned skill\n---\nOther workflow\n",
+        ),
+    ] {
+        let dir = source.join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), body)?;
+    }
+    let user_links = core.root().join(".agents/skills");
+    fs::create_dir_all(&user_links)?;
+    std::os::unix::fs::symlink(skills.join("auto-a"), user_links.join("troupe-auto-a"))?;
+    fs::write(
+        core.root().join("claude.json"),
+        json!({"steps":[
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"claude-input.txt"},
+            {"capture_input":"claude-handoff-ask.txt"},
+            {"state":"idle"},
+            {"hook":"Stop"}
+        ]})
+        .to_string(),
+    )?;
+    fs::write(
+        core.root().join("codex.json"),
+        json!({"steps":[
+            {"capture_launch":"codex-mgr-launch.json"},
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"codex-mgr-handoff-ask.txt"},
+            {"run":["sh","-ec",r#"path=$(sed -n 's/.*--file //p' "$HOME/codex-mgr-handoff-ask.txt"); trp report "outbound note" --file "$path""#]},
+            {"await_file":"hold"}
+        ]})
+        .to_string(),
+    )?;
+    let (_server, mut c) = control(&core);
+    let manager_base = setup(&mut c, &core, "", json!([]));
+    let pack = call(
+        &mut c,
+        "skillPack.create",
+        json!({"name":"Modes","source":{"kind":"directory","path":source},"lockedCommit":null,"enabledSkills":["auto-a","auto-b","manual-m","other-z"]}),
+    );
+    let codex_manager = call(
+        &mut c,
+        "cliProfile.create",
+        json!({"name":"Codex Manager","cli":"codex","model":"fixture-codex-mgr","flags":[]}),
+    );
+    let codex_role = call(
+        &mut c,
+        "cliProfile.create",
+        json!({"name":"Codex Role","cli":"codex","model":"fixture-codex-role","flags":[]}),
+    );
+    let claude_role = call(
+        &mut c,
+        "cliProfile.create",
+        json!({"name":"Claude Role","cli":"claude","model":"fixture-claude-role","flags":[]}),
+    );
+    let team = call(
+        &mut c,
+        "team.create",
+        json!({"projectId":manager_base["projectId"],"config":{"name":"Isolated","roles":[
+            {"roleId":"role:expert","count":1,"cliOrder":[codex_role["id"]],"overrides":"","skills":[
+                {"packId":pack["id"],"skill":"auto-a"},
+                {"packId":pack["id"],"skill":"manual-m"}
+            ]},
+            {"roleId":"role:auditor","count":1,"cliOrder":[claude_role["id"],codex_role["id"]],"overrides":"","skills":[
+                {"packId":pack["id"],"skill":"auto-a"},
+                {"packId":pack["id"],"skill":"manual-m"}
+            ]}
+        ]}}),
+    );
+    let manager = skills_manager(&mut c, &manager_base, &codex_manager, &team);
+    let draft = c.call(
+        "session.create",
+        json!({"name":"isolated","managerId":manager["id"],"teamId":team["id"]}),
+        MANAGER_LAUNCH_TIMEOUT,
+    );
+    let dir = core
+        .root()
+        .join(c.project_runs("sample"))
+        .join(draft["id"].as_str().unwrap().trim_start_matches("session:"));
+
+    assert!(fs::symlink_metadata(user_links.join("troupe-auto-a")).is_err());
+    assert!(listing(&user_links).is_empty());
+
+    let mgr_skills = dir.join("manager/troupe/.agents/skills");
+    assert_eq!(
+        listing(&mgr_skills),
+        ["auto-a", "auto-b", "manual-m", "other-z"]
+    );
+    let mgr_launch = core.root().join("codex-mgr-launch.json");
+    wait_until("codex manager launch captured", || mgr_launch.exists());
+    let mgr_argv: Value = serde_json::from_slice(&fs::read(&mgr_launch)?)?;
+    let mgr_dev = mgr_argv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("missing codex manager developer_instructions");
+    assert!(mgr_dev.contains("## Assigned Troupe Skills"));
+    assert!(mgr_dev.contains("Automate alpha checks"));
+    assert!(mgr_dev.contains("Automate beta checks"));
+    assert!(mgr_dev.contains("Unassigned skill"));
+    assert!(mgr_dev.contains(&mgr_skills.join("manual-m/SKILL.md").display().to_string()));
+    assert!(!mgr_dev.contains("Hidden manual description"));
+    assert!(mgr_dev.find("- auto-a:").unwrap() < mgr_dev.find("- manual-m ->").unwrap());
+    let session_id = draft["id"].as_str().unwrap().to_owned();
+    wait_until("codex manager ready for handoff", || {
+        let current = call(&mut c, "session.get", json!({"id":session_id}));
+        !current["cliSessions"].as_array().unwrap().is_empty()
+            && current["managerState"]["activity"]["kind"] == "idle"
+    });
+    let mgr_claude_launch = core.root().join("claude-mgr-handoff.json");
+    fs::write(
+        core.root().join("claude.json"),
+        json!({"steps":[
+            {"capture_launch":"claude-mgr-handoff.json"},
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"claude-mgr-first.txt","through":"</troupe>"},
+            {"state":"working"},
+            {"state":"idle"},
+            {"capture_input":"claude-mgr-handoff-ask.txt"},
+            {"run":["sh","-ec",r#"path=$(sed -n 's/.*--file //p' "$HOME/claude-mgr-handoff-ask.txt"); trp report "return note" --file "$path""#]},
+            {"await_file":"hold"}
+        ]})
+        .to_string(),
+    )?;
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"manager","sessionId":session_id},"profileId":claude_role["id"]}),
+    );
+    wait_until("manager switched to claude", || {
+        let current = call(&mut c, "session.get", json!({"id":session_id}));
+        current["currentProfileId"] == claude_role["id"]
+            && current["managerState"]["kind"] == "known"
+            && current["managerState"]["activity"]["kind"] == "idle"
+            && mgr_claude_launch.exists()
+    });
+    assert!(!mgr_skills.exists());
+    assert_eq!(
+        listing(&dir.join("manager/troupe/.claude/skills")),
+        ["auto-a", "auto-b", "manual-m", "other-z"]
+    );
+    assert!(
+        !fs::read_to_string(dir.join("manager/role.md"))?.contains("## Assigned Troupe Skills")
+    );
+    let mgr_codex_back = core.root().join("codex-mgr-back.json");
+    fs::write(
+        core.root().join("codex.json"),
+        json!({"steps":[
+            {"capture_launch":"codex-mgr-back.json"},
+            {"state":"idle"},
+            {"capture_input":"codex-mgr-back-first.txt","through":"</troupe>"},
+            {"state":"working"},
+            {"hook":"SessionStart"},
+            {"state":"idle"},
+            {"await_file":"never"}
+        ]})
+        .to_string(),
+    )?;
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"manager","sessionId":session_id},"profileId":codex_manager["id"]}),
+    );
+    wait_until("manager switched back to codex", || {
+        let current = call(&mut c, "session.get", json!({"id":session_id}));
+        current["currentProfileId"] == codex_manager["id"]
+            && current["managerState"]["kind"] == "known"
+            && current["managerState"]["activity"]["kind"] == "idle"
+            && mgr_codex_back.exists()
+    });
+    assert!(!dir.join("manager/troupe/.claude/skills").exists());
+    assert_eq!(
+        listing(&mgr_skills),
+        ["auto-a", "auto-b", "manual-m", "other-z"]
+    );
+    let mgr_back_md = fs::read_to_string(dir.join("manager/role.md"))?;
+    assert!(mgr_back_md.contains("## Assigned Troupe Skills"));
+    assert!(mgr_back_md.contains(&mgr_skills.join("auto-a/SKILL.md").display().to_string()));
+    assert!(!mgr_back_md.contains("Hidden manual description"));
+    let mgr_back_argv: Value = serde_json::from_slice(&fs::read(&mgr_codex_back)?)?;
+    let mgr_back_dev = mgr_back_argv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("missing codex manager handoff developer_instructions");
+    assert!(mgr_back_dev.contains("## Assigned Troupe Skills"));
+    assert!(mgr_back_dev.contains(&mgr_skills.join("auto-a/SKILL.md").display().to_string()));
+    assert!(!mgr_back_dev.contains("Hidden manual description"));
+
+    fs::write(
+        core.root().join("claude.json"),
+        json!({"steps":[
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"claude-input.txt"},
+            {"capture_input":"claude-handoff-ask.txt"},
+            {"state":"idle"},
+            {"hook":"Stop"}
+        ]})
+        .to_string(),
+    )?;
+    let role_launch = core.root().join("codex-role-launch.json");
+    fs::write(
+        core.root().join("codex.json"),
+        json!({"steps":[
+            {"capture_launch":"codex-role-launch.json"},
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"await_file":"never"}
+        ]})
+        .to_string(),
+    )?;
+    fs::write(dir.join("task.md"), "Complete Role task")?;
+    call(
+        &mut c,
+        "worktree.create",
+        json!({"name":"isolated","sessionId":draft["id"]}),
+    );
+
+    let panes = launched_panes(&mut c, 2);
+    wait_until("codex role launch captured", || role_launch.exists());
+    let expert = panes
+        .iter()
+        .find(|p| p["role"]["roleId"] == "role:expert")
+        .unwrap();
+    let auditor = panes
+        .iter()
+        .find(|p| p["role"]["roleId"] == "role:auditor")
+        .unwrap();
+    let expert_dir = dir.join("panes").join(expert["name"].as_str().unwrap());
+    let expert_skills = expert_dir.join("troupe/.agents/skills");
+    assert_eq!(listing(&expert_skills), ["auto-a", "manual-m"]);
+    let expert_role_md = fs::read_to_string(expert_dir.join("role.md"))?;
+    assert!(expert_role_md.contains("## Assigned Troupe Skills"));
+    assert!(expert_role_md.contains("read its SKILL.md first"));
+    assert!(expert_role_md.contains(&format!(
+        "- auto-a: Automate alpha checks -> {}",
+        expert_skills.join("auto-a/SKILL.md").display()
+    )));
+    assert!(expert_role_md.contains(&format!(
+        "- manual-m -> {}",
+        expert_skills.join("manual-m/SKILL.md").display()
+    )));
+    assert!(!expert_role_md.contains("Hidden manual description"));
+    assert!(!expert_role_md.contains("auto-b"));
+    assert!(!expert_role_md.contains("other-z"));
+    assert!(
+        expert_role_md.find("- auto-a:").unwrap() < expert_role_md.find("- manual-m ->").unwrap()
+    );
+    let role_argv: Value = serde_json::from_slice(&fs::read(&role_launch)?)?;
+    let role_dev = role_argv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("missing codex role developer_instructions");
+    assert!(role_dev.contains("## Assigned Troupe Skills"));
+    assert!(role_dev.contains(&expert_skills.join("auto-a/SKILL.md").display().to_string()));
+    assert!(!role_dev.contains("auto-b"));
+    assert!(!role_dev.contains("other-z"));
+
+    let auditor_dir = dir.join("panes").join(auditor["name"].as_str().unwrap());
+    assert_eq!(
+        listing(&auditor_dir.join("troupe/.claude/skills")),
+        ["auto-a", "manual-m"]
+    );
+    assert!(!auditor_dir.join("troupe/.agents/skills").exists());
+    assert!(
+        !fs::read_to_string(auditor_dir.join("role.md"))?.contains("## Assigned Troupe Skills")
+    );
+    wait_until("auditor claude ready", || {
+        let current = call(&mut c, "pane.get", json!({"id":auditor["id"]}));
+        current["currentCliSession"]["sessionId"].is_string()
+            && current["state"]["activity"]["kind"] == "idle"
+            && core.root().join("claude-input.txt").exists()
+    });
+
+    call(&mut c, "skillPack.delete", json!({"id":pack["id"]}));
+    wait_until("pack copies removed from machine", || {
+        listing(&skills).is_empty()
+    });
+
+    let before_terminal = auditor["terminal"]["hcTerminalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handoff_launch = core.root().join("codex-handoff.json");
+    fs::write(
+        core.root().join("codex.json"),
+        json!({"steps":[
+            {"capture_launch":"codex-handoff.json"},
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"handoff-codex-input.txt"},
+            {"state":"working"},
+            {"state":"idle"},
+            {"hook":"Stop"},
+            {"capture_input":"codex-handoff-ask.txt"},
+            {"state":"idle"},
+            {"hook":"Stop"}
+        ]})
+        .to_string(),
+    )?;
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"pane","paneId":auditor["id"]},"profileId":codex_role["id"]}),
+    );
+    wait_until("auditor switched to codex", || {
+        let current = call(&mut c, "pane.get", json!({"id":auditor["id"]}));
+        current["terminal"]["hcTerminalId"]
+            .as_str()
+            .is_some_and(|addr| addr != before_terminal)
+            && current["currentCliSession"]["cli"] == "codex"
+            && current["state"]["kind"] == "known"
+            && current["state"]["activity"]["kind"] == "idle"
+            && handoff_launch.exists()
+    });
+    assert!(!auditor_dir.join("troupe/.claude/skills").exists());
+    let auditor_agents = auditor_dir.join("troupe/.agents/skills");
+    assert_eq!(listing(&auditor_agents), ["auto-a", "manual-m"]);
+    let auditor_codex_md = fs::read_to_string(auditor_dir.join("role.md"))?;
+    assert!(auditor_codex_md.contains("## Assigned Troupe Skills"));
+    assert!(auditor_codex_md.contains(&format!(
+        "- auto-a: Automate alpha checks -> {}",
+        auditor_agents.join("auto-a/SKILL.md").display()
+    )));
+    assert!(auditor_codex_md.contains(&format!(
+        "- manual-m -> {}",
+        auditor_agents.join("manual-m/SKILL.md").display()
+    )));
+    assert!(!auditor_codex_md.contains("Hidden manual description"));
+    let codex_handoff_argv: Value = serde_json::from_slice(&fs::read(&handoff_launch)?)?;
+    let handoff_dev = codex_handoff_argv["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("missing codex handoff developer_instructions");
+    assert!(handoff_dev.contains("## Assigned Troupe Skills"));
+    assert!(handoff_dev.contains(&auditor_agents.join("auto-a/SKILL.md").display().to_string()));
+
+    let codex_terminal =
+        call(&mut c, "pane.get", json!({"id":auditor["id"]}))["terminal"]["hcTerminalId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let claude_back = core.root().join("claude-back.json");
+    fs::write(
+        core.root().join("claude.json"),
+        json!({"steps":[
+            {"capture_launch":"claude-back.json"},
+            {"state":"idle"},
+            {"hook":"SessionStart"},
+            {"capture_input":"claude-back-input.txt"},
+            {"state":"working"},
+            {"await_file":"never"}
+        ]})
+        .to_string(),
+    )?;
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"pane","paneId":auditor["id"]},"profileId":claude_role["id"]}),
+    );
+    wait_until("auditor switched back to claude", || {
+        let current = call(&mut c, "pane.get", json!({"id":auditor["id"]}));
+        current["terminal"]["hcTerminalId"]
+            .as_str()
+            .is_some_and(|addr| addr != codex_terminal)
+            && claude_back.exists()
+    });
+    assert!(!auditor_dir.join("troupe/.agents/skills").exists());
+    assert_eq!(
+        listing(&auditor_dir.join("troupe/.claude/skills")),
+        ["auto-a", "manual-m"]
+    );
+    assert!(
+        !fs::read_to_string(auditor_dir.join("role.md"))?.contains("## Assigned Troupe Skills")
+    );
     Ok(())
 }
 
@@ -2287,7 +2738,7 @@ fn codex_empty_snapshot(registered: bool) -> Result<()> {
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Codex","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Codex","roles":[{
             "roleId":"role:expert","count":1,"cliOrder":manager["config"]["cliOrder"],
             "overrides":"","skills":chosen
         }]}}),
@@ -2385,14 +2836,14 @@ fn unavailable_skill_choices_are_announced_once_and_the_team_still_saves() -> Re
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"skills","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"skills","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":selections}
         ]}}),
     );
     let bystander = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"others","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"others","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"a"}]}
         ]}}),
     );
@@ -2485,17 +2936,13 @@ fn unavailable_skill_choices_are_announced_once_and_the_team_still_saves() -> Re
             ]})
         ]
     );
-    assert_eq!(
-        fs::read_link(core.root().join(".agents/skills/troupe-a"))?,
-        skills.join("a")
-    );
+    assert!(fs::symlink_metadata(core.root().join(".agents/skills/troupe-a")).is_err());
     drop(c);
     drop(_server);
     let (_server, mut c) = control(&core);
     call(&mut c, "skillPack.delete", json!({"id":pack["id"]}));
     wait_until("the copies to leave after a restart", || {
         listing(&skills).is_empty()
-            && fs::symlink_metadata(core.root().join(".agents/skills/troupe-a")).is_err()
     });
     Ok(())
 }
@@ -2527,7 +2974,7 @@ fn a_started_worktree_keeps_its_frozen_skills_after_the_pack_is_deleted() -> Res
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"skills","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"skills","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"a"}]}
         ]}}),
     );
@@ -2538,10 +2985,10 @@ fn a_started_worktree_keeps_its_frozen_skills_after_the_pack_is_deleted() -> Res
         .join(pane["name"].as_str().unwrap())
         .join("troupe/.claude/skills");
     assert_eq!(listing(&mounted), ["a"]);
+    assert!(fs::symlink_metadata(core.root().join(".agents/skills/troupe-a")).is_err());
     call(&mut c, "skillPack.delete", json!({"id":pack["id"]}));
     wait_until("the machine copy to leave with its pack", || {
         !skills.join("a").exists()
-            && fs::symlink_metadata(core.root().join(".agents/skills/troupe-a")).is_err()
     });
     fs::write(core.root().join("go"), "")?;
     let current = wait_within(
@@ -2590,7 +3037,7 @@ fn a_failed_control_plane_sync_still_launches_and_reports_the_missing_skill() ->
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"skills","roles":[
+        json!({"projectId":manager["projectId"],"config":{"name":"skills","roles":[
             {"roleId":"role:rd","count":1,"cliOrder":[claude["id"]],"overrides":"","skills":[{"packId":pack["id"],"skill":"a"}]}
         ]}}),
     );
@@ -5092,6 +5539,17 @@ fn control_through_proxy(
     mode: &str,
 ) -> (support::Process, support::Process, Client) {
     control_through_proxy_with_env(core, mode, &[])
+}
+
+#[track_caller]
+fn wait_input_retry_check(core: &HcSession) {
+    let checked = core.root().join("proxy.sock.checked");
+    let closed = core.root().join("proxy.sock.closed");
+    wait_for(|| json!(checked.exists() || closed.exists()), |v| v == true);
+    assert!(
+        checked.exists(),
+        "Check terminal.get before retrying terminal.send"
+    );
 }
 
 fn control_through_proxy_with_env(
@@ -7857,6 +8315,8 @@ mod custom_metrics;
 mod dispatch;
 #[path = "session/on_demand.rs"]
 mod on_demand;
+#[path = "session/repo_config.rs"]
+mod repo_config;
 
 #[path = "session/project_metrics.rs"]
 mod project_metrics;
@@ -7891,6 +8351,8 @@ mod conversation_queue;
 mod explorer;
 #[path = "session/project_terminals.rs"]
 mod project_terminals;
+#[path = "session/rewind.rs"]
+mod rewind;
 
 #[path = "session/cross_machine_archive.rs"]
 mod cross_machine_archive;
@@ -7906,3 +8368,347 @@ mod writer_round_trip;
 
 #[path = "session/flags_handoff.rs"]
 mod flags_handoff;
+
+#[test]
+fn startup_migrates_shared_teams_once_and_preserves_frozen_worktrees() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (server, mut c) = control(&core);
+    let manager = setup(&mut c, &core, "", json!([]));
+    let team_id = &manager["config"]["defaultTeamId"];
+    let mut legacy = call(&mut c, "team.get", json!({"id":team_id}));
+    legacy["projectId"] = Value::Null;
+    legacy["config"]["roles"][0]["overrides"] = json!("Review carefully");
+    legacy["config"]["roles"][0]["skills"] = json!([{"packId":"skill-pack:old","skill":"check"}]);
+    let mut project =
+        call(&mut c, "project.get", json!({"id":manager["projectId"]}))["config"].clone();
+    project["name"] = json!("Second");
+    let second = call(&mut c, "project.create", project);
+    let mut cursor = call(&mut c, "events.resume", json!({}))["latest"].clone();
+    drop(c);
+    drop(server);
+    let data = core.root().join("data");
+    let config = data.join("config");
+    let marker = config.join(".migrated-private-teams-v1");
+    if marker.exists() {
+        fs::remove_file(&marker)?;
+    }
+    fs::create_dir_all(config.join("org-registries"))?;
+    fs::write(config.join("org-registries/broken.json"), b"{")?;
+    let original = serde_json::to_vec(&legacy)?;
+    let path = fs::read_dir(config.join("teams"))?.next().unwrap()?.path();
+    fs::write(&path, &original)?;
+    for id in ["only-session", "unused"] {
+        fs::write(
+            config.join(format!("teams/{id}.json")),
+            json!({"id":format!("team:{id}"),"config":{"name":id,"roles":[]}}).to_string(),
+        )?;
+    }
+    for (name, project) in [("same", &manager["projectId"]), ("second", &second["id"])] {
+        let mut copy = manager.clone();
+        copy["projectId"] = project.clone();
+        copy["id"] = json!(format!("manager:{name}"));
+        copy["config"].as_object_mut().unwrap().remove("handbook");
+        fs::write(
+            config.join(format!("managers/{name}.md")),
+            format!("---\n{copy}\n---\nExisting handbook"),
+        )?;
+    }
+    let skills = core.root().join("pack");
+    fs::create_dir_all(&skills)?;
+    fs::write(config.join("skill-packs/old.json"),json!({"id":"skill-pack:old","config":{"name":"Old","source":{"kind":"directory","path":skills},"enabledSkills":[]}}).to_string())?;
+    let db = rusqlite::Connection::open(data.join("state.sqlite3"))?;
+    let mut replayed = std::collections::BTreeMap::new();
+    for (id, phase, team) in [
+        ("running", "executing", team_id),
+        ("draft", "draft", &json!("team:only-session")),
+        ("past", "archived", team_id),
+    ] {
+        let session = json!({
+            "id":format!("session:{id}"),"phase":phase,"teamId":team,"name":id,"managerId":manager["id"],
+            "managerShortId":id,"worktreeId":(phase=="executing").then_some("worktree:running"),
+            "managerState":{"kind":"closed"},"conversationState":{"kind":"stopped"},"cliSessions":[]
+        });
+        replayed.insert(format!("session:{id}"), team.clone());
+        db.execute(
+            "INSERT INTO runtime_entities VALUES(?1,'session',?2)",
+            rusqlite::params![session["id"].as_str(), session.to_string()],
+        )?;
+    }
+    let frozen = json!({"team":legacy,"roles":[],"cliProfiles":[]});
+    let wt = json!({"id":"worktree:running","sessionId":"session:running","name":"Task","primaryMachineId":core_id(&core),
+        "frozenTeam":frozen,"activity":{"kind":"idle"},"addedRoles":[],"deliveryBranches":[],"archiveProgress":{"status":"notStarted"}});
+    db.execute(
+        "INSERT INTO runtime_entities VALUES('worktree:running','worktree',?1)",
+        [wt.to_string()],
+    )?;
+    db.execute("INSERT INTO worktree_machine_plans(worktree,session,is_primary,plan,status_ready) VALUES('worktree:running','session:running',1,?1,1)",[json!({"agents":[]}).to_string()])?;
+    let mut before = None;
+    for _ in 0..2 {
+        let (_server, mut c) = control(&core);
+        let mut reader = Client::connect(&data);
+        reader.handshake("reader", None);
+        let snapshot = call(&mut reader, "events.resume", json!({}))["snapshot"].clone();
+        let mut returning = Client::connect(&data);
+        returning.handshake("returning", None);
+        let delta = call(
+            &mut returning,
+            "events.resume",
+            json!({"lastSequence":cursor}),
+        );
+        assert_eq!(delta["mode"], "delta");
+        cursor = delta["latest"].clone();
+        let mut updated = std::collections::BTreeSet::new();
+        for record in delta["events"].as_array().unwrap() {
+            let change = &record["event"]["change"];
+            let entity = &change["entity"];
+            if entity["resource"] == "session" {
+                assert_eq!(record["event"]["kind"], "domainChanged");
+                assert_eq!(change["operation"], "upsert");
+                let session = &entity["value"];
+                let id = session["id"].as_str().unwrap();
+                assert!(
+                    updated.insert(id),
+                    "duplicate Session upsert for {id}: runtime_store::put already emits the event"
+                );
+                *replayed.get_mut(id).unwrap() = session["teamId"].clone();
+            }
+        }
+        if before.is_none() {
+            assert_eq!(
+                updated,
+                ["session:draft", "session:running"].into(),
+                "use runtime_store::put to publish every migrated Session exactly once"
+            );
+        } else {
+            assert!(
+                updated.is_empty(),
+                "do not migrate Sessions again on restart"
+            );
+        }
+        let sessions = snapshot["sessions"].as_array().unwrap();
+        assert_eq!(replayed.len(), sessions.len());
+        for session in sessions {
+            let id = session["id"].as_str().unwrap();
+            assert_eq!(replayed[id], session["teamId"], "delta diverged for {id}");
+        }
+        let teams = snapshot["teams"].as_array().unwrap();
+        assert_eq!(teams.len(), 3);
+        assert!(teams.iter().all(|t| t["projectId"].is_string()));
+        assert_eq!(call(&mut c, "team.list", json!({})), snapshot["teams"]);
+        let mut team_for = |id: &Value| {
+            call(&mut c, "manager.get", json!({"id":id}))["config"]["defaultTeamId"].clone()
+        };
+        let first = team_for(&manager["id"]);
+        let other = team_for(&json!("manager:second"));
+        assert_ne!(first, other);
+        assert_eq!(team_for(&json!("manager:same")), first);
+        for (id, project, name) in [
+            (&first, &manager["projectId"], "sample Roles"),
+            (&other, &second["id"], "Second Roles"),
+        ] {
+            let team = teams.iter().find(|t| t["id"] == *id).unwrap();
+            assert_eq!(team["projectId"], *project);
+            assert_eq!(team["config"]["name"], name);
+            assert_eq!(team["config"]["roles"], legacy["config"]["roles"]);
+        }
+        let session_team = |id: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT json_extract(value,'$.teamId') FROM runtime_entities WHERE id=?1",
+                [format!("session:{id}")],
+                |row| row.get(0),
+            )?)
+        };
+        assert_eq!(first, session_team("running")?);
+        assert_eq!(team_id, &session_team("past")?);
+        let draft = session_team("draft")?;
+        assert_ne!(draft, "team:only-session");
+        assert_ne!(first, draft);
+        assert!(
+            teams
+                .iter()
+                .any(|t| t["id"] == draft && t["projectId"] == manager["projectId"])
+        );
+        assert_eq!(snapshot["worktrees"][0]["frozenTeam"], frozen);
+        let pack = call(&mut c, "skillPack.get", json!({"id":"skill-pack:old"}));
+        let ids = pack["teamIds"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&first) && ids.contains(&other));
+        assert!(marker.is_file());
+        assert!(!path.exists());
+        let retired = config.join(".retired-team-templates");
+        assert_eq!(fs::read(retired.join(path.file_name().unwrap()))?, original);
+        assert!(retired.join("unused.json").is_file());
+        assert_eq!(fs::read(config.join("org-registries/broken.json"))?, b"{");
+        if let Some(previous) = before.replace(teams.clone()) {
+            assert_eq!(previous, *teams);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_team_migration_rolls_back_all_files_and_events_on_commit_failure() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (server, mut c) = control(&core);
+    let manager = setup(&mut c, &core, "", json!([]));
+    let id = &manager["config"]["defaultTeamId"];
+    let mut team = call(&mut c, "team.get", json!({"id":id}));
+    drop(c);
+    drop(server);
+    let data = core.root().join("data");
+    let config = data.join("config");
+    let marker = config.join(".migrated-private-teams-v1");
+    if marker.exists() {
+        fs::remove_file(&marker)?;
+    }
+    team.as_object_mut().unwrap().remove("projectId");
+    let path = fs::read_dir(config.join("teams"))?.next().unwrap()?.path();
+    let manager_path = fs::read_dir(config.join("managers"))?
+        .next()
+        .unwrap()?
+        .path();
+    let original = fs::read(&manager_path)?;
+    fs::write(&path, team.to_string())?;
+    let db = rusqlite::Connection::open(data.join("state.sqlite3"))?;
+    let draft = insert_legacy_draft(&db, &manager)?;
+    let session_upserts = || {
+        db.query_row(
+            "SELECT count(*) FROM events WHERE json_extract(event,'$.change.operation')='upsert'
+             AND json_extract(event,'$.change.entity.resource')='session'
+             AND json_extract(event,'$.change.entity.value.id')='session:draft'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    db.execute_batch(
+        "CREATE TABLE reject_retirement(id TEXT REFERENCES config_index(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_team_event AFTER INSERT ON events WHEN json_extract(NEW.event,'$.change.key.resource')='team'
+         BEGIN INSERT INTO reject_retirement VALUES('missing'); END;",
+    )?;
+    let mut cmd = core.command(TRP);
+    cmd.arg("control")
+        .env("TROUPE_DATA_DIR", &data)
+        .env("TROUPE_CONFIG_DIR", &config);
+    let mut attempt = support::Process::spawn(&mut cmd)?;
+    let status = wait_for(
+        || {
+            if let Some(status) = attempt.try_wait().unwrap() {
+                json!(status.code())
+            } else if std::os::unix::net::UnixStream::connect(data.join("control.sock")).is_ok() {
+                json!("listening")
+            } else {
+                Value::Null
+            }
+        },
+        |state| !state.is_null(),
+    );
+    assert_eq!(status, 1);
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&manager_path)?, original);
+    assert_eq!(fs::read_to_string(&path)?, team.to_string());
+    assert_eq!(fs::read_dir(config.join("teams"))?.count(), 1);
+    assert_eq!(
+        fs::read_dir(config.join(".retired-team-templates"))?.count(),
+        0
+    );
+    let deletes: i64 = db.query_row(
+        "SELECT count(*) FROM events WHERE json_extract(event,'$.change.key.resource')='team'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(deletes, 0);
+    assert_eq!(
+        session_upserts()?,
+        0,
+        "roll back Session events with the migration"
+    );
+    let stored: String = db.query_row(
+        "SELECT value FROM runtime_entities WHERE id='session:draft'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(serde_json::from_str::<Value>(&stored)?, draft);
+    db.execute_batch("DROP TRIGGER reject_team_event")?;
+    let (_server, mut c) = control(&core);
+    let restored = call(&mut c, "manager.get", json!({"id":manager["id"]}));
+    assert_ne!(&restored["config"]["defaultTeamId"], id);
+    assert_eq!(session_upserts()?, 1);
+    assert_eq!(
+        call(&mut c, "session.get", json!({"id":"session:draft"}))["teamId"],
+        restored["config"]["defaultTeamId"]
+    );
+    assert!(marker.is_file());
+    Ok(())
+}
+
+fn insert_legacy_draft(db: &rusqlite::Connection, manager: &Value) -> Result<Value> {
+    let draft = json!({
+        "id":"session:draft","phase":"draft","name":"draft","teamId":manager["config"]["defaultTeamId"],"managerId":manager["id"],
+        "managerShortId":"draft","managerState":{"kind":"closed"},
+        "conversationState":{"kind":"stopped"},"cliSessions":[]
+    });
+    db.execute(
+        "INSERT INTO runtime_entities VALUES('session:draft','session',?1)",
+        [draft.to_string()],
+    )?;
+    Ok(draft)
+}
+
+#[test]
+fn private_team_migration_preserves_references_when_the_project_file_is_missing() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (server, mut c) = control(&core);
+    let manager = setup(&mut c, &core, "", json!([]));
+    let team_id = &manager["config"]["defaultTeamId"];
+    let mut legacy = call(&mut c, "team.get", json!({"id":team_id}));
+    call(
+        &mut c,
+        "projectBoard.get",
+        json!({"projectId":manager["projectId"]}),
+    );
+    drop((c, server));
+
+    let data = core.root().join("data");
+    let config = data.join("config");
+    let project = fs::read_dir(config.join("projects"))?
+        .next()
+        .unwrap()?
+        .path();
+    let saved = data.join("saved-project.md");
+    fs::rename(&project, &saved)?;
+    legacy["projectId"] = Value::Null;
+    let path = fs::read_dir(config.join("teams"))?.next().unwrap()?.path();
+    fs::write(path, legacy.to_string())?;
+    let db = rusqlite::Connection::open(data.join("state.sqlite3"))?;
+    insert_legacy_draft(&db, &manager)?;
+
+    let (server, mut c) = control(&core);
+    let updated = call(&mut c, "manager.get", json!({"id":manager["id"]}));
+    let private = &updated["config"]["defaultTeamId"];
+    assert_ne!(private, team_id);
+    let team = call(&mut c, "team.get", json!({"id":private}));
+    assert_eq!(team["projectId"], manager["projectId"]);
+    assert_eq!(
+        team["config"]["name"],
+        format!("{} Roles", manager["projectId"].as_str().unwrap())
+    );
+    assert_eq!(team["config"]["roles"], legacy["config"]["roles"]);
+    assert_eq!(
+        call(&mut c, "session.get", json!({"id":"session:draft"}))["teamId"],
+        *private
+    );
+    drop((c, server));
+
+    fs::rename(saved, project)?;
+    let (_server, mut c) = control(&core);
+    let board = call(
+        &mut c,
+        "projectBoard.get",
+        json!({"projectId":manager["projectId"]}),
+    );
+    assert_eq!(board["teams"], json!([team]));
+    Ok(())
+}

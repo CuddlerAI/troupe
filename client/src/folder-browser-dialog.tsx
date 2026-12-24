@@ -16,9 +16,11 @@ type InlineMode =
 
 type FolderPage = {
   path: string;
-  listing?: DirectoryListResult;
+  baseListing?: DirectoryListResult;
   loading: boolean;
   loadError?: string;
+  filter: string;
+  search?: { kind: "pending" } | { kind: "failed"; error: string } | { kind: "done"; listing: DirectoryListResult };
 };
 
 const invalidName = "Enter a single folder name without path separators or control characters.";
@@ -29,7 +31,14 @@ function errorText(error: unknown, fallback: string) {
 export function createFolderBrowser(client: ControlClient, machineId: string, initialPath: string, isOwnDesktop: boolean) {
   const pages = createStore<FolderPage | null>(() => null);
   let revision = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let action: AbortController | undefined;
+
+  function invalidate() {
+    clearTimeout(timer);
+    timer = undefined;
+    return ++revision;
+  }
 
   function beginAction() {
     action?.abort();
@@ -38,28 +47,61 @@ export function createFolderBrowser(client: ControlClient, machineId: string, in
   }
 
   function close() {
-    revision++;
+    invalidate();
     action?.abort();
     pages.setState(null, true);
   }
 
+  function setFilter(filter: string, immediate = false) {
+    const page = pages.getState();
+    if (!page) return;
+    if (page.loading || page.loadError) {
+      pages.setState({ filter });
+      return;
+    }
+    if (immediate && page.search?.kind === "pending" && timer === undefined) return;
+    const id = invalidate();
+    const query = filter.trim();
+    if (!query || !page.baseListing?.truncated) {
+      pages.setState({ filter, search: undefined });
+      return;
+    }
+    const path = page.baseListing.path;
+    pages.setState({ filter, search: { kind: "pending" } });
+    const search = async () => {
+      timer = undefined;
+      try {
+        const listing = await client.call("project.listDirectories", { machineId, path, query });
+        if (id === revision) pages.setState({ search: { kind: "done", listing } });
+      } catch (error) {
+        if (id !== revision) return;
+        pages.setState({ search: { kind: "failed", error: errorText(error, "Could not search folders. Try again.") } });
+      }
+    };
+    if (immediate) void search();
+    else timer = setTimeout(search, 180);
+  }
+
   async function load(path: string) {
     action?.abort();
-    const id = ++revision;
-    const listing = pages.getState()?.listing;
-    pages.setState({ path, listing, loading: true }, true);
+    const id = invalidate();
+    const baseListing = pages.getState()?.baseListing;
+    pages.setState({ path, baseListing, loading: true, filter: "" }, true);
     try {
       const result = await client.call("project.listDirectories", { machineId, ...(path && { path }) });
-      if (id === revision) pages.setState({ path: result.path, listing: result, loading: false }, true);
+      if (id !== revision) return;
+      const filter = pages.getState()?.filter ?? "";
+      pages.setState({ path: result.path, baseListing: result, loading: false, filter }, true);
+      if (filter) setFilter(filter);
     } catch (error) {
       if (id !== revision) return;
       const loadError = errorText(error, "Could not open this folder. Check the path and your access, then retry.");
-      pages.setState({ path, listing, loadError, loading: false }, true);
+      pages.setState({ loadError, loading: false });
     }
   }
 
   return {
-    pages, isOwnDesktop, close, load, beginAction,
+    pages, isOwnDesktop, close, load, setFilter, beginAction,
     cancelAction: () => action?.abort(),
     open: () => { void load(initialPath); },
     bindTrigger: (button: HTMLButtonElement | null) => button ? close : undefined,
@@ -90,9 +132,8 @@ export function FolderBrowserDialog({
   pickFolder?: DesktopFiles["pickFolder"];
   onSelect(folder: FolderChoice): void;
 }) {
-  const { listing, path, loading, loadError } = page;
+  const { baseListing, path, loading, loadError, filter, search } = page;
   const [selection, setSelection] = useState<DirectoryEntry>();
-  const [filter, setFilter] = useState("");
   const [mode, setMode] = useState<InlineMode>({ kind: "browse" });
   const [actionError, setActionError] = useState("");
   const editing = mode.kind !== "browse";
@@ -108,9 +149,12 @@ export function FolderBrowserDialog({
 
   function load(target: string, created?: DirectoryEntry) {
     cancelEdit();
-    setFilter("");
     setSelection(created);
     void browser.load(target);
+  }
+
+  function editPath() {
+    setMode({ kind: "path", value: path });
   }
 
   async function create() {
@@ -145,11 +189,16 @@ export function FolderBrowserDialog({
 
   const title = "Choose folder on " + machineName;
   const parts = path.split("/").filter(Boolean);
-  const ready = !!listing && !loading && !loadError;
+  const ready = !!baseListing && !loading && !loadError;
+  const searching = search?.kind === "pending";
+  const error = search?.kind === "failed" ? search.error : loadError;
+  const listing = search?.kind === "done" ? search.listing : baseListing;
   const query = filter.trim().toLowerCase();
-  const entries = listing?.entries.filter(entry => entry.name.toLowerCase().includes(query)) ?? [];
+  const entries = query && !baseListing?.truncated
+    ? baseListing?.entries.filter(entry => entry.name.toLowerCase().includes(query)) ?? []
+    : listing?.entries ?? [];
   const selectedName = selection?.name ?? parts.at(-1) ?? "/";
-  const parent = ready ? listing.parent : undefined;
+  const parent = ready ? baseListing.parent : undefined;
 
   return <ModalDialog className="folder-browser-dialog" aria-label={title} onDismiss={browser.close} dismissOnBackdrop
     initialFocus='[aria-label="Filter folders"]'>
@@ -189,17 +238,24 @@ export function FolderBrowserDialog({
             })}
           </nav>
           <button type="button" className="btn btn-ghost btn-sm" aria-label="Edit path" title="Edit path"
-            disabled={editing} onClick={() => setMode({ kind: "path", value: path })}><Icon name="edit" size={14} /></button>
+            disabled={editing} onClick={editPath}><Icon name="edit" size={14} /></button>
         </>}
       </div>
       <div className="folder-tools">
         <div className="folder-shortcuts">
-          {listing?.shortcuts.map(shortcut => <button key={shortcut.path} type="button" className="btn btn-xs"
+          {baseListing?.shortcuts.map(shortcut => <button key={shortcut.path} type="button" className="btn btn-xs"
             title={shortcut.path} onClick={() => load(shortcut.path)}>{shortcut.label}</button>)}
-          {!listing && loadError && <button type="button" className="btn btn-xs" onClick={() => load("")}>Home</button>}
+          {!baseListing && loadError && <button type="button" className="btn btn-xs" onClick={() => load("")}>Home</button>}
         </div>
         <input aria-label="Filter folders" className="input" value={filter} placeholder="Filter folders..."
-          onChange={event => { setFilter(event.currentTarget.value); setSelection(undefined); }} />
+          disabled={mode.kind === "new" || creating}
+          onChange={event => { browser.setFilter(event.currentTarget.value); setSelection(undefined); }}
+          onKeyDown={event => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              if (search && search.kind !== "done") browser.setFilter(filter, true);
+            }
+          }} />
       </div>
       {(mode.kind === "new" || creating) && <div className="folder-new-row">
         <Icon name="folder-plus" />
@@ -215,13 +271,15 @@ export function FolderBrowserDialog({
         <button type="button" className="btn btn-sm btn-ghost" onClick={cancelEdit}>Cancel</button>
       </div>}
       {actionError && <div className="field-error" role="alert">{actionError}</div>}
-      <div className="folder-list" role="listbox" aria-label="Folders" aria-busy={loading} key={path}>
+      <div className="folder-list" role="listbox" aria-label="Folders" aria-busy={loading || searching} key={path}>
         {loading ? <div role="status">Loading folders...</div>
-          : loadError ? <div role="alert">
-              <span>{loadError}</span>
-              <button type="button" className="btn btn-sm" onClick={() => load(path, selection)}>Retry</button>
+          : searching ? <div role="status">Searching folders...</div>
+          : error ? <div role="alert">
+              <span>{error}</span>
+              <button type="button" className="btn btn-sm"
+                onClick={() => loadError ? load(path, selection) : browser.setFilter(filter, true)}>Retry</button>
             </div>
-          : !entries.length ? <div role="status">{listing?.entries.length ? "No matching folders." : "This folder is empty."}</div>
+          : !entries.length ? <div role="status">{query ? "No matching folders." : "This folder is empty."}</div>
           : entries.map(entry => <button type="button" key={entry.path} role="option" aria-selected={selection?.path === entry.path}
               ref={entry.path === selection?.path ? revealSelection : undefined}
               title={entry.path} onClick={() => setSelection(entry)}
@@ -240,11 +298,19 @@ export function FolderBrowserDialog({
               <Icon name="chevron-right" size={14} />
             </button>)}
       </div>
-      {ready && listing.truncated && <span className="dim-copy" role="status">Showing the first 200 folders. Enter a path to reach other folders.</span>}
+      {ready && !searching && !error && !editing && listing?.truncated && <span className="dim-copy folder-limit" role="status">
+        Showing the first {listing.entries.length} {search
+          ? "matching folders. Narrow your search or "
+          : "folders. Filter to search all folders or "}
+        <button type="button" onClick={editPath}>enter a path</button>.
+      </span>}
     </div>
     <div className="modal-foot">
       <button type="button" className="btn btn-ghost" disabled={!ready || editing}
-        onClick={() => setMode({ kind: "new", value: "" })}><Icon name="folder-plus" />New folder</button>
+        onClick={() => {
+          if (search && search.kind !== "done") browser.setFilter("");
+          setMode({ kind: "new", value: "" });
+        }}><Icon name="folder-plus" />New folder</button>
       <button type="button" className="btn" onClick={browser.close}>Cancel</button>
       <button type="button" className="btn btn-primary" disabled={!ready || editing}
         title={selection?.path ?? path} onClick={() => onSelect(selection ?? { path })}>

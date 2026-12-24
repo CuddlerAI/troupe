@@ -1,3 +1,4 @@
+import { themedTerminal } from "./terminal-theme";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
@@ -9,10 +10,10 @@ export interface ScreenHandlers { focused(): void; blurred(): void }
 
 export class XtermScreen implements PaneScreen {
   readonly element = document.createElement("div");
-  readonly terminal = new Terminal({
+  readonly terminal = themedTerminal(new Terminal({
     cols: 80, rows: 24, scrollback: HISTORY_LINES, allowProposedApi: true, fontSize: 13,
-    fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace', theme: { background: "#070707", foreground: "#d4d4d4", cursor: "#f0f0f0" },
-  });
+    fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace',
+  }));
   private fit = new FitAddon();
   private webgl?: WebglAddon;
   private accelerated = false;

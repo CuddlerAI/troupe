@@ -862,7 +862,7 @@ fn delivery_lock(data: &Path, short: &str) -> Result<Option<std::fs::File>> {
     }
 }
 
-pub(crate) fn send_notice(data: &Path, id: &str) -> Result<()> {
+pub(crate) async fn send_notice(data: &Path, id: &str) -> Result<()> {
     let mut db = Connection::open_with_flags(
         data.join("state.sqlite3"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -874,10 +874,7 @@ pub(crate) fn send_notice(data: &Path, id: &str) -> Result<()> {
     let Some(_guard) = delivery_lock(data, &session.manager_short_id.0)? else {
         return Ok(());
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(push(&mut db, &session))
+    push(&mut db, &session).await
 }
 
 async fn push(db: &mut Connection, session: &Session) -> Result<()> {

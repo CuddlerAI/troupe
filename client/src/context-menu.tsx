@@ -179,5 +179,5 @@ export function ContextMenu({ x, y, items, onClose, trigger, toggleTrigger = fal
 
   return createPortal(<div ref={root} className="context-menu-portal">
     <MenuLevel x={x} y={y} items={items} onClose={dismiss} label={label} />
-  </div>, document.body);
+  </div>, trigger.closest("dialog[open]") ?? document.body);
 }

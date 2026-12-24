@@ -59,13 +59,6 @@ fn role_fixture(
         })
         .collect();
     let ids: Vec<&Value> = profiles.iter().map(|p| &p["id"]).collect();
-    let team = call(
-        c,
-        "team.create",
-        json!({"config":{"name":"FlagsTeam","roles":[
-            {"roleId":role,"count":1,"cliOrder":ids,"overrides":"","skills":[]}
-        ]}}),
-    );
     let machine = core_id(core);
     let project = call(
         c,
@@ -76,6 +69,13 @@ fn role_fixture(
             "repositories":[{"machineId":machine,"path":core.root().join("repo")}],
             "primaryMachineId":machine,"rules":"","prepareCommand":""
         }),
+    );
+    let team = call(
+        c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"FlagsTeam","roles":[
+            {"roleId":role,"count":1,"cliOrder":ids,"overrides":"","skills":[]}
+        ]}}),
     );
     let manager = call(
         c,
@@ -119,11 +119,6 @@ fn manager_fixture(
         })
         .collect();
     let ids: Vec<&Value> = profiles.iter().map(|p| &p["id"]).collect();
-    let team = call(
-        c,
-        "team.create",
-        json!({"config":{"name":"ManagerFlags","roles":[]}}),
-    );
     let machine = core_id(core);
     let project = call(
         c,
@@ -134,6 +129,11 @@ fn manager_fixture(
             "repositories":[{"machineId":machine,"path":core.root().join("repo")}],
             "primaryMachineId":machine,"rules":"","prepareCommand":""
         }),
+    );
+    let team = call(
+        c,
+        "team.create",
+        json!({"projectId":project["id"],"config":{"name":"ManagerFlags","roles":[]}}),
     );
     let manager = call(
         c,

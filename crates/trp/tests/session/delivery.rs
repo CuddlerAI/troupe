@@ -1101,7 +1101,7 @@ fn new_open_pr_resumes_a_delivered_session_and_records_the_next_delivery() -> Re
     fs::write(core.root().join("gh-login"), "")?;
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     set_hosting(&mut c, &manager["projectId"], GITHUB);
     let (session, wt, checkout) = branch_session(&core, &mut c, &manager, &team, "rerun")?;
     let poll = |c: &mut Client, file: &str, number: u32, state: &str| -> Result<()> {
@@ -1170,7 +1170,7 @@ fn detected_integration_branch_is_never_probed() -> Result<()> {
     fs::write(core.root().join("prs.json"), "[]")?;
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     let project = call(&mut c, "project.get", json!({"id":manager["projectId"]}));
     let mut config = project["config"].clone();
     config["integrationBranch"] = json!("");
@@ -1218,7 +1218,7 @@ fn known_branch_cannot_be_claimed_by_a_second_worktree() -> Result<()> {
     )?;
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
-    let team = claude_team(&mut c, "role:rd");
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
     set_hosting(&mut c, &manager["projectId"], GITHUB);
     let (one, w1, path1) = branch_session(&core, &mut c, &manager, &team, "first")?;
     let (two, w2, path2) = branch_session(&core, &mut c, &manager, &team, "second")?;

@@ -117,8 +117,19 @@ export async function checkWorkspaceShowcase(page: Page, size: string, out: stri
   }
   await verifyView("chat");
   await page.getByText("The navigation changes are ready.", { exact: false }).waitFor();
-  const project = header.getByRole("button", { name: "Troupe", exact: true });
-  await project.click({ trial: true });
+  const project = header.locator(".topbar-project");
+  assert.equal(await project.innerText(), "Troupe");
+  assert.ok(await project.evaluate(el => !el.matches("button, a, [role=button]") && (el as HTMLElement).tabIndex < 0),
+    "Keep the Session Project name out of the Tab order and remove button semantics");
+  assert.equal(await header.evaluate(el => getComputedStyle(el).getPropertyValue("-webkit-app-region")), "drag");
+  assert.notEqual(await project.evaluate(el => getComputedStyle(el).getPropertyValue("-webkit-app-region")), "no-drag");
+  const background = await project.evaluate(el => getComputedStyle(el).backgroundColor);
+  await project.hover();
+  assert.equal(await project.evaluate(el => getComputedStyle(el).backgroundColor), background);
+  await project.click();
+  assert.ok(await page.getByRole("region", { name: "Session Workspace navigation" }).isVisible());
+  assert.equal(await page.getByRole("main", { name: "Project home" }).count(), 0);
+  await verifyView("chat");
   await sidebar.getByRole("button", { name: "Toggle Workspace navigation team" }).click();
   await page.mouse.move(0, 0);
   const selectedRow = sidebar.locator(".tree-task-row.active");
@@ -127,9 +138,8 @@ export async function checkWorkspaceShowcase(page: Page, size: string, out: stri
   await checkShell(page, size + " Chat");
   await shot("chat-topbar-and-sidebar");
 
-  await project.focus();
-  await page.keyboard.press("Tab");
-  assert.ok(await chat.evaluate(el => document.activeElement === el), "Tab from Project to Chat");
+  await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Tab");
+  assert.ok(await chat.evaluate(el => document.activeElement === el), "Tab past the Project name to Chat");
   await page.keyboard.press("Tab");
   assert.ok(await board.evaluate(el => document.activeElement === el), "Tab from Chat to Board without changing views");
   await verifyView("chat");
@@ -217,7 +227,7 @@ export async function checkWorkspaceShowcase(page: Page, size: string, out: stri
   await header.getByRole("button", { name: "Show right sidebar" }).click();
   await page.locator(".right-sidebar").waitFor();
   await checkShell(page, size + " right split");
-  await project.click();
+  await sidebar.locator(".tree-project-row").click();
   await page.getByRole("main", { name: "Project home" }).waitFor();
   await page.getByRole("heading", { name: "Troupe", exact: true }).waitFor();
   console.log(size + " passed Session view switching with the sidebar collapsed, Project navigation, task and tree menus, native dialogs, persistent error and overflow checks");

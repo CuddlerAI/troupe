@@ -22,6 +22,8 @@ mod pane_status;
 mod queue;
 #[path = "reconcile.rs"]
 mod reconcile;
+#[path = "rewind.rs"]
+mod rewind;
 pub(crate) use reconcile::raw_list as unmatched_terminals_raw;
 #[path = "panes.rs"]
 mod panes;
@@ -72,7 +74,10 @@ pub(super) use conversation::{
 };
 #[cfg(feature = "test-support")]
 pub(crate) use launch::Delivery as LaunchDelivery;
-pub(super) use launch::cleanup_trust;
+pub(super) use launch::{
+    CODEX_SKILLS_INDEX_BUDGET, build_codex_skills_index, cleanup_trust, cli_name,
+    write as write_file,
+};
 use rusqlite::params;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -187,6 +192,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "conversation.suggestions"
             | "conversation.interrupt"
             | "conversation.send"
+            | "conversation.editAndResend"
             | "conversation.queueUpdate"
             | "conversation.queueDelete"
             | "conversation.queueReorder"
@@ -197,6 +203,7 @@ pub(super) fn handles(method: &str) -> bool {
             | "explorer.list"
             | "explorer.search"
             | "explorer.readFile"
+            | "explorer.resolvePath"
             | "pane.relaunch"
             | "pane.resume"
             | "pane.nextLevel"
@@ -325,6 +332,14 @@ fn session_location(state: &State, session: &SessionId) -> Result<Option<(String
         .optional()?)
 }
 
+pub(super) fn project_repository_on(
+    state: &State,
+    project: &Project,
+    core: &str,
+) -> Result<Option<String>> {
+    Ok(repository_on(state, project, core)?.map(|repo| repo.path.clone()))
+}
+
 fn repository_on<'a>(
     state: &State,
     project: &'a Project,
@@ -353,11 +368,7 @@ fn check_team(
     team: &TeamId,
     project: &ProjectId,
 ) -> Result<(), Fault> {
-    if catalog
-        .team(&team.0)?
-        .project_id
-        .is_some_and(|p| p != *project)
-    {
+    if catalog.team(&team.0)?.project_id.as_ref() != Some(project) {
         return Err(Fault::invalid("Team belongs to another Project".into()));
     }
     Ok(())
@@ -1145,6 +1156,7 @@ async fn launch_manager_inner(
         on.as_deref(),
         &core,
         launch::ManagerLaunch {
+            rewinding: false,
             startup: startup.as_deref(),
             session,
             fresh,
@@ -2210,6 +2222,10 @@ async fn finish_draft(state: &Shared, mut session: Session, archive: bool) -> Re
         .map_err(anyhow::Error::from)?;
         dispatch::forget(&tx, &session.id)?;
         manager_transcript::forget(&tx, &session.id)?;
+        tx.execute(
+            "DELETE FROM conversation_rewind_points WHERE session=?",
+            [&session.id.0],
+        )?;
         store::delete(&tx, "session", &session.id.0)?;
         Value::Null
     };
@@ -2297,6 +2313,7 @@ pub(super) async fn request(state: &Shared, method: &str, input: Value) -> Resul
         | "worktree.deleteLeftover"
         | "worktree.create"
         | "conversation.send"
+        | "conversation.editAndResend"
         | "conversation.queueUpdate"
         | "conversation.queueDelete"
         | "conversation.queueReorder"
@@ -2358,6 +2375,9 @@ pub(super) async fn request(state: &Shared, method: &str, input: Value) -> Resul
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    if method == "conversation.editAndResend" {
+        return rewind::edit(state, decode(input)?).await;
+    }
     if let Some(id) = id {
         let mut s = state.borrow_mut();
         if matches!(
@@ -2437,7 +2457,7 @@ pub(super) async fn request(state: &Shared, method: &str, input: Value) -> Resul
         "worktree.deleteLeftover" => takeover::discard(state, decode(input)?).await,
         "archive.get" => archive::get(state, &decode::<ById<SessionId>>(input)?.id),
         "archive.readFile" => archive::read_file(state, decode(input)?),
-        "worktree.create" => Ok(json!(worktrees::start(state, decode(input)?, None)?)),
+        "worktree.create" => Ok(json!(worktrees::start(state, decode(input)?, None).await?)),
         "worktree.retryPrepare" => worktrees::retry(state, decode::<ById<WorktreeId>>(input)?.id),
         "worktree.update" => worktrees::update(state, decode(input)?),
         "worktree.list" => {
@@ -2467,6 +2487,7 @@ pub(super) async fn request(state: &Shared, method: &str, input: Value) -> Resul
         "explorer.list" => explorer::list(state, decode(input)?).await,
         "explorer.search" => explorer::search(state, decode(input)?).await,
         "explorer.readFile" => explorer::read_file(state, decode(input)?).await,
+        "explorer.resolvePath" => explorer::resolve_path(state, decode(input)?).await,
         "conversation.searchFiles" => conversation::search_files(state, decode(input)?).await,
         "conversation.queueUpdate" => queue::update(state, decode(input)?),
         "conversation.queueDelete" => queue::delete(state, decode(input)?),
@@ -2562,7 +2583,8 @@ pub(super) async fn manager_command(
                 &SessionId(session),
                 method,
                 &entry.data["input"],
-            );
+            )
+            .await;
         }
         let session_id = owner?;
         if let Some(action) = entry.data["method"]
@@ -2655,10 +2677,7 @@ pub(super) async fn manager_command(
                 for row in s.accepted.entities() {
                     if let Entity::Team { value } = row?.1
                         && value.config.name == team
-                        && value
-                            .project_id
-                            .as_ref()
-                            .is_none_or(|p| p == &manager.project_id)
+                        && value.project_id.as_ref() == Some(&manager.project_id)
                     {
                         ids.push(value.id)
                     }
@@ -2682,7 +2701,8 @@ pub(super) async fn manager_command(
                 primary_machine_id: None,
             },
             entry.request_id.as_deref(),
-        )?;
+        )
+        .await?;
         Ok(json!(wt.id))
     };
     match command.await {

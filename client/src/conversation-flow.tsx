@@ -1,10 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { CliProfile, ConversationContent, ConversationEntry, ConversationQuote, Divider, Machine, Pane, Role, Terminal } from "./generated/contract";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { CliProfile, ConversationContent, ConversationEntry, Divider, Machine, Pane, Role, Terminal } from "./generated/contract";
 import { MessageEntry } from "./composer-quote";
 import { ProfileModelSpec } from "./model-spec";
 import type { ControlClient } from "./control-client";
 import { UserMessage } from "./history-attachments";
-import { Markdown } from "./markdown";
+import type { ParsedFileLink } from "./file-link";
+import { InlineMention, Markdown } from "./markdown";
 import { TerminalLeaf, type Terminals } from "./terminal-view";
 
 import { Chevron, currentAction, ElapsedTime, StepIcon, StepList, StepSummary, type StepPart } from "./conversation-steps";
@@ -116,34 +117,40 @@ export function FlowMessage({
   client,
   sessionId,
   entryId,
-  onQuote,
+  createdAt,
+  onEdit,
+  editor,
   send,
   openTerminal,
   managerMeta,
   panes = [],
   onOpenPane,
+  onOpenFileLink,
 }: {
   content: ConversationContent;
   client: ControlClient;
   sessionId: string;
   entryId?: string;
-  onQuote?: (quote: ConversationQuote) => void;
+  createdAt?: string;
+  onEdit?: () => void;
+  editor?: ReactNode;
   send?: (text: string) => void;
   openTerminal?: () => void;
   managerMeta?: { profileId?: string | null; profiles: CliProfile[]; machines: Machine[]; controlMachineId: string | null; machineId?: string | null };
   panes?: Pane[];
   onOpenPane?: (paneId: string) => void;
+  onOpenFileLink?: (link: ParsedFileLink) => void;
 }) {
   const openMention = onOpenPane && ((pane: Pane) => onOpenPane(pane.id));
   switch (content.kind) {
     case "user": {
       const text = content.text.trim() ? content.text : (content.attachments ?? []).map(file => file.name).join("\n");
-      return <MessageEntry id={entryId} author="User" text={text} onQuote={onQuote}>
+      return <MessageEntry id={entryId} author="User" text={text} createdAt={createdAt} onEdit={onEdit} editor={editor}>
         <UserMessage text={content.text} attachments={content.attachments} quote={content.quote} client={client} sessionId={sessionId} />
       </MessageEntry>;
     }
     case "manager":
-      return <MessageEntry id={entryId} author="Manager" text={content.text} onQuote={onQuote}><div className="msg-manager-block">
+      return <MessageEntry id={entryId} author="Manager" text={content.text} createdAt={createdAt}><div className="msg-manager-block">
         <div className="msg-manager-meta">
           <span className="role-avatar manager" aria-hidden="true">M</span>
           <strong className="msg-manager-name">Manager</strong>
@@ -155,17 +162,17 @@ export function FlowMessage({
             fallbackMachineId={managerMeta.machineId}
           />}
         </div>
-        <div className="msg-manager-text manager-reply" data-quote-text><Markdown text={content.text} panes={panes} onOpenPane={openMention} /></div>
+        <div className="msg-manager-text manager-reply" data-quote-text><Markdown text={content.text} panes={panes} onOpenPane={openMention} onOpenFileLink={onOpenFileLink} /></div>
         {content.options.length > 0 && <Options options={content.options} send={send} />}
       </div></MessageEntry>;
     case "roleReport": {
       const pane = panes.find(p => p.id === content.paneId);
-      return <MessageEntry id={entryId} author={pane?.name || content.paneId} text={content.text} onQuote={onQuote}><aside className="conversation-card">
+      return <MessageEntry id={entryId} author={pane?.name || content.paneId} text={content.text} createdAt={createdAt}><aside className="conversation-card">
         <strong>Report from </strong>
         {pane && onOpenPane
-          ? <button type="button" className="inline-mention" onClick={() => onOpenPane(pane.id)}>{pane.name}</button>
+          ? <InlineMention label={pane.name} onOpen={() => onOpenPane(pane.id)} />
           : <span className="mono">{pane?.name ?? content.paneId}</span>}
-        <div data-quote-text><Markdown text={content.text} panes={panes} onOpenPane={openMention} /></div>
+        <div data-quote-text><Markdown text={content.text} panes={panes} onOpenPane={openMention} onOpenFileLink={onOpenFileLink} /></div>
       </aside></MessageEntry>;
     }
     case "hcNotice":
@@ -175,7 +182,7 @@ export function FlowMessage({
     case "prompt":
       return <aside className="conversation-prompt">
         <strong>{content.promptKind === "permission" ? "Permission required" : "Question"}</strong>
-        <Markdown text={content.text} panes={panes} onOpenPane={openMention} />
+        <Markdown text={content.text} panes={panes} onOpenPane={openMention} onOpenFileLink={onOpenFileLink} />
         {content.action.kind === "sendText" ? <Options options={content.options} send={send} /> : <>
           {content.options.length > 0 && <ul>{content.options.map((option, index) => <li key={index}>{option}</li>)}</ul>}
           <button type="button" className="btn btn-sm" disabled={!openTerminal} onClick={openTerminal}>Open terminal</button></>}

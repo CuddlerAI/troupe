@@ -60,7 +60,7 @@ fn role_levels(
     let team = call(
         c,
         "team.create",
-        json!({"config":{"name":"levels","roles":[{"roleId":"role:reviewer","count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"levels","roles":[{"roleId":"role:reviewer","count":1,
         "cliOrder":[first["id"],second["id"]],"overrides":"","skills":[]}]}}),
     );
     let session = call(
@@ -343,7 +343,7 @@ fn profile_tiers_skip_unavailable_machines_and_pause_until_manually_advanced() -
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"Mixed","roles":[{
+        json!({"projectId":manager["projectId"],"config":{"name":"Mixed","roles":[{
             "roleId":"role:expert","count":1,"cliOrder":order,"overrides":"","skills":[]
         }]}}),
     );
@@ -4504,7 +4504,7 @@ fn launch_prep_failure_notifies_client_and_delivers_one_hc_line_when_manager_is_
     let team = call(
         &mut c,
         "team.create",
-        json!({"config":{"name":"prep-fail","roles":[{"roleId":"role:expert","count":1,
+        json!({"projectId":manager["projectId"],"config":{"name":"prep-fail","roles":[{"roleId":"role:expert","count":1,
         "cliOrder":[claude["id"]],"overrides":"","skills":[]}]}}),
     );
     let session = call(

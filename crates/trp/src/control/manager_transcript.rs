@@ -83,7 +83,7 @@ pub(super) fn remember_cli(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO manager_clis(session,cli,flags) VALUES(?,?,?)
-         ON CONFLICT(session) DO UPDATE SET cli=excluded.cli,flags=excluded.flags,transcript_path=NULL,transcript_stopped=0,failure_ms=0",
+         ON CONFLICT(session) DO UPDATE SET cli=excluded.cli,flags=excluded.flags,transcript_path=NULL,transcript_stopped=0,failure_ms=0,rewind_resume_id=NULL",
         params![session.0, cli_name(cli)?, serde_json::to_string(flags)?],
     )?;
     Ok(())
@@ -417,7 +417,15 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
                         Some("startup" | "compact" | "clear")
                     )
                 {
-                    seam = Some(Divider::Reconnect);
+                    let rewound = body["source"] == "resume"
+                        && tx.execute(
+                            "UPDATE manager_clis SET rewind_resume_id=NULL
+                             WHERE session=? AND rewind_resume_id=?",
+                            params![id, cli_session],
+                        )? == 1;
+                    if !rewound {
+                        seam = Some(Divider::Reconnect);
+                    }
                 }
             }
             last => {
@@ -505,28 +513,30 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
                 _ => "Manager is waiting for your confirmation".to_owned(),
             },
         );
-    let transcript = match field("transcript_path", "transcriptPath") {
-        Some(path) => {
-            tx.execute(
-                "INSERT OR IGNORE INTO transcript_cursors(session,path,cli) VALUES(?,?,?)",
-                params![id, path, cli_name(&cli)?],
-            )?;
-            let recorded: String = tx.query_row(
-                "SELECT cli FROM transcript_cursors WHERE session=? AND path=?",
-                params![id, path],
-                |row| row.get(0),
-            )?;
-            tx.execute(
-                "UPDATE manager_clis SET transcript_path=? WHERE session=? AND cli=?",
-                params![path, id, recorded],
-            )?;
-            Some(Transcript {
-                session: id,
-                path: path.to_owned(),
-                cli: cli_from(recorded)?,
-            })
-        }
-        None => None,
+    let transcript = if let Some(path) = field("transcript_path", "transcriptPath") {
+        let cli_session = field("session_id", "conversationId");
+        tx.execute(
+            "INSERT INTO transcript_cursors(session,path,cli,cli_session_id) VALUES(?,?,?,?)
+             ON CONFLICT(session,path) DO UPDATE SET cli_session_id=excluded.cli_session_id
+             WHERE cli_session_id IS NULL AND cli=excluded.cli",
+            params![id, path, cli_name(&cli)?, cli_session],
+        )?;
+        let recorded: String = tx.query_row(
+            "SELECT cli FROM transcript_cursors WHERE session=? AND path=?",
+            params![id, path],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE manager_clis SET transcript_path=? WHERE session=? AND cli=?",
+            params![path, id, recorded],
+        )?;
+        Some(Transcript {
+            session: id,
+            path: path.to_owned(),
+            cli: cli_from(recorded)?,
+        })
+    } else {
+        None
     };
     Ok(Hooked {
         transcript,
@@ -1002,8 +1012,8 @@ fn store_chunk(
             }
             Ok(items) => items,
         };
-        if let Ok(record) = record {
-            telemetry.observe(tx, &transcript.cli, &record, &items)?;
+        if let Ok(record) = &record {
+            telemetry.observe(tx, &transcript.cli, record, &items)?;
         }
         let (unknown, known): (Vec<_>, Vec<_>) = items
             .into_iter()
@@ -1025,7 +1035,14 @@ fn store_chunk(
                 forget_claude_finished(tx, &transcript.session)?;
             }
             for item in known {
-                append_item(tx, transcript, &key, item, task_turn.as_deref())?;
+                append_item(
+                    tx,
+                    transcript,
+                    &key,
+                    item,
+                    task_turn.as_deref(),
+                    record.as_ref().ok(),
+                )?;
             }
         }
         if !unknown.is_empty() {
@@ -1543,12 +1560,32 @@ fn interrupt_commands(tx: &Transaction, session: &str) -> Result<()> {
     Ok(())
 }
 
+fn record_point(
+    tx: &Transaction,
+    transcript: &Transcript,
+    entry: &str,
+    task_turn: Option<&str>,
+    record: Option<&Value>,
+) -> Result<()> {
+    let claude = record.filter(|_| transcript.cli == Cli::Claude);
+    tx.execute(
+        "INSERT OR REPLACE INTO conversation_rewind_points(
+            session,entry_id,cli,cli_session_id,transcript_path,codex_turn_id,claude_prev_uuid,claude_user_uuid)
+         SELECT session,?3,cli,cli_session_id,path,?4,?5,?6 FROM transcript_cursors
+         WHERE session=?1 AND path=?2",
+        params![transcript.session, transcript.path, entry, task_turn,
+            claude.and_then(|r| r["parentUuid"].as_str()), claude.and_then(|r| r["uuid"].as_str())],
+    )?;
+    Ok(())
+}
+
 fn append_item(
     tx: &Transaction,
     transcript: &Transcript,
     key: &str,
     item: Item,
     task_turn: Option<&str>,
+    record: Option<&Value>,
 ) -> Result<()> {
     let session = transcript.session.as_str();
     if !matches!(
@@ -1604,6 +1641,7 @@ fn append_item(
                         params![session, entry],
                     )?;
                     super::conversation::flush_pending(tx, session, &entry)?;
+                    record_point(tx, transcript, &entry, task_turn, record)?;
                     turn = typed_turn;
                     None
                 }
@@ -1625,6 +1663,12 @@ fn append_item(
                 params![session, turn],
             )?;
             match content {
+                Some(content @ ConversationContent::User { .. }) => {
+                    let entry =
+                        conversation::entry(tx, &SessionId(session.into()), &turn, content)?;
+                    conversation::append(tx, &entry)?;
+                    return record_point(tx, transcript, &entry.id, task_turn, record);
+                }
                 Some(content) => content,
                 None => return Ok(()),
             }
@@ -1798,6 +1842,7 @@ fn append_item(
                                 output,
                                 outcome,
                             },
+                            None,
                             None,
                         )
                     }
@@ -2702,6 +2747,54 @@ mod tests {
     }
 
     #[test]
+    fn rewind_points_follow_the_actual_transcript_and_delivered_marker() -> Result<()> {
+        let (_dir, mut store, t) = fixture_for(Cli::Codex);
+        let tx = store.db.transaction()?;
+        hook(
+            &tx,
+            "m1",
+            &json!({"hook_event_name":"SessionStart","session_id":"thread","transcript_path":"p"}),
+        )?;
+        let entry = conversation::entry(
+            &tx,
+            &SessionId(t.session.clone()),
+            "original",
+            ConversationContent::User {
+                text: "typed".into(),
+                attachments: vec![],
+                quote: None,
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO pending_manager_inputs(session,entry) VALUES(?,?)",
+            params![t.session, json!(entry).to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO manager_input_markers(session,entry,turn,text) VALUES(?,?,?,?)",
+            params![t.session, entry.id, entry.turn_id, "typed"],
+        )?;
+        tx.commit()?;
+        feed(&mut store, &t, &task_started("before"), false);
+        feed(&mut store, &t, &codex_user("typed"), false);
+        feed(
+            &mut store,
+            &t,
+            &(task_started("next") + &codex_user("from terminal")),
+            false,
+        );
+        let points = store.db.prepare("SELECT entry_id,cli,cli_session_id,transcript_path,codex_turn_id FROM conversation_rewind_points ORDER BY rowid")?
+            .query_map([],|r|Ok([r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?]))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(points.len(), 2);
+        assert_eq!(
+            points[0],
+            [entry.id.as_str(), "codex", "thread", "p", "before"]
+        );
+        assert_eq!(&points[1][1..], ["codex", "thread", "p", "next"]);
+        assert_eq!(texts(&store.db), ["typed", "from terminal"]);
+        Ok(())
+    }
+
+    #[test]
     fn tool_start_survives_restart_and_failed_result_finishes_the_same_step() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = crate::db::Store::open(dir.path()).unwrap();
@@ -3312,6 +3405,31 @@ mod tests {
             finish_turn(tx, "session:s", true).unwrap();
         }
         hooked.transcript
+    }
+
+    #[test]
+    fn rewind_skips_only_the_first_matching_resume() -> Result<()> {
+        let (_dir, mut store, _) = fixture();
+        let tx = store.db.transaction()?;
+        let start =
+            json!({"hook_event_name":"SessionStart","session_id":"thread","source":"resume"});
+        hook_body(&tx, start.clone());
+        tx.execute(
+            "UPDATE manager_clis SET rewind_resume_id='thread' WHERE session='session:s'",
+            [],
+        )?;
+        hook_body(&tx, start.clone());
+        assert!(
+            entries(&tx).is_empty(),
+            "Skip the native rewind resume divider"
+        );
+        hook_body(&tx, start);
+        assert_eq!(
+            entries(&tx),
+            [json!({"kind":"divider","reason":"reconnect"})],
+            "Consume the rewind marker once so a later reconnect is visible"
+        );
+        Ok(())
     }
 
     #[test]

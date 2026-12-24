@@ -61,5 +61,8 @@ export function useFormValidation<K extends string>(errors: Record<K, string | u
     focusFirstInvalid(form, errors);
     return false;
   }
-  return { field, target, error, errorId, validate, touch };
+  function reset() {
+    setTouched(previous => previous.size ? new Set() : previous);
+  }
+  return { field, target, error, errorId, validate, touch, reset };
 }

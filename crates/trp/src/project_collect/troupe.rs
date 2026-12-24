@@ -301,6 +301,7 @@ pub(crate) fn build_debt_trend_payload(
         points.push(WidgetPoint {
             x: format!("{} ({short})", entry.date),
             y: entry.total as f64,
+            ..Default::default()
         });
         rows.push(vec![
             short.to_owned(),
@@ -329,6 +330,7 @@ pub(crate) fn build_debt_trend_payload(
         series: Some(WidgetSeries {
             unit: Some("items".into()),
             points,
+            ..Default::default()
         }),
         table: Some(WidgetTable {
             columns: vec![
@@ -622,6 +624,7 @@ fn build_debt_overview(
             sub: Some(format!(
                 "{total_files} files across {gate_count} gates · {delta_summary}"
             )),
+            ..Default::default()
         }),
         progress: Some(WidgetProgress {
             items: progress_items,

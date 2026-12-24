@@ -10,9 +10,11 @@ export async function checkUiBaseline(page: Page, label = "UI baseline"): Promis
     ctx.fillStyle = token;
     const expected = ctx.fillStyle;
     ctx.fillStyle = rootStyle.backgroundColor;
-    if (!rootStyle.colorScheme.split(/\s+/).includes("dark") || !CSS.supports("color", token) || ctx.fillStyle !== expected) {
+    const theme = html.dataset.theme;
+    if (theme !== "light" && theme !== "dark") failures.push("Set data-theme on :root to light or dark before rendering.");
+    else if (!rootStyle.colorScheme.split(/\s+/).includes(theme) || !CSS.supports("color", token) || ctx.fillStyle !== expected) {
       failures.push(`:root has color-scheme: ${rootStyle.colorScheme}, background: ${rootStyle.backgroundColor}, --window-bg: ${token}. `
-        + "Set color-scheme: dark and background: var(--window-bg) on :root.");
+        + `Set color-scheme: ${theme} and background: var(--window-bg) on :root.`);
     }
 
     const root = document.getElementById("root");
@@ -120,5 +122,50 @@ export async function checkUiBaseline(page: Page, label = "UI baseline"): Promis
     }
     return failures;
   });
+  if (failures.length) throw new Error(`[${label}] ${failures.join("\n")}`);
+}
+
+export async function checkEqualRowCards(
+  page: Page,
+  containerSelector: string,
+  cardSelector: string,
+  label: string,
+): Promise<void> {
+  const failures = await page.evaluate(({ containerSelector, cardSelector }) => {
+    const failures: string[] = [];
+    const containers = [...document.querySelectorAll(containerSelector)]
+      .filter(el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+    if (containers.length === 0) {
+      return [`No visible container matched "${containerSelector}". Verify the selector or wait until the container renders.`];
+    }
+    for (const [containerIndex, container] of containers.entries()) {
+      const cards = [...container.querySelectorAll(cardSelector)]
+        .filter(el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+        .map(el => el.getBoundingClientRect())
+        .filter(rect => rect.width > 0 && rect.height > 0);
+      if (cards.length === 0) {
+        failures.push(`Container "${containerSelector}" (#${containerIndex + 1}) matched no visible "${cardSelector}" cards.`);
+        continue;
+      }
+      const rows: DOMRect[][] = [];
+      for (const rect of [...cards].sort((a, b) => a.top - b.top || a.left - b.left)) {
+        const row = rows.find(group => Math.abs(group[0].top - rect.top) <= 2);
+        if (row) row.push(rect);
+        else rows.push([rect]);
+      }
+      for (const [rowIndex, row] of rows.entries()) {
+        if (row.length < 2) continue;
+        const first = row[0];
+        const mismatch = row.some(rect => Math.abs(rect.width - first.width) > 1.5 || Math.abs(rect.height - first.height) > 1.5);
+        if (!mismatch) continue;
+        const sizes = row.map((rect, idx) => `card ${idx + 1}: ${rect.width.toFixed(1)}x${rect.height.toFixed(1)}`).join(", ");
+        failures.push(
+          `${containerSelector} > ${cardSelector} row ${rowIndex + 1} has unequal sibling card sizes (${sizes}). `
+          + "Use repeat(N, minmax(0, 1fr)) and align-items: stretch so sibling cards on the same row match width and height.",
+        );
+      }
+    }
+    return failures;
+  }, { containerSelector, cardSelector });
   if (failures.length) throw new Error(`[${label}] ${failures.join("\n")}`);
 }

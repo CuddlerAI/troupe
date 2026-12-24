@@ -62,12 +62,14 @@ function MoreFacts({ items, group }: { items: ContextMenuItem[]; group?: "PR" | 
 }
 
 interface TaskClosureStripProps {
+  disabled: boolean;
   session: Session;
   info: TaskInfo;
   summary?: BoardSummary;
   viewShortcut: string;
   children?: ReactNode;
   onOpenBoard?(): void;
+  onBackToChat?(): void;
   onOpenLink(target: BoardLinkTarget): void;
   onOpenRole(target: BoardRoleTarget): void;
   onArchive?(): void;
@@ -75,13 +77,13 @@ interface TaskClosureStripProps {
   onReply?(): void;
 }
 
-export function TaskClosureStrip({ session, info, summary, viewShortcut, children,
-  onOpenBoard, onOpenLink, onOpenRole, onArchive, onArchiveDraft, onReply }: TaskClosureStripProps) {
+export function TaskClosureStrip({ disabled, session, info, summary, viewShortcut, children,
+  onOpenBoard, onBackToChat, onOpenLink, onOpenRole, onArchive, onArchiveDraft, onReply }: TaskClosureStripProps) {
   const { state, roles, prs, noMerged, managerBlocked } = projectClosure(session, info);
   const { label, icon } = statuses[state];
   const statusLabel = label + (noMerged ? " · No merged PR" : "");
   const layout = state === "blocked" ? "blocked" : "regular";
-  const progress = summary && summary.totalCount > 0 && onOpenBoard ? summary.doneCount + "/" + summary.totalCount : "";
+  const progress = summary && summary.totalCount > 0 ? summary.doneCount + "/" + summary.totalCount : "0";
   const links = prs.map(({ link }) => ({
     id: link.url, label: link.label,
     onSelect: () => onOpenLink({ url: link.url, linkLabel: link.label, linkKind: link.kind, provider: link.provider,
@@ -92,24 +94,27 @@ export function TaskClosureStrip({ session, info, summary, viewShortcut, childre
     onSelect: () => onOpenRole({ kind: "instance", paneId }),
   }));
   const details: ContextMenuItem[] = [...links, ...panes];
-  if (progress) details.unshift({ id: "items", label: progress + " items", onSelect: onOpenBoard });
-  if (!roles.length && onOpenBoard) details.push({ id: "running", label: "0 running", onSelect: onOpenBoard });
+  if (!roles.length && !onBackToChat && onOpenBoard) details.push({ id: "running", label: "0 running", onSelect: onOpenBoard });
   const blockedRole = state === "blocked" && roles[0]?.blocked ? roles[0] : undefined;
   const reply = state === "blocked" && managerBlocked && onReply;
 
-  return <div className="closure-strip" role="group" aria-label="Task status and next action" data-state={state}>
+  return <fieldset className="closure-strip" disabled={disabled} aria-label="Task status and next action" data-state={state}>
     <span className="closure-label" role="status" aria-label={statusLabel} title={statusLabel}>
       <Icon name={icon} className={state === "working" ? "composer-spinner" : undefined} />
       <span>{label}</span>{noMerged && <span className="closure-extra"> · No merged PR</span>}
     </span>
+    {onBackToChat ? <button type="button" className="closure-fact closure-return" onClick={onBackToChat}
+      aria-label="Back to Chat" title={"Back to Chat (" + viewShortcut + ")"}>
+      <Icon name="message" size={14} /><span><span className="closure-return-long">Back to </span>Chat</span>
+    </button> : state !== "draft" && onOpenBoard && <button type="button" className="closure-fact" onClick={onOpenBoard}
+      aria-label={progress + " items"} title={progress + " items on Board"}>
+      <Icon name="list" size={14} /><span>{progress}<span className="closure-extra"> items</span></span>
+    </button>}
     {state === "draft" ? <>
       <span className="closure-extra">No Worktree</span>
       {children}
     </> : <>
       <div className="closure-facts">
-        {progress && <button type="button" className="closure-fact" onClick={onOpenBoard} title={progress + " items on Board"}>
-          <Icon name="list" size={14} /><span>{progress}<span className="closure-extra"> items</span></span>
-        </button>}
         {prs.slice(0, 2).map(({ link, number, state }, index) =>
           <button key={link.url} type="button" className="closure-fact closure-pr" data-state={state}
             onClick={links[index].onSelect} title={link.label} aria-label={link.label}>
@@ -122,7 +127,9 @@ export function TaskClosureStrip({ session, info, summary, viewShortcut, childre
             <span>{name}<span className="closure-detail">{blocked ? " · blocked" : " · working"}</span></span>
           </button>)}
         {panes.length > 2 && <MoreFacts key={"roles-" + layout} items={panes.slice(2)} group="Role" />}
-        {!roles.length && onOpenBoard && <button type="button" className="closure-fact" onClick={onOpenBoard}>0 running</button>}
+        {!roles.length && (onBackToChat
+          ? <span className="closure-fact">0 running</span>
+          : onOpenBoard && <button type="button" className="closure-fact" onClick={onOpenBoard}>0 running</button>)}
       </div>
       {details.length > 0 && <MoreFacts key={layout} items={details} />}
     </>}
@@ -130,17 +137,17 @@ export function TaskClosureStrip({ session, info, summary, viewShortcut, childre
       {state === "done" && onArchive && <button type="button" className="btn btn-primary btn-xs" onClick={onArchive}>
         <Icon name="archive" size={14} />Archive
       </button>}
-      {state === "draft" && <button type="button" className="btn btn-secondary btn-xs" onClick={onArchiveDraft}>
-        <Icon name="archive" size={14} />Archive draft
+      {state === "draft" && <button type="button" className="btn btn-secondary btn-xs" onClick={onArchiveDraft}
+        aria-label="Archive draft" title="Archive draft">
+        <Icon name="archive" size={14} /><span>Archive<span className="closure-draft-suffix"> draft</span></span>
       </button>}
       {blockedRole ? <button type="button" className="btn btn-primary btn-xs" onClick={panes[0].onSelect}
         aria-label={"Jump to " + blockedRole.name} title={"Jump to " + blockedRole.name + " (" + blockedRole.instance + ")"}>
         <span><span className="closure-jump">Jump to </span>{blockedRole.name}</span>
-      </button> : reply && <button type="button" className="btn btn-primary btn-xs" onClick={reply}>Reply to Manager</button>}
-      {onOpenBoard && <button type="button" className="btn btn-ghost btn-xs closure-board" aria-label="Open task board"
-        title={"Switch to Board (" + viewShortcut + ")"} onClick={onOpenBoard}>
-        <Icon name="grid" size={14} /><span>Board</span>
+      </button> : reply && <button type="button" className="btn btn-primary btn-xs" onClick={reply}
+        aria-label="Reply to Manager" title="Reply to Manager">
+        <span>Reply<span className="closure-reply-suffix"> to Manager</span></span>
       </button>}
     </div>
-  </div>;
+  </fieldset>;
 }

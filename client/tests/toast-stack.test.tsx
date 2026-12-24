@@ -132,3 +132,58 @@ test("detaching clears the timer, reattaching uses the original deadline and lat
   await Promise.resolve().then(() => notify("Saved", "success"));
   assert.equal(scheduled.mock.callCount(), count);
 });
+
+test("error toasts support Copy path with clipboard fallback and Retry actions", async t => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  let retried = 0;
+  let notify!: Notify;
+  function Example() {
+    const stack = useToastStack();
+    notify = stack.notify;
+    return <>{stack.toastStack}</>;
+  }
+  await act(async () => root.render(<Example />));
+
+  const copied: string[] = [];
+  let failCopy = false;
+  const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        if (failCopy) throw new Error("Denied");
+        copied.push(text);
+      },
+    },
+  });
+  t.after(() => {
+    if (previous) Object.defineProperty(navigator, "clipboard", previous);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  await act(async () => {
+    notify("Machine gpu-box is offline.", "error", undefined, {
+      copyPath: "/work/troupe/src/main.rs",
+      onRetry: () => { retried++; },
+    });
+  });
+  const alert = host.querySelector('[role="alert"]')!;
+  assert.match(alert.textContent ?? "", /Machine gpu-box is offline\./);
+  assert.match(alert.textContent ?? "", /\/work\/troupe\/src\/main\.rs/);
+  const copyBtn = [...alert.querySelectorAll("button")].find(btn => btn.textContent?.includes("Copy path"))!;
+  await act(async () => copyBtn.click());
+  assert.deepEqual(copied, ["/work/troupe/src/main.rs"]);
+  assert.match(host.querySelector('[role="status"]')?.textContent ?? "", /Path copied\./);
+
+  failCopy = true;
+  await act(async () => copyBtn.click());
+  const fallback = alert.querySelector<HTMLTextAreaElement>('textarea[aria-label="Text to copy"]');
+  assert.equal(fallback?.value, "/work/troupe/src/main.rs");
+
+  const retryBtn = [...alert.querySelectorAll("button")].find(btn => btn.textContent?.includes("Retry"))!;
+  await act(async () => retryBtn.click());
+  assert.equal(retried, 1);
+  assert.equal(host.querySelector('[role="alert"]'), null);
+});

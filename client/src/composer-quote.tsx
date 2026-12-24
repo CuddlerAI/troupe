@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./icons";
+import { messageTime } from "./message-edit";
 import { normalizeQuoteExcerpt } from "./conversation-quote-data";
 import { useEscapeHandler } from "./escape-stack";
 import type { ConversationQuote } from "./generated/contract";
 
 type OnQuote = (quote: ConversationQuote) => void;
 
-export function MessageEntry({ id, author, text, onQuote, children }: {
-  id?: string; author: string; text: string; onQuote?: OnQuote; children: ReactNode;
+export function MessageEntry({ id, author, text, createdAt, onEdit, editor, children }: {
+  id?: string; author: string; text: string; createdAt?: string; onEdit?: () => void; editor?: ReactNode; children: ReactNode;
 }) {
   const [feedback, setFeedback] = useState("");
   const [hovered, setHovered] = useState(false);
@@ -29,6 +30,9 @@ export function MessageEntry({ id, author, text, onQuote, children }: {
     setFeedback(result);
     timer.current = setTimeout(() => setFeedback(""), 1500);
   }
+  const showActions = actionable && !editor && (hovered || focused);
+  const time = showActions && createdAt ? messageTime(createdAt, new Date()) : undefined;
+  const copied = feedback === "Copied";
   return <article className="quote-entry" data-entry-id={id} data-entry-author={author}
     tabIndex={actionable ? 0 : undefined}
     onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
@@ -38,10 +42,16 @@ export function MessageEntry({ id, author, text, onQuote, children }: {
     onAnimationEnd={event => {
       if (event.target === event.currentTarget && event.animationName === "quote-flash") event.currentTarget.classList.remove("quote-highlight");
     }}>
-    {children}
-    {actionable && (hovered || focused) && <div className="message-actions" role="group" aria-label="Message actions">
-      <button type="button" aria-live="polite" onClick={() => void copy()}>{feedback || "Copy"}</button>
-      {onQuote && <button type="button" onClick={() => onQuote({ entryId: id, author, excerpt: normalizeQuoteExcerpt(text) })}>Reply</button>}
+    {editor ?? children}
+    {showActions && <div className="message-actions" role="group" aria-label="Message actions">
+      {time && <time dateTime={createdAt} title={time.title}>{time.label}</time>}
+      <button type="button" aria-live="polite" aria-label={feedback || "Copy"} data-feedback={feedback || undefined} onClick={() => void copy()}>
+        <Icon name={copied ? "check" : "copy"} size={14} />
+        <span role="tooltip">{feedback || "Copy"}</span>
+      </button>
+      {onEdit && <button type="button" aria-label="Edit message" onClick={onEdit}>
+        <Icon name="edit" size={14} /><span role="tooltip">Edit message</span>
+      </button>}
     </div>}
   </article>;
 }
@@ -74,7 +84,7 @@ export function QuoteBar({ quote, sessionId, disabled = false, onRemove }: {
   </div>;
 }
 
-const excludedQuoteText = "button, input, textarea, [contenteditable], .markdown-code-toolbar";
+const excludedQuoteText = "button, input, textarea, [contenteditable], .markdown-code-toolbar, .markdown-table-copy-zone";
 
 function textOwner(node: Node) {
   const el = node instanceof window.Element ? node : node.parentElement;

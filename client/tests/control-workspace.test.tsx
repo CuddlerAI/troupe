@@ -55,9 +55,15 @@ test("Setup guide stays out of the app sidebar while connecting and at 2/2 but o
   assert.equal(controlStorage(window.localStorage, state.scope).getItem(checklistKey), null);
   await press(host, /Settings/);
   const settings = host.querySelector('[aria-label="Settings navigation"]')!;
-  assert.equal(settings.querySelector(".settings-trigger .settings-shortcut")?.textContent, "2/2");
-  assert.ok(settings.querySelector(".checklist-ring"));
-  await press(settings, /Setup guide/);
+  const settingsFoot = settings.querySelector(".sidebar-foot")!;
+  assert.equal(settingsFoot.querySelectorAll("button").length, 1);
+  assert.doesNotMatch(settingsFoot.textContent ?? "", /Setup guide/);
+  await press(settings, /Control Plane/);
+  const systemPage = host.querySelector('[aria-label="Settings: Control Plane & Updates"]')!;
+  assert.ok(systemPage);
+  assert.match(systemPage.textContent ?? "", /2 \/ 2 completed/);
+  assert.ok(systemPage.querySelector(".checklist-ring"));
+  await press(systemPage, /Open Setup Guide/);
   assert.ok(host.querySelector("dialog.ob-dialog[open]"));
 });
 
@@ -180,21 +186,10 @@ test("switching from the sidebar drops old tasks and history while the second co
   await waitFor("First conversation");
   const composer = () => document.querySelector<HTMLTextAreaElement>("[data-manager-input]")!;
   assert.equal(composer().value, "Office draft");
-  const catchUpItems = () => {
-    const id = button("Since you were away").getAttribute("aria-controls");
-    assert.ok(id);
-    const items = document.getElementById(id);
-    assert.ok(items);
-    return items;
-  };
-  await act(async () => button("Since you were away").click());
-  const officeItem = [...catchUpItems().querySelectorAll("button")].find(b => b.textContent?.includes("Office needs a decision"));
-  assert.ok(officeItem);
-  await act(async () => officeItem.click());
-  assert.match(officeItem.textContent!, /Reviewed/);
-  const dismiss = [...document.querySelectorAll<HTMLButtonElement>("section[aria-label='Since you were away'] button")].find(b => b.textContent === "Dismiss");
-  assert.ok(dismiss);
-  await act(async () => dismiss.click());
+  assert.ok(!document.querySelector('[aria-label="Since you were away"]'), "Catch-up region must not render");
+  assert.ok(!document.querySelector(".catch-up"), "Catch-up bar must not render");
+  assert.match(document.querySelector(".manager-status")?.textContent ?? "", /Office needs a decision/);
+  assert.equal(document.querySelector("header.sidebar-head .pending-pill")?.textContent, "1 waiting");
   await act(async () => button("Control plane connection").click());
   act(() => editMessage("session:demo", "Office edits before switching"));
   await act(async () => button("Switch to Home").click());
@@ -210,9 +205,10 @@ test("switching from the sidebar drops old tasks and history while the second co
   assert.equal(home.getItem(removed), null);
   assert.equal(home.getItem(quotedRemoved), null);
   assert.ok(button("Remove quote"));
-  await act(async () => button("Since you were away").click());
-  assert.match(catchUpItems().textContent!, /Home needs permission/);
-  assert.doesNotMatch(catchUpItems().textContent!, /Office needs a decision|Reviewed/);
+  assert.ok(!document.querySelector('[aria-label="Since you were away"]'), "Catch-up region must not render after switching control plane");
+  assert.match(document.querySelector(".manager-status")?.textContent ?? "", /Home needs permission/);
+  assert.doesNotMatch(document.body.textContent!, /Office needs a decision/);
+  assert.equal(document.querySelector("header.sidebar-head .pending-pill")?.textContent, "1 waiting");
   assert.match(document.body.textContent!, /Second task/);
   assert.doesNotMatch(document.body.textContent!, /First task|First conversation|Old connection update/);
   assert.deepEqual(peer.requests.find(r => r.method === "events.resume")?.params.input, {});
@@ -298,9 +294,16 @@ test("a replying Session displays its acknowledged draft in the queue and restor
   await act(() => task.control.until(() => !!input()));
   await act(async () => editMessage("session:demo", "Run the checks"));
   const source = host.querySelector<HTMLElement>('[data-entry-author="Manager"]')!;
-  await act(async () => source.focus());
-  const reply = [...source.querySelectorAll("button")].find(button => button.textContent === "Reply")!;
-  await act(async () => reply.click());
+  t.mock.method(host.querySelector(".conversation-scroll")!, "getBoundingClientRect", () => new window.DOMRect(0, 0, 400, 300));
+  t.mock.method(window.Range.prototype, "getBoundingClientRect", () => new window.DOMRect(20, 50, 120, 18));
+  await act(async () => {
+    const range = document.createRange();
+    range.selectNodeContents(source.querySelector("[data-quote-text] p")!);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+    document.dispatchEvent(new window.Event("selectionchange"));
+  });
+  await act(async () => document.querySelector<HTMLButtonElement>(".selection-quote")!.click());
   assert.equal(document.activeElement, input());
   assert.equal(input().value, "Run the checks");
   assert.match(host.querySelector('[aria-label="Reply quote"]')!.textContent!, /Check the branch/);

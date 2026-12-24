@@ -28,16 +28,20 @@ type ModalDialogProps = Pick<DialogHTMLAttributes<HTMLDialogElement>,
   "className" | "children" | "aria-label" | "aria-labelledby" | "aria-describedby" | "onKeyDown" | "tabIndex"> & {
   onDismiss(): void;
   dismissOnBackdrop?: boolean;
+  busy?: boolean;
   initialFocus?: string;
   unstyled?: boolean;
 };
 
-export function ModalDialog({ onDismiss, dismissOnBackdrop = false, initialFocus, unstyled, className = "", ...props }: ModalDialogProps) {
+export function ModalDialog({ onDismiss, dismissOnBackdrop = false, busy = false, initialFocus, unstyled, className = "", ...props }: ModalDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const openingFocus = useRef(initialFocus);
   const pressedBackdrop = useRef(false);
   useOverlayPresence(true);
-  useEscapeHandler(true, onDismiss);
+  useEscapeHandler(true, () => {
+    if (busy) return true;
+    onDismiss();
+  });
   useLayoutEffect(() => {
     const dialog = ref.current!;
     const trigger = document.activeElement;
@@ -58,15 +62,16 @@ export function ModalDialog({ onDismiss, dismissOnBackdrop = false, initialFocus
     onCancel={event => {
       event.preventDefault();
       event.stopPropagation();
+      if (busy) return;
       if (!consumeOverlayEscape()) onDismiss();
     }}
     onPointerDown={event => {
-      pressedBackdrop.current = dismissOnBackdrop && event.button === 0 && !event.defaultPrevented && onBackdrop(event)
+      pressedBackdrop.current = !busy && dismissOnBackdrop && event.button === 0 && !event.defaultPrevented && onBackdrop(event)
         && !event.currentTarget.querySelector('[aria-haspopup][aria-expanded="true"]');
     }}
     onPointerCancel={() => { pressedBackdrop.current = false; }}
     onClick={event => {
-      const dismiss = pressedBackdrop.current && onBackdrop(event);
+      const dismiss = !busy && pressedBackdrop.current && onBackdrop(event);
       pressedBackdrop.current = false;
       if (dismiss) onDismiss();
     }} />;
