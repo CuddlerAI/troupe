@@ -44,13 +44,16 @@ if [[ $icon == */* || ! -f "$bundle/Contents/Resources/$icon" ]] || ! cmp -s "$P
   echo "Troupe.app CFBundleIconFile does not reference the final icon. Check electron-packager --icon and Resources/$icon." >&2
   exit 1
 fi
+if [[ -z ${TROUPE_MAC_SIGN_IDENTITY:-} ]]; then
+  codesign --force --deep --sign - "$bundle"
+fi
 embedded="$bundle/Contents/Resources/trp"
 codesign --verify --strict "$embedded"
+codesign --verify --deep --strict "$bundle"
 [[ $("$embedded" --version) == "$("$binary" --version)" ]]
 [[ $("$embedded" --build-info | node -pe 'JSON.parse(require("fs").readFileSync(0)).controlVersion') == "$version" ]]
 [[ $(plutil -extract CFBundleShortVersionString raw -o - "$bundle/Contents/Info.plist") == "$version" ]]
 if [[ -n ${TROUPE_MAC_SIGN_IDENTITY:-} ]]; then
-  codesign --verify --deep --strict "$bundle"
   xcrun stapler validate "$bundle"
 fi
 

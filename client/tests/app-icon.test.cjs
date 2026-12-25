@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } = require("node:fs");
+const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const test = require("node:test");
@@ -89,19 +89,35 @@ test("the built page loads the local ribbon favicon under the existing CSP", () 
   assert.equal(svg.toString().match(/<path\b/g)?.length, 2);
 });
 
-test("macOS packaging stages the favicon and checks the icon chosen by Info.plist before signing verification", t => {
+const bundle = "release/Troupe-darwin-arm64/Troupe.app";
+
+function packageMac(t, env = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "troupe-icon-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ["client", "scripts", "trp-bin"]) mkdirSync(join(cwd, dir));
   copyFileSync(join(__dirname, "../../scripts/package-mac.sh"), join(cwd, "scripts/package-mac.sh"));
   for (const file of ["assets", "dist", "package.json"]) symlinkSync(join(__dirname, "..", file), join(cwd, "client", file));
+  const { version, devDependencies } = require("../package.json");
+  writeFileSync(join(cwd, "trp-bin/trp-aarch64-apple-darwin"), `#!/bin/sh
+case "$1" in
+  --version) echo 'trp ${version}' ;;
+  --build-info) echo '{"controlVersion":"${version}"}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
 
   const fixture = `
     uname() { echo Darwin; }
-    node() { echo arm64; }
+    node() {
+      case "$*" in
+        scripts/check-version-sync.mjs) echo "${version}" ;;
+        "-p process.arch") echo arm64 ;;
+        *electron/package.json*) echo "${devDependencies.electron}" ;;
+        *) command node "$@" ;;
+      esac
+    }
     bash() { :; }
     npm() { :; }
-    install() { :; }
     esbuild() { :; }
     electron-packager() {
       [[ " $* " == *" --icon=$PWD/assets/icon.icns "* ]] || exit 2
@@ -110,19 +126,61 @@ test("macOS packaging stages the favicon and checks the icon chosen by Info.plis
       mkdir -p "$resources"
       cp assets/icon.icns "$resources/Troupe.icns"
       echo default > "$resources/Electron.icns"
+      for arg in "$@"; do
+        case "$arg" in
+          --extra-resource=*) cp "\${arg#*=}" "$resources/" ;;
+          --osx-*) echo "$arg" ;;
+        esac
+      done
     }
     plutil() {
-      [[ $2 == CFBundleIconFile && $6 == "$bundle/Contents/Info.plist" ]] || exit 2
-      echo "$ICON_NAME"
+      [[ $6 == "$bundle/Contents/Info.plist" ]] || exit 2
+      case "$2" in
+        CFBundleIconFile) echo "$ICON_NAME" ;;
+        CFBundleShortVersionString) echo "${version}" ;;
+        *) exit 2 ;;
+      esac
     }
-    codesign() { exit 0; }
+    codesign() { printf 'codesign'; printf ' %q' "$@"; echo; }
+    xcrun() { printf 'xcrun'; printf ' %q' "$@"; echo; }
+    ditto() { exit 0; }
     source "$0"
   `;
+  return spawnSync("bash", ["-c", fixture, "scripts/package-mac.sh"], {
+    cwd, encoding: "utf8", timeout: 5000,
+    env: { PATH: process.env.PATH, TMPDIR: cwd, CARGO_TARGET_DIR: cwd, ICON_NAME: "Troupe", ...env },
+  });
+}
+
+test("macOS packaging stages the favicon and checks the icon chosen by Info.plist before signing verification", t => {
   for (const [name, expected] of [["Troupe", 0], ["Troupe.icns", 0], ["Missing", 1], ["Electron.icns", 1]]) {
-    const result = spawnSync("bash", ["-c", fixture, "scripts/package-mac.sh"], {
-      cwd, encoding: "utf8", timeout: 5000,
-      env: { PATH: process.env.PATH, TMPDIR: cwd, CARGO_TARGET_DIR: cwd, ICON_NAME: name },
-    });
+    const result = packageMac(t, { ICON_NAME: name });
     assert.equal(result.status, expected, `${name}: ${result.stderr}`);
+    if (expected === 1) assert.equal(result.stdout, "");
   }
+});
+
+test("macOS packaging signs the app ad hoc before verifying trp and the full bundle without notarization", t => {
+  const result = packageMac(t);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), [
+    `codesign --force --deep --sign - ${bundle}`,
+    `codesign --verify --strict ${bundle}/Contents/Resources/trp`,
+    `codesign --verify --deep --strict ${bundle}`,
+  ]);
+});
+
+test("macOS packaging preserves the Developer ID signature and validates the notarized bundle", t => {
+  const result = packageMac(t, {
+    TROUPE_MAC_SIGN_IDENTITY: "Developer ID Application: Test",
+    TROUPE_MAC_NOTARY_PROFILE: "Test Profile",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split("\n"), [
+    "--osx-sign.identity=Developer ID Application: Test",
+    "--osx-notarize.keychainProfile=Test Profile",
+    `codesign --verify --strict ${bundle}/Contents/Resources/trp`,
+    `codesign --verify --deep --strict ${bundle}`,
+    `xcrun stapler validate ${bundle}`,
+  ]);
 });

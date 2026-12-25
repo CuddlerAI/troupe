@@ -84,7 +84,14 @@ The macOS desktop app connects over SSH stdio to `trp`, the **control plane**, w
 Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<version>-darwin-x64.dmg` for Intel from [GitHub Releases](https://github.com/CuddlerAI/troupe/releases). Open the disk image, drag **Troupe.app** into **Applications**, and launch it.
 
 > [!NOTE]
-> The initial public macOS builds are unsigned by an identified developer and are not notarized by Apple. If Gatekeeper blocks launch because the developer cannot be verified, verify the download and its `SHA256SUMS` digest first. If you trust the build, open **System Settings > Privacy & Security**, locate Troupe under **Security**, select **Open Anyway**, and confirm. Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
+> Early public macOS builds use ad-hoc signatures and have not been notarized by Apple.
+>
+> 1. If macOS says `"Troupe" is damaged and can't be opened` or that the developer cannot be verified, click **Cancel**. Do not move Troupe to the Trash.
+> 2. Compare the SHA-256 checksum of the downloaded `.dmg` with its entry in `SHA256SUMS` from the same release. Continue only if they match and you trust the source.
+> 3. In Terminal, run `xattr -dr com.apple.quarantine /Applications/Troupe.app` to remove the browser's quarantine flag from Troupe. Then open Troupe again.
+> 4. If Gatekeeper still blocks the first launch, choose **System Settings > Privacy & Security > Open Anyway** and confirm.
+>
+> Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
 
 ### Connect a control plane
 

@@ -84,7 +84,14 @@ macOS 桌面应用通过 SSH stdio 连接至**控制面** `trp`，由控制面�
 前往 [GitHub Releases](https://github.com/CuddlerAI/troupe/releases) 下载对应架构的安装包：Apple Silicon 选择 `Troupe-<version>-darwin-arm64.dmg`，Intel 选择 `Troupe-<version>-darwin-x64.dmg`。打开磁盘镜像，将 **Troupe.app** 拖入 **Applications** 后启动。
 
 > [!NOTE]
-> 初期公开的 macOS 构建包尚未由已识别的 Apple 开发者签名，也未经过 Apple 公证。如遇 Gatekeeper 拦截，请先核对下载来源与 `SHA256SUMS` 校验和。确认信任该构建后，打开**系统设置 > 隐私与安全性**，在**安全性**区域找到 Troupe 并点击**仍要打开**确认。请保持 Gatekeeper 处于开启状态。详见 [Apple 官方应用打开指南](https://support.apple.com/en-us/102445)。
+> 早期公开发布的 macOS 版本使用临时签名（ad-hoc），未经 Apple 公证。
+>
+> 1. 如果 macOS 提示“Troupe”已损坏，无法打开，或提示无法验证开发者，请点按**取消**，不要将 Troupe 移到废纸篓。
+> 2. 对照同一版本的 `SHA256SUMS` 核对所下载 `.dmg` 文件的 SHA-256 校验和。仅在校验和一致且下载来源可信时继续。
+> 3. 在终端运行 `xattr -dr com.apple.quarantine /Applications/Troupe.app`，清除浏览器为 Troupe 添加的隔离标记，然后重新打开 Troupe。
+> 4. 如果 Gatekeeper 仍然拦截首次启动，请前往**系统设置 > 隐私与安全性 > 仍要打开**，按提示确认。
+>
+> 请保持 Gatekeeper 开启。详见 [Apple 官方应用打开指南](https://support.apple.com/en-us/102445)。
 
 ### 连接控制面
 
