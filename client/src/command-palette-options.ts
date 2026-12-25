@@ -12,6 +12,7 @@ const quickActions = {
   "toggle-left": "Toggle left sidebar",
   "toggle-right": "Toggle right sidebar",
   shortcuts: "Keyboard shortcuts",
+  find: "Find in view",
   "settings-browser": "Settings: Browser",
   "browser-external": "Browser: External browser",
   "browser-split": "Browser: Troupe split pane",

@@ -358,6 +358,55 @@ const MIGRATIONS: &[&str] = &[
          skill TEXT NOT NULL,
          mode TEXT NOT NULL CHECK(mode IN ('keep_local','sync_global')),
          PRIMARY KEY(machine,skill));",
+    "CREATE TABLE dispatch_reviews(
+       session_id TEXT NOT NULL,
+       pane TEXT NOT NULL,
+       request TEXT NOT NULL,
+       repository TEXT,
+       pr_number INTEGER CHECK(pr_number IS NULL OR pr_number > 0),
+       pr_url TEXT,
+       reviewed_head_sha TEXT,
+       verdict TEXT NOT NULL CHECK(verdict IN ('approved','changesRequested','unknown')),
+       receipt_state TEXT NOT NULL CHECK(receipt_state IN ('pending','confirmed','invalidated')),
+       recorded_by TEXT NOT NULL CHECK(recorded_by IN ('role','manager','system')),
+       recorded_at TEXT NOT NULL,
+       confirmed_at TEXT,
+       PRIMARY KEY(pane, request)
+     );
+     CREATE INDEX dispatch_reviews_session ON dispatch_reviews(session_id, recorded_at);
+     CREATE INDEX dispatch_reviews_pr ON dispatch_reviews(session_id, repository, pr_number);
+
+     CREATE TABLE worktree_observed_branches(
+       worktree TEXT NOT NULL,
+       branch TEXT NOT NULL,
+       pane TEXT,
+       observed_at TEXT NOT NULL,
+       PRIMARY KEY(worktree, branch)
+     );
+
+     CREATE TABLE worktree_delivery_prs(
+       worktree TEXT NOT NULL,
+       repository TEXT NOT NULL,
+       pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+       pr_url TEXT NOT NULL,
+       branch TEXT,
+       target_branch TEXT,
+       state TEXT NOT NULL CHECK(state IN ('open','merged','closed','unknown')),
+       head_sha TEXT,
+       merge_commit_sha TEXT,
+       merged_at TEXT,
+       closed_at TEXT,
+       verified_at TEXT,
+       item_id TEXT,
+       superseded_by_repo TEXT,
+       superseded_by_number INTEGER CHECK(superseded_by_number IS NULL OR superseded_by_number > 0),
+       superseded_by_url TEXT,
+       updated_at TEXT NOT NULL,
+       PRIMARY KEY(worktree, repository, pr_number)
+     );
+     CREATE INDEX worktree_delivery_prs_state ON worktree_delivery_prs(worktree, state);",
+    "ALTER TABLE worktree_delivery_prs ADD COLUMN ci_status TEXT
+       CHECK(ci_status IS NULL OR (state='open' AND ci_status IN ('running','failed','passed')));",
 ];
 const PANE_HOOK_SOURCES: &str = "ALTER TABLE pane_launches ADD COLUMN hook_machine TEXT;
      ALTER TABLE pane_launches ADD COLUMN hook_profile INTEGER;
@@ -3671,6 +3720,115 @@ mod tests {
         )?;
         assert_eq!(row, ("sending".into(), 37, None));
         assert_eq!(version(&db)?, VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_ledger_upgrade_preserves_legacy_archives_and_reviews() -> Result<()> {
+        use troupe_contract::{board::BoardEventKind, domain::ArchiveRecord};
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE TABLE worktree_delivery_prs"))
+            .context("missing delivery ledger migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.pragma_update(None, "user_version", before)?;
+        let raw = r#"{"sessionId":"session:old", "outcome":"merged","files":[],"prs":[{"branch":"old","prUrl":"https://github.com/o/r/pull/1","state":"merged"}],"leftovers":[],"pending":[],"screens":[],"summary":[]}"#;
+        db.execute(
+            "INSERT INTO archive_records(session,record) VALUES('session:old',?)",
+            [raw],
+        )?;
+        db.execute_batch("INSERT INTO manager_dispatches(pane,request,status) VALUES('pane:old','old','sent');
+            INSERT INTO board_events(session_id,rev,source_key,kind,payload_version,payload_json,summary_after_json,recorded_at)
+            VALUES('session:old',1,'check:old','reviewAccepted',1,'{}','{}','now');")?;
+        migrate(&mut db, before as i64)?;
+        let stored: String = db.query_row(
+            "SELECT record FROM archive_records WHERE session='session:old'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw, stored);
+        let archive: ArchiveRecord = serde_json::from_str(&stored)?;
+        assert_eq!(archive.prs.len(), 1);
+        assert!(
+            archive.delivery_prs.is_none()
+                && archive.reviews.is_none()
+                && archive.outcome_verification.is_none()
+        );
+        let legacy = serde_json::to_value(archive)?;
+        for key in [
+            "deliveryPrs",
+            "reviews",
+            "outcomeVerification",
+            "integrationBranch",
+        ] {
+            assert!(legacy.get(key).is_none());
+        }
+        let kind: String = db.query_row(
+            "SELECT kind FROM board_events WHERE session_id='session:old'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_value::<BoardEventKind>(json!(kind))?,
+            BoardEventKind::ReviewAccepted
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM manager_dispatches WHERE request='old'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "sent"
+        );
+        for table in [
+            "dispatch_reviews",
+            "worktree_observed_branches",
+            "worktree_delivery_prs",
+        ] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
+        let branch = "INSERT INTO worktree_observed_branches(worktree,branch,observed_at) VALUES('wt','rd','now')";
+        db.execute(branch, [])?;
+        assert!(db.execute(branch, []).is_err());
+        assert!(db.execute("INSERT INTO dispatch_reviews(session_id,pane,request,verdict,receipt_state,recorded_by,recorded_at)
+            VALUES('s','p','r','accepted','confirmed','role','now')", []).is_err());
+        assert!(db.execute("INSERT INTO worktree_delivery_prs(worktree,repository,pr_number,pr_url,state,updated_at)
+            VALUES('wt','o/r',0,'url','open','now')", []).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_ci_upgrade_preserves_open_prs_without_inventing_checks() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("ALTER TABLE worktree_delivery_prs ADD COLUMN ci_status"))
+            .context("missing delivery CI migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.pragma_update(None, "user_version", before)?;
+        db.execute("INSERT INTO worktree_delivery_prs(worktree,repository,pr_number,pr_url,state,updated_at)
+            VALUES('wt','o/r',7,'url','open','now')", [])?;
+        migrate(&mut db, before as i64)?;
+        let (number, ci): (u32, Option<String>) = db.query_row(
+            "SELECT pr_number, ci_status FROM worktree_delivery_prs WHERE worktree='wt'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((number, ci), (7, None));
+        db.execute("UPDATE worktree_delivery_prs SET ci_status='running'", [])?;
+        assert!(
+            db.execute("UPDATE worktree_delivery_prs SET state='merged'", [])
+                .is_err()
+        );
         Ok(())
     }
 

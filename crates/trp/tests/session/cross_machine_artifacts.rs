@@ -227,7 +227,7 @@ fn fake_merged_gh(core: &HcSession) -> Result<()> {
 case "$*" in
  "auth status --hostname github.com --active") exit 0;;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --limit 1") echo '[]';;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid,isCrossRepository --head "*" --limit 50"|"pr list -R github.com/team/project --state all --json number,url,state,headRefOid --head "*" --limit 50") cat "$HOME/prs.json";;
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository --head "*" --limit 50") cat "$HOME/prs.json";;
  *) exit 4;;
 esac
 "#,
@@ -545,7 +545,7 @@ subprocess.run(["trp", "report", "Handoff-ready", "--file", str(path)], check=Tr
     let head = git(&local_repo, &["rev-parse", &branch]).trim().to_owned();
     fs::write(
         local.root().join("prs.json"),
-        json!([{"number": 9, "url": "https://github.com/team/project/pull/9", "state": "MERGED", "headRefOid": head}])
+        json!([{"isCrossRepository":false,"number": 9, "url": "https://github.com/team/project/pull/9", "state": "MERGED", "headRefOid": head}])
             .to_string(),
     )?;
 

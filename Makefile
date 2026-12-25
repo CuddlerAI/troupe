@@ -89,7 +89,7 @@ check-hc:
 LAYOUT_SCRIPTS := flow-layout.js control-layout.js pane-layout.js project-home-layout.js attachment-layout.js \
 	board-nav-layout.js roles-layout.js sidebar-rail-layout.js efficiency-layout.js \
 	form-validation-layout.js right-split-browser-layout.js board-pcb-layout.js project-terminal-layout.js right-sidebar-explorer-layout.js \
-	offline-layout.js skill-layout.js plugin-layout.js settings-layout.js appearance-layout.js ui-baseline-layout.js
+	offline-layout.js skill-layout.js plugin-layout.js settings-layout.js appearance-layout.js find-in-page-layout.js ui-baseline-layout.js
 
 layout-check: build-client
 	$(MAKE) layout-check-built

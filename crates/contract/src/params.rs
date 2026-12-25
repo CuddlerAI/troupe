@@ -359,9 +359,26 @@ pub struct ReviewTarget {
     pub number: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
     pub pane_id: PaneId,
     pub result: String,
     pub files: Vec<String>,
@@ -378,8 +395,31 @@ pub struct FailDispatch {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfirmDispatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     pub pane_id: PaneId,
     pub dispatch_id: DispatchId,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterDelivery {
+    pub worktree_id: WorktreeId,
+    pub pr: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SupersedeDelivery {
+    pub worktree_id: WorktreeId,
+    pub old: u64,
+    pub by: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -625,6 +665,73 @@ pub struct ProjectPrefill {
 pub struct ProbeDirectoryParams {
     pub machine_id: MachineId,
     pub path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListBranchesParams {
+    pub project_id: ProjectId,
+    pub machine_id: Option<MachineId>,
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub fetch: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchLocation {
+    Local,
+    Origin,
+    Both,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectBranch {
+    pub name: String,
+    pub location: BranchLocation,
+    pub head_sha: String,
+    pub committed_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchListResult {
+    pub branches: Vec<ProjectBranch>,
+    pub has_origin: bool,
+    pub default_base_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateBranchParams {
+    pub project_id: ProjectId,
+    pub machine_id: Option<MachineId>,
+    pub repository: Option<String>,
+    pub name: String,
+    pub base_ref: String,
+    #[serde(default)]
+    pub push: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PushBranchParams {
+    pub project_id: ProjectId,
+    pub machine_id: Option<MachineId>,
+    pub repository: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchWriteResult {
+    pub created_locally: bool,
+    pub pushed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]

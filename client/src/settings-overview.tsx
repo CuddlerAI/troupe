@@ -1,3 +1,4 @@
+import { FindSlot } from "./find-bar";
 import { useContext, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { useConfirmDialog } from "./confirm-dialog";
@@ -362,6 +363,7 @@ export function SettingsOverview({
         </button>
       </div>
     </div>
+    <FindSlot area="settings" />
     <div className="scroll-pane">
       <div className="content-max settings-content-max">
         <div className="fleet-overview">

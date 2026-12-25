@@ -14,6 +14,9 @@ function shortcutSections(mac: boolean): ShortcutSection[] {
   return [
     { title: "Global Navigation", rows: [
       ["Open quick search", command + "K"],
+      ["Find", command + "F"],
+      ["Find next", command + "G / Enter / F3"],
+      ["Find previous", command + shift + "G / Shift+Enter / Shift+F3"],
       ["Show keyboard shortcuts", command + "/"],
       ["Open or close Settings", command + ","],
       ["Toggle left sidebar", command + "B"],

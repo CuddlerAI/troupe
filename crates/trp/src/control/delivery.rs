@@ -1,3 +1,5 @@
+#[path = "delivery/ledger.rs"]
+pub(super) mod ledger;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use troupe_contract::{
@@ -9,6 +11,7 @@ use troupe_contract::{
 };
 
 const PERIOD_SECS: u64 = 60;
+const CI_PERIOD_SECS: u64 = 15;
 
 #[derive(serde::Deserialize)]
 struct Checked {
@@ -102,6 +105,7 @@ pub(super) async fn deliver(
         &worktree_id,
         &project.config.primary_machine_id,
     )?;
+    let mut observed = None;
     if !branches.is_empty() {
         let wt: Worktree = store::get(&state.borrow().store.db, "worktree", &worktree_id.0)?;
         let names = branches
@@ -118,6 +122,7 @@ pub(super) async fn deliver(
             }
         });
         task_checkouts::recover_deliveries(state, &worktree_id, &project, branches).await?;
+        observed = probe.map(|result| (names, result));
     }
     let mut s = state.borrow_mut();
     let tx = s
@@ -129,6 +134,20 @@ pub(super) async fn deliver(
         return Err(Fault::invalid(
             "Only running or delivered Sessions can submit result files".into(),
         ));
+    }
+    if let Some((names, result)) = observed
+        && result["access"] == "ready"
+        && result["allPullRequests"].is_array()
+    {
+        let wt: Worktree = store::get(&tx, "worktree", &worktree_id.0)?;
+        ledger::record(
+            &tx,
+            &wt,
+            &project.config.hosting_url,
+            &names,
+            &result,
+            &BTreeMap::new(),
+        )?;
     }
     let files: Vec<Value> = checked
         .iter()
@@ -172,17 +191,37 @@ pub(super) async fn deliver(
     Ok(json!(wt))
 }
 
+fn poll_period(db: &rusqlite::Connection, explicit: Option<u64>) -> Result<u64> {
+    if let Some(period) = explicit {
+        return Ok(period);
+    }
+    let running: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM runtime_entities w
+            JOIN runtime_entities s ON s.kind='session' AND s.id=json_extract(w.value,'$.sessionId')
+            JOIN json_each(w.value,'$.deliveryBranches') pr
+            WHERE w.kind='worktree' AND json_extract(s.value,'$.phase') IN ('executing','delivered')
+              AND json_extract(w.value,'$.archiveProgress.status')='notStarted'
+              AND json_extract(pr.value,'$.state')='open' AND json_extract(pr.value,'$.ciStatus')='running'
+         )", [], |row| row.get(0),
+    )?;
+    Ok(if running { CI_PERIOD_SECS } else { PERIOD_SECS })
+}
+
 pub(super) fn start(state: &Shared) {
     let state = state.clone();
     tokio::task::spawn_local(async move {
-        let period = std::env::var("TROUPE_DELIVERY_CHECK_SECS")
+        let explicit = std::env::var("TROUPE_DELIVERY_CHECK_SECS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(PERIOD_SECS);
+            .and_then(|v| v.parse().ok());
         loop {
             if let Err(error) = refresh(&state, None).await {
                 eprintln!("Delivery PR status: {}", error.message);
             }
+            let period = poll_period(&state.borrow().store.db, explicit).unwrap_or_else(|error| {
+                eprintln!("Delivery CI status: {error:#}");
+                PERIOD_SECS
+            });
             tokio::time::sleep(Duration::from_secs(period)).await;
         }
     });
@@ -277,17 +316,34 @@ pub(super) async fn probe_pull_requests(
     branches: &[String],
     close: bool,
 ) -> Result<Option<Value>> {
+    probe_action(
+        state,
+        project,
+        preferred_machine,
+        branches,
+        if close {
+            "close-delivery"
+        } else {
+            "probe-delivery"
+        },
+    )
+    .await
+}
+
+async fn probe_action(
+    state: &Shared,
+    project: &Project,
+    preferred_machine: Option<&MachineId>,
+    branches: &[String],
+    action: &str,
+) -> Result<Option<Value>> {
     let Some((host, path)) = crate::delivery_probe::remote(&project.config.hosting_url) else {
         return Ok(None);
     };
     let mut argv = vec![
         json!("trp"),
         json!("probe-login"),
-        json!(if close {
-            "close-delivery"
-        } else {
-            "probe-delivery"
-        }),
+        json!(action),
         json!(host),
         json!(path),
     ];
@@ -345,6 +401,43 @@ pub(super) async fn probe_pull_requests(
         return Err(error);
     }
     Ok(Some(json!({"access": "failed"})))
+}
+
+pub(super) async fn verify_missing(
+    state: &Shared,
+    project: &Project,
+    preferred: Option<&MachineId>,
+    probe: &mut Value,
+    numbers: BTreeSet<u64>,
+) -> bool {
+    if probe["access"] != "ready" || !probe["allPullRequests"].is_array() {
+        return false;
+    }
+    let seen: BTreeSet<_> = probe["allPullRequests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|pr| pr["number"].as_u64())
+        .collect();
+    let missing: Vec<_> = numbers.difference(&seen).map(u64::to_string).collect();
+    if missing.is_empty() {
+        return true;
+    }
+    let Ok(Some(direct)) =
+        probe_action(state, project, preferred, &missing, "probe-delivery-prs").await
+    else {
+        return false;
+    };
+    let Some(found) = direct["allPullRequests"].as_array() else {
+        return false;
+    };
+    if direct["access"] != "ready" {
+        return false;
+    }
+    let rows = probe["allPullRequests"].as_array_mut().unwrap();
+    rows.extend(found.iter().cloned());
+    probe["pullRequests"] = crate::delivery_probe::branch_requests(rows);
+    missing.len() == found.len()
 }
 
 struct Bound {
@@ -432,7 +525,51 @@ async fn checked_out_branch(state: &Shared, checkout: &Checkout) -> Result<Optio
         .map(str::to_owned))
 }
 
-async fn observe_branches(state: &Shared, bound: &mut [Bound], integration: &str) {
+fn remember_branch(
+    db: &rusqlite::Connection,
+    id: &WorktreeId,
+    pane: &str,
+    branch: &str,
+) -> Result<()> {
+    db.execute("INSERT INTO worktree_observed_branches(worktree,branch,pane,observed_at)
+        VALUES(?,?,?,?) ON CONFLICT(worktree,branch) DO UPDATE SET pane=excluded.pane,observed_at=excluded.observed_at",
+        params![id.0,branch,pane,crate::board::timestamp(db)?])?;
+    Ok(())
+}
+
+pub(super) async fn report_branch(
+    state: &Shared,
+    pane: &Pane,
+    project: &Project,
+) -> Option<String> {
+    let bound = tracked_worktrees(&state.borrow().store.db, &project.id).ok()?;
+    let current = bound.iter().find(|b| b.worktree == pane.worktree_id)?;
+    let checkout = current.checkouts.iter().find(|c| c.pane == pane.id.0)?;
+    let branch = tokio::time::timeout(Duration::from_secs(2), checked_out_branch(state, checkout))
+        .await
+        .ok()?
+        .ok()??;
+    if branch == current.integration
+        || branch == project.config.integration_branch
+        || bound.iter().any(|b| {
+            b.worktree != current.worktree
+                && (b.branches.contains(&branch) || b.known.contains(&branch))
+        })
+    {
+        return None;
+    }
+    Some(branch)
+}
+
+pub(super) fn remember_report(tx: &rusqlite::Transaction, pane: &Pane, branch: &str) -> Result<()> {
+    let wt: Worktree = store::get(tx, "worktree", &pane.worktree_id.0)?;
+    if !archive::frozen(tx, &wt)? {
+        remember_branch(tx, &wt.id, &pane.id.0, branch)?
+    }
+    Ok(())
+}
+
+async fn observe_branches(state: &Shared, bound: &mut [Bound], integration: &str) -> Result<()> {
     let mut reads = tokio::task::JoinSet::new();
     for (index, b) in bound.iter().enumerate() {
         for checkout in &b.checkouts {
@@ -465,6 +602,21 @@ async fn observe_branches(state: &Shared, bound: &mut [Bound], integration: &str
     }
     for (branch, owner) in observed {
         if let Some((index, pane)) = owner {
+            let b = &bound[index];
+            let db = &state.borrow().store.db;
+            let wt: Worktree = store::get(db, "worktree", &b.worktree.0)?;
+            if archive::frozen(db, &wt)? {
+                continue;
+            }
+            let plan: String = db.query_row(
+                "SELECT plan FROM preparations WHERE id=?",
+                [&b.worktree.0],
+                |r| r.get(0),
+            )?;
+            if writer_checkouts(db, &wt, &serde_json::from_str(&plan)?)? != b.checkouts {
+                continue;
+            }
+            remember_branch(db, &b.worktree, &pane, &branch)?;
             bound[index].branches.push(branch.clone());
             bound[index].owners.insert(branch, pane);
         }
@@ -484,6 +636,7 @@ async fn observe_branches(state: &Shared, bound: &mut [Bound], integration: &str
             }
         }
     }
+    Ok(())
 }
 
 fn active_manager_machine(
@@ -535,7 +688,7 @@ fn tracked_worktrees(db: &rusqlite::Connection, project: &ProjectId) -> Result<V
         let plan: crate::prepare::Plan = serde_json::from_str(&plan)?;
         let mut branches = plan.branches();
         let mut extra = db.prepare(
-            "SELECT DISTINCT branch FROM pane_machine_checkouts WHERE worktree=? AND branch IS NOT NULL ORDER BY rowid",
+            "SELECT branch FROM pane_machine_checkouts WHERE worktree=?1 AND branch IS NOT NULL UNION SELECT value FROM worktree_resources WHERE worktree=?1 AND kind='branch'",
         )?;
         for branch in extra.query_map([&id], |r| r.get::<_, String>(0))? {
             let branch = branch?;
@@ -545,7 +698,7 @@ fn tracked_worktrees(db: &rusqlite::Connection, project: &ProjectId) -> Result<V
         }
         let wt: Worktree = store::get(db, "worktree", &id)?;
         bound.push(Bound {
-            worktree: WorktreeId(id),
+            worktree: wt.id.clone(),
             branches,
             checkouts: writer_checkouts(db, &wt, &plan)?,
             integration: plan.integration,
@@ -554,6 +707,7 @@ fn tracked_worktrees(db: &rusqlite::Connection, project: &ProjectId) -> Result<V
                 .delivery_branches
                 .into_iter()
                 .map(|delivery| delivery.branch)
+                .chain(ledger::branches(db, &wt.id)?)
                 .collect(),
         });
     }
@@ -589,7 +743,7 @@ async fn refresh(state: &Shared, only: Option<&ProjectId>) -> Result<(), Fault> 
             )
         };
         if crate::delivery_probe::remote(&project.config.hosting_url).is_some() {
-            observe_branches(state, &mut bound, &project.config.integration_branch).await;
+            observe_branches(state, &mut bound, &project.config.integration_branch).await?;
         }
         let mut seen = BTreeSet::new();
         let branches: Vec<_> = bound
@@ -599,7 +753,18 @@ async fn refresh(state: &Shared, only: Option<&ProjectId>) -> Result<(), Fault> 
             .cloned()
             .collect();
         match probe_pull_requests(state, &project, preferred.as_ref(), &branches, false).await {
-            Ok(Some(probe)) => apply(state, &project, &bound, &probe)?,
+            Ok(Some(mut probe)) => {
+                let mut numbers = BTreeSet::new();
+                for b in &bound {
+                    numbers.extend(ledger::unresolved(
+                        &state.borrow().store.db,
+                        &b.worktree,
+                        &project.config.hosting_url,
+                    )?);
+                }
+                verify_missing(state, &project, preferred.as_ref(), &mut probe, numbers).await;
+                apply(state, &project, &bound, &probe)?;
+            }
             Ok(None) => {}
             Err(error) if only.is_some() => return Err(error.into()),
             Err(error) => eprintln!("Hosting authorization {}: {error:#}", project.id.0),
@@ -745,10 +910,7 @@ fn record_pr(
         .delivery_branches
         .iter()
         .find(|b| b.branch == branch.branch);
-    if old.is_some_and(|b| {
-        b.pr_url == branch.pr_url
-            && std::mem::discriminant(&b.state) == std::mem::discriminant(&branch.state)
-    }) {
+    if old.is_some_and(|b| b.pr_url == branch.pr_url && b.state == branch.state) {
         return Ok(());
     }
     let state = match branch.state {
@@ -841,7 +1003,7 @@ fn update_with_owners(
     hosting: &str,
     owners: &BTreeMap<String, String>,
 ) -> Result<bool> {
-    if json!(found) == json!(wt.delivery_branches) {
+    if found == wt.delivery_branches {
         return Ok(false);
     }
     for branch in &found {
@@ -900,15 +1062,26 @@ fn apply(state: &Shared, project: &Project, bound: &[Bound], probe: &Value) -> R
                     continue;
                 }
             }
-            let found: Vec<DeliveryBranch> = b
-                .branches
-                .iter()
-                .filter_map(|branch| probe["pullRequests"].get(branch).cloned())
-                .map(serde_json::from_value)
-                .collect::<Result<_, _>>()
-                .map_err(anyhow::Error::from)?;
+            let found = ledger::record(
+                &tx,
+                &wt,
+                &project.config.hosting_url,
+                &b.branches,
+                probe,
+                &b.owners,
+            )?;
             let was_closed = all_closed(&wt.delivery_branches);
+            let same_delivery = wt.delivery_branches.len() == found.len()
+                && wt.delivery_branches.iter().zip(&found).all(|(old, new)| {
+                    old.branch == new.branch
+                        && old.pr_url == new.pr_url
+                        && old.state == new.state
+                        && old.head_sha == new.head_sha
+                });
             if !update_with_owners(&tx, &mut wt, found, &project.config.hosting_url, &b.owners)? {
+                continue;
+            }
+            if same_delivery {
                 continue;
             }
             let has_open = wt
@@ -962,6 +1135,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delivery_ci_shortens_polling_only_for_active_open_prs() -> Result<()> {
+        let store = crate::db::Store::open_test_in_memory()?;
+        let db = &store.db;
+        assert_eq!(poll_period(db, None)?, 60);
+        for (phase, archive, state, ci, seconds) in [
+            ("executing", "notStarted", "open", "running", 15),
+            ("delivered", "notStarted", "open", "running", 15),
+            ("executing", "notStarted", "open", "failed", 60),
+            ("executing", "notStarted", "open", "passed", 60),
+            ("executing", "notStarted", "merged", "running", 60),
+            ("executing", "notStarted", "closed", "running", 60),
+            ("delivered", "running", "open", "running", 60),
+            ("abandoning", "notStarted", "open", "running", 60),
+        ] {
+            let worktree = json!({"sessionId":"s","archiveProgress":{"status":archive},
+                "deliveryBranches":[{"state":"merged"},{"state":state,"ciStatus":ci}]});
+            db.execute(
+                "INSERT OR REPLACE INTO runtime_entities(id,kind,value) VALUES
+                ('s','session',?),('w','worktree',?)",
+                params![json!({"phase":phase}).to_string(), worktree.to_string()],
+            )?;
+            assert_eq!(poll_period(db, Some(1))?, 1);
+            assert_eq!(
+                poll_period(db, None)?,
+                seconds,
+                "{phase} {archive} {state} {ci}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn observed_pr_updates_all_provider_aliases_in_one_work_item() -> Result<()> {
         let mut store = crate::db::Store::open_test_in_memory()?;
         let tx = store
@@ -987,6 +1192,7 @@ mod tests {
             pr_url: "https://GitHub.com:443/team/repo/pull/251".into(),
             state: PullRequestState::Merged,
             head_sha: None,
+            ci_status: None,
         };
         record_pr(&tx, &wt, &branch, "https://github.com/team/repo.git", None)?;
         let item = crate::board::item(&tx, &session, "issue")?.unwrap();
@@ -1010,6 +1216,7 @@ mod tests {
             pr_url: "https://github.com/team/repo/pull/12".into(),
             state: PullRequestState::Open,
             head_sha: None,
+            ci_status: None,
         };
         for (pane, name) in [("pane:rd", "rd"), ("pane:review", "reviewer")] {
             tx.execute(
@@ -1063,6 +1270,7 @@ mod tests {
             pr_url: "https://github.com/Team/Project/pull/42/".into(),
             state: PullRequestState::Open,
             head_sha: None,
+            ci_status: None,
         };
         let item = pr_item(
             &tx,
@@ -1095,6 +1303,7 @@ mod tests {
             pr_url: "https://github.com/team/project/pull/42".into(),
             state: PullRequestState::Open,
             head_sha: None,
+            ci_status: None,
         };
         let matched = || {
             pr_item(

@@ -1,3 +1,4 @@
+import { FindSlot } from "./find-bar";
 import { useEffect, useMemo, useState } from "react";
 import { StepDetail, StepList, WorkItemCard } from "./board-activity";
 import { BoardDraft } from "./board-draft";
@@ -147,6 +148,7 @@ function SessionBoard(props: TaskBoardViewProps & { pruned: boolean }) {
     {detail?.error && <div className="board-error-box" role="alert">{detail.error}
       <button type="button" className="btn btn-xs" onClick={props.onReloadBoard}>Retry</button>
     </div>}
+    <FindSlot area="board" />
     {draft ? <BoardDraft {...props} groups={groups} /> : <div className="board-bottom">
       <div className="board-col" aria-label="Work items">
         <div className="board-col-head"><strong>Work items</strong>

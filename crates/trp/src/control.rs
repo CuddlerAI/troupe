@@ -356,10 +356,20 @@ pub fn info(
 
 fn watch_control_machine(state: Rc<RefCell<State>>) {
     task::spawn_local(async move {
+        let mut next_start = time::Instant::now();
         loop {
-            let status = crate::machine::control_status()
-                .await
-                .unwrap_or(Value::Null);
+            let may_start = time::Instant::now() >= next_start;
+            let status = if may_start {
+                crate::machine::ensure_control_status().await
+            } else {
+                crate::machine::control_status().await
+            };
+            if status.is_ok() {
+                next_start = time::Instant::now();
+            } else if may_start {
+                next_start = time::Instant::now() + Duration::from_secs(60);
+            }
+            let status = status.unwrap_or(Value::Null);
             if let Err(error) = record_control_machine(&state, &status["core"]) {
                 eprintln!("Failed to publish control plane host ID: {error:#}");
             }

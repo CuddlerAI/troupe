@@ -37,6 +37,7 @@ pub(super) fn command(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trp"));
     cmd.env("TROUPE_DATA_DIR", root)
         .env("TROUPE_CONFIG_DIR", root.join("config"))
+        .env_remove("TROUPE_HC_SESSION")
         .env("HC_SOCKET", root.join("no-hc.sock"))
         .arg("control");
     cmd
@@ -61,10 +62,15 @@ pub fn start_command_within(root: &Path, command: &mut Command, limit: Duration)
          or HcSession::command(..) for hc tests, or set .env(\"HC_SOCKET\", ..)"
     );
     let proc = Process::spawn(command).unwrap();
+    wait_for_control(root, limit);
+    proc
+}
+
+pub fn wait_for_control(root: &Path, limit: Duration) {
     let start = Instant::now();
     loop {
         if std::os::unix::net::UnixStream::connect(root.join("control.sock")).is_ok() {
-            return proc;
+            return;
         }
         assert!(start.elapsed() < limit, "control did not listen");
         #[allow(clippy::disallowed_methods)]

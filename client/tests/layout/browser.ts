@@ -10,7 +10,7 @@ export { checkEqualRowCards, checkUiBaseline };
 
 const client = resolve(__dirname, "../../..");
 
-export async function usesColorToken(el: Locator, prop: "color" | "borderTopColor" | "borderBottomColor" | "backgroundColor", token: string) {
+export async function usesColorToken(el: Locator, prop: "color" | "outlineColor" | "borderTopColor" | "borderBottomColor" | "backgroundColor", token: string) {
   return el.evaluate((node, { prop, token }) => {
     const canvas = document.createElement("canvas").getContext("2d")!;
     const rootColor = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
@@ -22,7 +22,7 @@ export async function usesColorToken(el: Locator, prop: "color" | "borderTopColo
   }, { prop, token });
 }
 
-export async function measureContrast(locator: Locator, pseudo?: "::before") {
+export async function measureContrast(locator: Locator, pseudo?: "::before" | "::placeholder" | "::highlight(find-match)" | "::highlight(find-current)" | "terminal-match" | "terminal-current") {
   return locator.evaluate((el, pseudo) => {
     const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
     const paint = (color: string, alpha = 1) => {
@@ -45,17 +45,21 @@ export async function measureContrast(locator: Locator, pseudo?: "::before") {
     }
     ctx.clearRect(0, 0, 1, 1);
     for (const layer of layers.reverse()) paint(layer.backgroundColor);
+    const terminal = pseudo === "terminal-match" || pseudo === "terminal-current";
+    const style = getComputedStyle(el, terminal ? undefined : pseudo);
+    if (pseudo?.startsWith("::highlight")) paint(style.backgroundColor);
+    if (terminal) paint(style.getPropertyValue(pseudo === "terminal-match" ? "--terminal-find-match" : "--terminal-find-current"));
     const bgPixel = ctx.getImageData(0, 0, 1, 1).data;
-    const style = getComputedStyle(el, pseudo);
     const opacity = Number(style.opacity);
-    paint(style.color, opacity);
+    const color = terminal ? style.getPropertyValue("--terminal-fg") : style.color;
+    paint(color, opacity);
     const fgPixel = ctx.getImageData(0, 0, 1, 1).data;
     const fg = luminance(fgPixel);
     const bg = luminance(bgPixel);
     return {
       ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
       opacity,
-      color: style.color,
+      color,
       bg: `rgb(${bgPixel.slice(0, 3).join(", ")})`,
     };
   }, pseudo);

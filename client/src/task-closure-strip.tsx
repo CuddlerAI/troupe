@@ -4,7 +4,7 @@ import { ContextMenu, type ContextMenuItem } from "./context-menu";
 import type { BoardLink, BoardSummary, Session } from "./generated/contract";
 import { Icon } from "./icons";
 import { paneActivityKind } from "./pane-activity";
-import { deliveryPrLabel, isDraftTask, isPaneRunning, taskProgressKind } from "./sidebar-progress";
+import { deliveryPrLabel, deliveryPrPriority, isDraftTask, isPaneRunning, taskProgressKind } from "./sidebar-progress";
 import type { BoardLinkTarget, BoardRoleTarget } from "./task-board-view";
 import type { sessionRolesAndPanes } from "./workspace-sidebar";
 
@@ -27,16 +27,18 @@ export function projectClosure(session: Session, { worktree, activePanes, roleMa
     const name = roleMap.get(pane.role.roleId)?.config.name ?? pane.role.roleId;
     return [{ paneId: pane.id, name, instance: pane.name, blocked }];
   }).sort((a, b) => Number(b.blocked) - Number(a.blocked));
-  const priority = { open: 0, merged: 1, closed: 2 };
-  const prs = (worktree?.deliveryBranches ?? []).map(({ prUrl, state }) => {
+  const branches = [...(worktree?.deliveryBranches ?? [])].sort((a, b) => deliveryPrPriority(a) - deliveryPrPriority(b));
+  const prs = branches.map(({ prUrl, state, ciStatus }) => {
     const url = safeBrowserUrl(prUrl);
     const host = url && new URL(url).hostname;
     const number = deliveryPrLabel(url ?? prUrl);
-    const label = (number === "PR" ? number : "PR " + number) + " " + state;
+    const ci = state === "open" ? ciStatus ?? undefined : undefined;
+    const detail = ci ? " · CI " + ci : " " + state;
+    const label = (number === "PR" ? number : "PR " + number) + detail;
     const provider = host === "github.com" ? "github" : host === "gitlab.com" ? "gitlab" : "";
     const link: BoardLink = { url: url ?? prUrl, label, kind: "pr", externalId: number, provider };
-    return { number, state, link };
-  }).sort((a, b) => priority[a.state] - priority[b.state]);
+    return { number, state, ciStatus: ci, detail, link };
+  });
   const noMerged = state === "idle" && prs.length > 0 && prs.every(pr => pr.state === "closed");
   const managerBlocked = session.managerState.kind === "known" && session.managerState.activity.kind === "blocked";
   return { state, roles, prs, noMerged, managerBlocked };
@@ -94,7 +96,8 @@ export function TaskClosureStrip({ disabled, session, info, summary, viewShortcu
     onSelect: () => onOpenRole({ kind: "instance", paneId }),
   }));
   const details: ContextMenuItem[] = [...links, ...panes];
-  if (!roles.length && !onBackToChat && onOpenBoard) details.push({ id: "running", label: "0 running", onSelect: onOpenBoard });
+  const showZeroRunning = !roles.length && !prs.some(pr => pr.ciStatus === "running");
+  if (showZeroRunning && !onBackToChat && onOpenBoard) details.push({ id: "running", label: "0 running", onSelect: onOpenBoard });
   const blockedRole = state === "blocked" && roles[0]?.blocked ? roles[0] : undefined;
   const reply = state === "blocked" && managerBlocked && onReply;
 
@@ -115,10 +118,10 @@ export function TaskClosureStrip({ disabled, session, info, summary, viewShortcu
       {children}
     </> : <>
       <div className="closure-facts">
-        {prs.slice(0, 2).map(({ link, number, state }, index) =>
-          <button key={link.url} type="button" className="closure-fact closure-pr" data-state={state}
+        {prs.slice(0, 2).map(({ link, number, state, ciStatus, detail }, index) =>
+          <button key={link.url} type="button" className="closure-fact closure-pr" data-state={state} data-ci={ciStatus}
             onClick={links[index].onSelect} title={link.label} aria-label={link.label}>
-            <span>{number !== "PR" && <span className="closure-extra">PR </span>}{number}<span className="closure-detail"> {state}</span></span>
+            <span>{number !== "PR" && <span className="closure-extra">PR </span>}{number}<span className="closure-detail">{detail}</span></span>
           </button>)}
         {links.length > 2 && <MoreFacts key={"prs-" + layout} items={links.slice(2)} group="PR" />}
         {roles.slice(0, 2).map(({ name, paneId, blocked }, index) =>
@@ -127,7 +130,7 @@ export function TaskClosureStrip({ disabled, session, info, summary, viewShortcu
             <span>{name}<span className="closure-detail">{blocked ? " · blocked" : " · working"}</span></span>
           </button>)}
         {panes.length > 2 && <MoreFacts key={"roles-" + layout} items={panes.slice(2)} group="Role" />}
-        {!roles.length && (onBackToChat
+        {showZeroRunning && (onBackToChat
           ? <span className="closure-fact">0 running</span>
           : onOpenBoard && <button type="button" className="closure-fact" onClick={onOpenBoard}>0 running</button>)}
       </div>

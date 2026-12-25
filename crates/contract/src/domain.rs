@@ -775,7 +775,7 @@ pub enum Layout {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum PullRequestState {
     Open,
@@ -783,13 +783,23 @@ pub enum PullRequestState {
     Closed,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CiStatus {
+    Running,
+    Failed,
+    Passed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryBranch {
     pub branch: String,
     pub pr_url: String,
     pub state: PullRequestState,
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_status: Option<CiStatus>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1132,6 +1142,89 @@ pub enum ArchiveOutcome {
     Merged,
     ConclusionsOnly,
     Abandoned,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchiveVerification {
+    Verified,
+    Unverified,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewVerdictKind {
+    Approved,
+    ChangesRequested,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryPrState {
+    Open,
+    Merged,
+    Closed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliveryPrRef {
+    pub repository: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliveryPr {
+    pub repository: String,
+    pub number: u64,
+    pub pr_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    pub state: DeliveryPrState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_status: Option<CiStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<DeliveryPrRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArchivedReviewVerdict {
+    pub dispatch_id: DispatchId,
+    pub pane_id: PaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head_sha: Option<String>,
+    pub verdict: ReviewVerdictKind,
+    pub recorded_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -1174,6 +1267,14 @@ pub struct ArchiveRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_summary: Option<crate::board::BoardArchiveSummary>,
     pub outcome: ArchiveOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_verification: Option<ArchiveVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_prs: Option<Vec<DeliveryPr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<Vec<ArchivedReviewVerdict>>,
     pub files: Vec<ArchiveFile>,
     pub prs: Vec<DeliveryBranch>,
     pub leftovers: Vec<Leftover>,
@@ -1186,6 +1287,27 @@ pub struct ArchiveRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_ci_round_trips_and_legacy_archive_prs_stay_unchanged() {
+        use serde_json::{from_value, json};
+
+        let mut pr = json!({
+            "branch":"rd/topic", "prUrl":"https://github.com/team/repo/pull/1",
+            "state":"open", "headSha":null
+        });
+        let archive: ArchiveRecord = from_value(json!({
+            "sessionId":"session:1", "outcome":"merged", "prs":[pr],
+            "files":[], "leftovers":[], "pending":[], "screens":[], "summary":[]
+        }))
+        .unwrap();
+        assert_eq!(json!(archive.prs[0]), pr);
+        for status in ["running", "failed", "passed"] {
+            pr["ciStatus"] = json!(status);
+            let branch: DeliveryBranch = from_value(pr.clone()).unwrap();
+            assert_eq!(json!(branch), pr);
+        }
+    }
 
     fn profile(cli: Cli, flags: &[&str]) -> CliProfileConfig {
         CliProfileConfig {

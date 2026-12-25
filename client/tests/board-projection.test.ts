@@ -208,3 +208,50 @@ test("a startup reference establishes Pane identity before its first activity is
   assert.equal(projectBoard(input).roles.find(role => role.paneId === "pane:expert1")?.state, "unknown");
   assert.equal(projectBoard({ ...input, selectedRev: "2" }).roles.find(role => role.paneId === "pane:expert1")?.state, "working");
 });
+
+test("receiving review reports leaves a PR blocked or awaiting merge, even when the first PR reference arrives with the verdict", () => {
+  const [dispatch] = researchWorkflow();
+  const pr = { kind: "pr", available: true, value: "Example/App#42", label: "Pull request", source: "GitHub" } as const;
+  const events: BoardEvent[] = [
+    dispatch,
+    { ...dispatch, rev: "2", kind: "reportAccepted" },
+    { ...dispatch, rev: "3", kind: "reviewChangesRequested", inputs: [pr] },
+    { ...dispatch, rev: "4", kind: "reportAccepted" },
+    { ...dispatch, rev: "5", kind: "reviewApproved", inputs: [pr] },
+    { ...dispatch, rev: "6", kind: "prUpdated", dispatchId: null, detail: "merged", outputs: [{ ...pr, value: developmentPr }] },
+  ];
+  const state = (rev: string) => projectBoard(projectionInput(events, rev)).groups;
+  assert.equal(state("2")[0].state, "inProgress");
+  assert.equal(state("3")[0].kind, "pr");
+  assert.equal(state("3")[0].state, "blocked");
+  assert.equal(state("4")[0].state, "blocked");
+  assert.equal(state("5")[0].state, "inProgress");
+  assert.deepEqual(state("6").map(group => [group.state, group.events.length]), [["done", 6]]);
+  assert.equal(foldBoardPage(undefined, events, "2").openSignals.size, 0);
+  assert.equal(foldBoardPage(undefined, events, "3").actorStates.get(dispatch.to!), "blocked");
+  assert.equal(foldBoardPage(undefined, events, "5").actorStates.get(dispatch.to!), "done");
+  const unrelated = { ...pr, value: "example/app#409" };
+  const reported: BoardEvent = { ...dispatch, rev: "1", kind: "reported", outputs: [unrelated] };
+  const groups = projectBoard(projectionInput([reported, ...events.slice(1)], "3")).groups;
+  assert.equal(groups[0].title, pr.value);
+  const legacy: BoardEvent = { ...dispatch, rev: "2", kind: "reviewAccepted" };
+  assert.equal(projectBoard(projectionInput([{ ...dispatch, inputs: [pr] }, legacy], null)).groups[0].state, "inProgress");
+  assert.equal(projectBoard(projectionInput([dispatch, legacy], null)).groups[0].state, "done");
+});
+
+test("an archived board prefers verified delivery PRs over stale Worktree snapshots without leaking future merges into replay", () => {
+  const [dispatch] = researchWorkflow();
+  const source = projectionInput([{ ...dispatch, inputs: [{ kind: "pr", label: "Pull request", value: "example/app#42", source: "review", available: true }] }], null);
+  source.worktree.deliveryBranches = [{ branch: "old", state: "open", prUrl: developmentPr }];
+  const board = { ...source, session: { ...source.session, phase: "archived" as const }, archive: {
+    sessionId: dispatch.sessionId, outcome: "merged" as const, files: [], pending: [], prs: [], leftovers: [], screens: [], summary: [],
+    deliveryPrs: [{ repository: "example/app", number: 42, prUrl: developmentPr, state: "merged" as const }],
+  } };
+  assert.equal(projectBoard(board).groups[0].state, "done");
+  assert.equal(projectBoard({ ...board, selectedRev: "1" }).groups[0].state, "inProgress");
+  for (const state of ["closed", "unknown"] as const) {
+    const archive = { ...board.archive, deliveryPrs: [{ ...board.archive.deliveryPrs[0], state }] };
+    assert.equal(projectBoard({ ...board, archive }).groups[0].state, state);
+    assert.equal(projectBoard({ ...board, archive, selectedRev: "1" }).groups[0].state, "inProgress");
+  }
+});

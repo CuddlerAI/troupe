@@ -51,6 +51,7 @@ import { normalizeQueuedMessages } from "./composer-queue-data";
 import { ConversationDropArea, ConversationInput, type ManagerStatus, type UnsentMessage } from "./conversation-input";
 import { localConversationSuggestions } from "./conversation-suggestion-data";
 import { useEscapeHandler } from "./escape-stack";
+import { FindContext, FindSlot, useWorkspaceFind } from "./find-bar";
 import { notifyResolvePathFailure, type ExplorerNavigationTarget } from "./explorer-store";
 import type { ParsedFileLink } from "./file-link";
 import { renderImportLinkNotice } from "./import-links";
@@ -80,7 +81,7 @@ import { hasCommandModifier, isMacPlatform, isViewShortcut, shortcutLabels, work
 import { ModalDialog } from "./modal-dialog";
 import { useToastStack, type Notify } from "./toast-stack";
 import { activityLabel } from "./pane-activity";
-import { isPaneRunning, isReadyToArchive } from "./sidebar-progress";
+import { hasOpenPrCiRunning, isPaneRunning, isReadyToArchive } from "./sidebar-progress";
 import {
   clampRightSplitWidth,
   clampSidebarWidth,
@@ -357,12 +358,12 @@ function resolveBrowserQuickTarget(session: Session, lastBrowserSplit?: BrowserS
       linkKind: first.kind,
     };
   }
-  const firstPr = worktree?.deliveryBranches[0] ?? archive?.prs[0];
+  const firstPr = (archive?.deliveryPrs ?? archive?.prs ?? worktree?.deliveryBranches)?.[0];
   if (firstPr) {
     return {
       kind: "browser",
       url: firstPr.prUrl,
-      title: firstPr.branch,
+      title: firstPr.branch ?? firstPr.prUrl,
       linkKind: "pr",
     };
   }
@@ -706,6 +707,10 @@ function SessionDetail({
     return performance.now() < scrollInputUntil.current && view.scrollTop !== lastScroll.current.top;
   }
 
+  function findingConversation(view: HTMLElement) {
+    return view.previousElementSibling?.querySelector("[data-find-bar]");
+  }
+
   useLayoutEffect(() => {
     const view = scroll.current;
     if (!view || !chatVisible) {
@@ -713,7 +718,7 @@ function SessionDetail({
       setLeftAt(null);
       return;
     }
-    if (editingId || userScrollPending(view)) return;
+    if (editingId || userScrollPending(view) || findingConversation(view)) return;
     syncScroll(view, atEnd.current ? view.scrollHeight : lastScroll.current.top);
     if (!atEnd.current) setLeftAt(previous => previous ?? { message: lastMessage });
   }, [entries, replying, chatVisible, recovery, lastMessage, editingId]);
@@ -723,7 +728,7 @@ function SessionDetail({
     const content = view?.firstElementChild;
     if (!view || !content || !chatVisible || !window.ResizeObserver) return;
     const observer = new window.ResizeObserver(() => {
-      if (editingId || userScrollPending(view)) return;
+      if (editingId || userScrollPending(view) || findingConversation(view)) return;
       if (!atEnd.current && view.scrollHeight - view.clientHeight - view.scrollTop <= 64) {
         atEnd.current = true;
         setLeftAt(null);
@@ -746,7 +751,7 @@ function SessionDetail({
     if (!chatVisible) return;
     const resized = view.scrollHeight !== lastScroll.current.height || view.clientHeight !== lastScroll.current.viewport;
     const nearEnd = view.scrollHeight - view.clientHeight - view.scrollTop <= 64;
-    const followResize = !editingId && !nearEnd && atEnd.current && resized && performance.now() >= scrollInputUntil.current;
+    const followResize = !findingConversation(view) && !editingId && !nearEnd && atEnd.current && resized && performance.now() >= scrollInputUntil.current;
     atEnd.current = nearEnd || followResize;
     syncScroll(view, followResize ? view.scrollHeight : undefined);
     if (atEnd.current) setLeftAt(null);
@@ -891,6 +896,7 @@ function SessionDetail({
         : progress?.status === "blocked" ? <span className="badge badge-amber">Archive paused</span>
         : progress?.status === "running" ? <span className="badge badge-blue">{session.phase === "abandoning" ? "Abandoning" : "Archiving"}</span>
         : readyToArchive ? <span className="badge badge-green">Delivered</span>
+        : workingCount === 0 && hasOpenPrCiRunning(worktree) ? <span className="badge badge-blue">CI running</span>
         : info.activePanes.length > 0 ? <span className="badge badge-blue">{workingCount}/{info.activePanes.length} running</span>
         : <span className="badge">{info.hasTeam ? phaseLabels[session.phase] : "Manager only"}</span>)}
 
@@ -967,6 +973,7 @@ function SessionDetail({
           </div>}
           {archive && <ArchiveSummaryBar session={session} record={archive} archiveSplitOpen={archiveSplitOpen} onToggle={toggleArchive} />}
 
+          {!terminal && <FindSlot area="conversation" />}
           <section className={terminal ? "conversation-scroll showing-terminal" : "conversation-scroll"} aria-label="Manager conversation" ref={scroll}
             onScroll={event => onConversationScroll(event.currentTarget)}
             onWheel={event => { if (!event.ctrlKey && event.deltaY !== 0) markScrollInput(event); }}
@@ -1471,6 +1478,7 @@ export function SessionWorkspace({
     setSettings(null);
   });
 
+  const find = useWorkspaceFind(mac, JSON.stringify([connected, mode, settingsTab, homeProject?.id, activeSession?.id, activeView]));
   const browser = typeof window === "undefined" ? undefined : window.troupe?.browser;
   const runWorkspaceShortcut = useRef<(action: BrowserShortcut | "left") => boolean>(null);
   runWorkspaceShortcut.current = action => {
@@ -1756,9 +1764,10 @@ export function SessionWorkspace({
     "--sidebar-width": `${effectiveSidebarWidth}px`,
   } as CSSProperties;
 
-  return <OverlayGuardContext.Provider value={overlayGuard}>
+  return <FindContext.Provider value={find}><OverlayGuardContext.Provider value={overlayGuard}>
     {connectionScreen}
     <div
+      ref={find.bind}
       className={`shell${hasTrafficLights ? " has-traffic-lights" : ""}${sidebarCollapsed ? " sidebar-collapsed" : ""}`}
       style={connected ? shellStyle : { ...shellStyle, display: "none" }}
       inert={!connected}
@@ -1958,6 +1967,7 @@ export function SessionWorkspace({
           "toggle-left": toggleSidebar,
           "toggle-right": mode === "session" && activeSession ? toggleRightSidebar : undefined,
           shortcuts: () => setWorkspaceDialog("shortcuts"),
+          find: activeSession || settings || homeProject ? () => queueMicrotask(() => find.open()) : undefined,
         }}
       />}
       {connected && workspaceDialog === "shortcuts" && <ShortcutsModal mac={mac} onClose={() => setWorkspaceDialog(null)} />}
@@ -2014,7 +2024,7 @@ export function SessionWorkspace({
         onCancel={() => setCreatingForManagerId(null)}
       />}
 
-      {connected && editingProject && <EditProjectModal key={editingProject.id} client={client} project={editingProject} repoEdit={treeEditor.repoEdit}
+      {connected && editingProject && <EditProjectModal key={"settings:" + editingProject.id} client={client} project={editingProject} repoEdit={treeEditor.repoEdit}
         snapshot={snapshot} roleDefaultModels={roleDefaultModels} onNotify={notify}
         onProjectAction={onProjectAction} projectBusy={projectBusy}
         desktopFiles={desktop?.files} onClose={() => setTreeEditor(null)} />}
@@ -2024,5 +2034,5 @@ export function SessionWorkspace({
 
     </div>
     {toastStack}
-  </OverlayGuardContext.Provider>;
+  </OverlayGuardContext.Provider></FindContext.Provider>;
 }

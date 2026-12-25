@@ -1,3 +1,4 @@
+use super::delivery::ledger;
 use super::*;
 use crate::prepare::Plan;
 use rusqlite::OptionalExtension;
@@ -321,6 +322,14 @@ fn branched_in(db: &rusqlite::Connection, plan: &Plan, wt: &WorktreeId) -> Resul
         let row = row?;
         if !names.contains(&row) {
             names.push(row);
+        }
+    }
+    for branch in ledger::branches(db, wt)? {
+        if branch != plan.integration
+            && !names.contains(&branch)
+            && !crate::prepare::invalid_branch_name(&branch)
+        {
+            names.push(branch);
         }
     }
     Ok(names)
@@ -659,9 +668,12 @@ where
                     [&id.0],
                 )
                 .map_err(anyhow::Error::from)?;
+                tx.execute("UPDATE worktree_delivery_prs SET state='closed',ci_status=NULL,merged_at=NULL,verified_at=NULL,updated_at=?
+                    WHERE worktree=? AND state='open'",params![crate::board::timestamp(&tx)?,id.0])?;
                 for pr in &mut job.wt.delivery_branches {
                     if matches!(pr.state, PullRequestState::Open) {
                         pr.state = PullRequestState::Closed;
+                        pr.ci_status = None;
                     }
                 }
             }
@@ -1049,9 +1061,14 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
     let mut pulls: HashMap<String, &str> =
         branches.iter().map(|b| (b.clone(), "unknown")).collect();
     let mut heads: HashMap<String, String> = HashMap::new();
-    if !branches.is_empty() && hosting_ready(&state.borrow(), &job.project) {
+    let hosting = &job.project.config.hosting_url;
+    let numbers = ledger::unresolved(&state.borrow().store.db, id, hosting)?;
+    let mut verified = job.plan.plain_directory;
+    if (!branches.is_empty() || !numbers.is_empty() || !abandoning && !job.plan.plain_directory)
+        && hosting_ready(&state.borrow(), &job.project)
+    {
         let manager_machine = job.manager_machine(state)?;
-        let probe = super::delivery::probe_pull_requests(
+        let mut probe = super::delivery::probe_pull_requests(
             state,
             &job.project,
             Some(&manager_machine),
@@ -1069,7 +1086,14 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
         if !probe["pullRequests"].is_object() {
             return stop("Cannot read delivery PR status for some branches. Retry archival later.");
         }
-        let mut found = Vec::new();
+        verified = delivery::verify_missing(
+            state,
+            &job.project,
+            Some(&manager_machine),
+            &mut probe,
+            numbers,
+        )
+        .await;
         for branch in &branches {
             match probe["pullRequests"].get(branch) {
                 Some(row) => {
@@ -1086,7 +1110,6 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
                             PullRequestState::Open => "open",
                         },
                     );
-                    found.push(row);
                 }
                 None => {
                     pulls.insert(branch.clone(), "none");
@@ -1101,21 +1124,33 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(anyhow::Error::from)?;
             let mut wt: Worktree = store::get(&tx, "worktree", &id.0)?;
-            super::delivery::update_branches(&tx, &mut wt, found, &job.project.config.hosting_url)?;
+            let found = ledger::record(&tx, &wt, hosting, &branches, &probe, &Default::default())?;
+            super::delivery::update_branches(&tx, &mut wt, found, hosting)?;
             tx.commit().map_err(anyhow::Error::from)?;
             publish(&s)?;
         }
-        let open: Vec<String> = load(state, id)?
-            .wt
-            .delivery_branches
-            .iter()
-            .filter(|b| matches!(b.state, PullRequestState::Open))
-            .map(|b| b.pr_url.clone())
-            .collect();
-        if !open.is_empty() {
-            return stop(format!("Delivery PRs still open: {}", open.join(", ")));
-        }
     }
+    let entries = ledger::frozen(&state.borrow().store.db, id)?;
+    let open: Vec<_> = entries
+        .iter()
+        .filter(|pr| pr.state == DeliveryPrState::Open)
+        .map(|pr| pr.pr_url.as_str())
+        .chain(
+            load(state, id)?
+                .wt
+                .delivery_branches
+                .iter()
+                .filter(|pr| matches!(pr.state, PullRequestState::Open))
+                .map(|pr| pr.pr_url.as_str()),
+        )
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !open.is_empty() {
+        return stop(format!("Delivery PRs still open: {}", open.join(", ")));
+    }
+    amend_draft(state, id, "hostingVerified", json!(verified))?;
     let recovered = if abandoning {
         HashMap::new()
     } else {
@@ -2442,12 +2477,25 @@ async fn finalize(state: &Shared, id: &WorktreeId) -> Step {
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_owned)),
     );
-    let merged = job
-        .wt
-        .delivery_branches
+    let delivery_prs = ledger::frozen(&state.borrow().store.db, id)?;
+    let merged = delivery_prs
         .iter()
-        .any(|b| matches!(b.state, PullRequestState::Merged));
+        .any(|pr| pr.state == DeliveryPrState::Merged && pr.verified_at.is_some());
+    let verified = (job.plan.plain_directory || draft["hostingVerified"] == true)
+        && delivery_prs
+            .iter()
+            .all(|pr| pr.state != DeliveryPrState::Unknown && pr.verified_at.is_some());
     let mut record = ArchiveRecord {
+        outcome_verification: Some(if verified {
+            ArchiveVerification::Verified
+        } else {
+            ArchiveVerification::Unverified
+        }),
+        integration_branch: (!job.plan.integration.is_empty())
+            .then(|| job.plan.integration.clone()),
+        prs: delivery_prs.iter().filter_map(ledger::legacy).collect(),
+        delivery_prs: Some(delivery_prs),
+        reviews: None,
         session_id: job.session.id.clone(),
         archived_at: None,
         board_summary: None,
@@ -2455,12 +2503,12 @@ async fn finalize(state: &Shared, id: &WorktreeId) -> Step {
             ArchiveOutcome::Abandoned
         } else if merged {
             ArchiveOutcome::Merged
-        } else {
+        } else if verified {
             ArchiveOutcome::ConclusionsOnly
+        } else {
+            ArchiveOutcome::Unknown
         },
         files: serde_json::from_value(draft.get("files").cloned().unwrap_or(json!([])))
-            .map_err(anyhow::Error::from)?,
-        prs: serde_json::from_value(json!(job.wt.delivery_branches))
             .map_err(anyhow::Error::from)?,
         leftovers: serde_json::from_value(draft.get("leftovers").cloned().unwrap_or(json!([])))
             .map_err(anyhow::Error::from)?,
@@ -2519,6 +2567,12 @@ async fn finalize(state: &Shared, id: &WorktreeId) -> Step {
             Ok(fact)
         })?;
     }
+    tx.execute(
+        "DELETE FROM worktree_observed_branches WHERE worktree=?",
+        [&id.0],
+    )
+    .map_err(anyhow::Error::from)?;
+    record.reviews = Some(dispatch::verdict::frozen(&tx, &record.session_id)?);
     append_archived(&tx, &record.session_id, &record.outcome)?;
     let frozen = freeze_board(&tx, &record.session_id, role_states)?;
     record.archived_at = Some(frozen.archived_at.clone());
@@ -2555,6 +2609,10 @@ pub(super) fn forget(
     session: &SessionId,
     worktree: Option<&WorktreeId>,
 ) -> Result<()> {
+    tx.execute(
+        "DELETE FROM dispatch_reviews WHERE session_id=?",
+        [&session.0],
+    )?;
     tx.execute("DELETE FROM board_events WHERE session_id=?", [&session.0])?;
     tx.execute("DELETE FROM board_items WHERE session_id=?", [&session.0])?;
     tx.execute(
@@ -2595,7 +2653,13 @@ pub(super) fn forget(
         tx.execute("DELETE FROM offline_takeovers WHERE owner=?", [&pane.id.0])?;
         store::delete(tx, "pane", &pane.id.0)?;
     }
-    for table in ["worktree_deliveries", "worktree_skills", "delivery_rework"] {
+    for table in [
+        "worktree_deliveries",
+        "worktree_skills",
+        "delivery_rework",
+        "worktree_observed_branches",
+        "worktree_delivery_prs",
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE worktree=?"), [&id.0])?;
     }
     tx.execute("DELETE FROM archive_jobs WHERE worktree=?1 AND NOT EXISTS(SELECT 1 FROM archive_debts WHERE worktree=?1)",[&id.0])?;
@@ -2805,7 +2869,7 @@ pub(super) fn freeze_board(
         "SELECT json_object('rev',CAST(rev AS TEXT),'kind',kind,
                 'title',json_extract(summary_after_json,'$.latestTitle'),'recordedAt',recorded_at)
          FROM board_events WHERE session_id=? AND kind IN
-            ('worktreeStarted','handoffCompleted','reviewAccepted','reworkRequested',
+            ('worktreeStarted','handoffCompleted','reviewAccepted','reportAccepted','reviewApproved','reviewChangesRequested','reworkRequested',
              'prUpdated','delivered','archived','abandoned') ORDER BY rev",
     )?;
     let key_milestones = stmt
@@ -2866,6 +2930,10 @@ pub(super) fn save_draft_record(tx: &rusqlite::Transaction, session: &SessionId)
     save_record(
         tx,
         ArchiveRecord {
+            outcome_verification: Some(ArchiveVerification::Verified),
+            integration_branch: None,
+            delivery_prs: Some(vec![]),
+            reviews: Some(vec![]),
             session_id: session.clone(),
             archived_at: Some(frozen.archived_at.clone()),
             board_summary: Some(frozen),
@@ -2960,6 +3028,10 @@ mod tests {
             save_record(
                 &tx,
                 ArchiveRecord {
+                    outcome_verification: None,
+                    integration_branch: None,
+                    delivery_prs: None,
+                    reviews: None,
                     session_id: archived.clone(),
                     archived_at: None,
                     board_summary: Some(frozen),

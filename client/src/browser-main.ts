@@ -1,7 +1,7 @@
 import type { BrowserWindow, Session, WebContents, WebContentsView, WebPreferences } from "electron";
 import { randomUUID } from "node:crypto";
 import { browserOpenOptions, type BrowserBounds, type BrowserOpenOptions, type BrowserSnapshot, type BrowserTabState } from "./browser-api";
-import { isViewShortcut, workspaceDialogShortcut } from "./shortcut-keys";
+import { findShortcut, isViewShortcut, workspaceDialogShortcut } from "./shortcut-keys";
 import { rightSidebarShortcut } from "./right-sidebar-tabs";
 import type { OpenResult } from "./browser-preference-api";
 import { safeBrowserUrl } from "./browser-url";
@@ -13,6 +13,8 @@ type Desktop = Pick<typeof import("electron"), "app" | "WebContentsView" | "sess
 interface Tab {
   state: BrowserTabState;
   loadedUrl?: string;
+  findOpen?: boolean;
+  findRequest?: number;
   view?: WebContentsView;
   popups: Set<BrowserWindow>;
   pendingPopups: Set<symbol>;
@@ -159,7 +161,14 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
     securePartition(storage);
     return storage;
   }
+  function stopFind(tab: Tab) {
+    tab.findOpen = false;
+    if (tab.findRequest === undefined) return;
+    tab.findRequest = undefined;
+    liveView(tab)?.webContents.stopFindInPage("clearSelection");
+  }
   function releaseView(tab: Tab) {
+    stopFind(tab);
     const view = tab.view;
     const wc = liveView(tab)?.webContents;
     tab.view = undefined;
@@ -200,6 +209,7 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
     if (!live()) return;
     for (const tab of pool.tabs.values()) {
       const active = visibleTab(pool, tab);
+      if (!active) stopFind(tab);
       const view = liveView(tab);
       if (view && view.getVisible() !== active) {
         const returnFocus = !active && view.webContents.isFocused() && window.isVisible();
@@ -258,8 +268,26 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
       update({ url, externalUrl: url, sourceUrl, status: "ready", reason: undefined, isLoading });
     }
     guardNavigation(wc);
+    wc.on("found-in-page", (_event, result) => {
+      if (!attached() || !visibleTab(pool, tab) || tab.findRequest !== result.requestId) return;
+      const { requestId, activeMatchOrdinal, matches, finalUpdate } = result;
+      main.send("browser:findResult", { scope: pool.scope, tabId: state.tabId, requestId, activeMatchOrdinal, matches, finalUpdate });
+    });
     wc.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown" || input.isComposing || !attached() || !visibleTab(pool, tab)) return;
+      if (input.key === "Escape" && tab.findOpen && !input.meta && !input.control && !input.alt && !input.shift) {
+        event.preventDefault();
+        main.send("browser:findShortcut", { scope: pool.scope, tabId: state.tabId, action: "close" });
+        return;
+      }
+      const action = findShortcut({ key: input.key, metaKey: input.meta, ctrlKey: input.control,
+        altKey: input.alt, shiftKey: input.shift }, process.platform === "darwin");
+      if (action) {
+        event.preventDefault();
+        main.focus();
+        main.send("browser:findShortcut", { scope: pool.scope, tabId: state.tabId, action });
+        return;
+      }
       if (input.key.toLowerCase() === "l" && (input.meta || input.control) && !input.alt && !input.shift) {
         event.preventDefault();
         main.focus();
@@ -309,7 +337,9 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
       updateVisibility(pool);
     });
     wc.on("did-start-navigation", details => {
-      if (!details.isMainFrame || details.isSameDocument) return;
+      if (!details.isMainFrame || !attached()) return;
+      stopFind(tab);
+      if (details.isSameDocument) return;
       const url = safeBrowserUrl(details.url);
       if (url) update({ url, externalUrl: url, status: "loading", reason: undefined, isLoading: true });
     });
@@ -335,6 +365,7 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
   }
   function navigate(pool: BrowserPool, tab: Tab, url: string, title = "", sourceUrl = url) {
     if (!live()) return;
+    stopFind(tab);
     let view = liveView(tab);
     if (!view) {
       releaseView(tab);
@@ -435,6 +466,28 @@ export function registerBrowser(window: BrowserWindow, getScope: () => string, d
     if (history?.canGoForward()) history.goForward();
   });
   onTab("reload", (_pool, tab) => liveView(tab)?.webContents.reload());
+  onTab("beginFind", (pool, tab) => {
+    if (visibleTab(pool, tab) && liveView(tab)?.getVisible()) tab.findOpen = true;
+  });
+  onTab("focusTab", (pool, tab) => {
+    const view = liveView(tab);
+    if (visibleTab(pool, tab) && view?.getVisible()) view.webContents.focus();
+  });
+  handle("find", (pool, id, text, options) => {
+    const tab = typeof id === "string" && pool.tabs.get(id);
+    if (!tab || !visibleTab(pool, tab)) return;
+    const wc = liveView(tab)?.webContents;
+    if (!wc) return;
+    if (typeof text !== "string" || !text || !options || typeof options !== "object"
+      || !("forward" in options) || typeof options.forward !== "boolean"
+      || !("findNext" in options) || typeof options.findNext !== "boolean"
+      || !("matchCase" in options) || typeof options.matchCase !== "boolean") throw Error("Invalid browser find request");
+    const { forward, findNext, matchCase } = options;
+    tab.findRequest = wc.findInPage(text, { forward, findNext, matchCase });
+    tab.findOpen = true;
+    return tab.findRequest;
+  });
+  onTab("stopFind", (_pool, tab) => stopFind(tab));
   onTab("stop", (_pool, tab) => liveView(tab)?.webContents.stop());
   onTab("toggleDevTools", (_pool, tab) => {
     const wc = liveView(tab)?.webContents;

@@ -521,3 +521,124 @@ test("external closure and deletion exit Project home and New task targets only 
     { projectId: project.id }, { projectId: "project:next" }, { projectId: "project:next" }, { projectId: project.id },
   ]);
 });
+
+test("Project settings refresh the mounted Home branch tag after creating and saving on the same target", async t => {
+  const { control, publish, project, update } = setup();
+  project.config.repositories = [{ machineId: "machine:primary", path: "/one" }];
+  publish({ resource: "project", value: project });
+  update({});
+  const branches = [{ name: "release", location: "local" as const, headSha: "1234abc", committedAt: 1 }];
+  control.handle("project.listBranches", () => ({ hasOrigin: false, defaultBaseRef: "release", branches: [...branches] }));
+  control.handle("project.createBranch", ({ name }) => {
+    branches.push({ ...branches[0], name });
+    return { createdLocally: true, pushed: false };
+  });
+  control.handle("project.update", ({ config }) => {
+    const value = { ...project, config };
+    publish({ resource: "project", value });
+    return value;
+  });
+  const { view } = await openWorkspace(t, control);
+  await act(async () => view.querySelector<HTMLButtonElement>(".tree-project-row")!.click());
+  const tag = view.querySelector(".home-branch-tag")!;
+  assert.equal(tag.textContent, "release");
+  await action(view, "Edit project settings...");
+  const dialog = view.querySelector("dialog.project-settings-modal")!;
+  await press(dialog, "Integration branch");
+  await fill(dialog.querySelector('[aria-label="Search branches"]')!, "release-next");
+  await press(dialog, 'Create branch "release-next"…');
+  await press(dialog, "Create & select");
+  assert.equal(tag.textContent, "release");
+  const homeReads = () => control.requests.filter(req => req.method === "project.listBranches" && !req.params.input.machineId).length;
+  const before = homeReads();
+  const release = control.holdOnce("project.listBranches");
+  await press(dialog, "Save changes");
+  assert.equal(tag.textContent, "release-next");
+  assert.equal(tag.classList.contains("problem"), false);
+  assert.equal(homeReads(), before + 1);
+  await act(async () => release());
+  assert.equal(tag.classList.contains("problem"), false);
+});
+
+test("Project settings use the edited Machine and path, discard stale branches and stage selections until Save changes", async t => {
+  const { control, requests, publish, project, projectId, update } = setup();
+  project.config.repositories = [
+    { machineId: "machine:primary", path: "/one" },
+    { machineId: "machine:secondary", path: "/two" },
+  ];
+  publish({ resource: "project", value: project });
+  update({});
+  control.handle("project.listBranches", ({ repository }) => ({
+    hasOrigin: false, syncedAt: Date.now(), defaultBaseRef: "main",
+    branches: [{ name: repository === "/draft" ? "draft-main" : "main", location: "local", committedAt: 1, headSha: "1234abc" }],
+  }));
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: false }));
+  control.handle("project.update", ({ config }) => ({ ...project, config }));
+  const { view } = await openWorkspace(t, control);
+  await action(view, "Edit project settings...");
+  const dialog = view.querySelector("dialog.project-settings-modal")!;
+  const release = control.holdOnce("project.listBranches");
+  await fill(dialog.querySelector('[name="primaryMachineId"]')!, "machine:secondary");
+  await act(async () => control.until(() => control.requests.some(req =>
+    req.method === "project.listBranches" && req.params.input.machineId === "machine:secondary")));
+  assert.deepEqual(requests("project.listBranches").at(-1), { projectId, machineId: "machine:secondary", repository: "/two" });
+  const before = requests("project.listBranches").length;
+  for (const path of ["/d", "/dr", "/dra", "/draf", "/draft"]) {
+    await fill(dialog.querySelector("#edit-project-path--2")!, path);
+  }
+  assert.equal(requests("project.listBranches").length, before);
+  await press(dialog, "Integration branch");
+  await act(async () => release());
+  assert.deepEqual(requests("project.listBranches").at(-1), { projectId, machineId: "machine:secondary", repository: "/draft" });
+  assert.equal(dialog.querySelector('[role="option"][aria-selected] code')?.textContent, "draft-main");
+  await press(dialog, /^draft-main/);
+  assert.equal(button(dialog, "Integration branch").textContent, "draft-main");
+  assert.deepEqual(requests("project.update"), []);
+  await press(dialog, "Integration branch");
+  assert.equal(button(dialog, "Fetch").disabled, true);
+  await fill(dialog.querySelector('[aria-label="Search branches"]')!, "new-local");
+  await press(dialog, 'Create branch "new-local"…');
+  assert.equal(dialog.querySelector<HTMLInputElement>('.branch-push input')?.disabled, true);
+  assert.match(dialog.textContent!, /No origin configured/);
+  await press(dialog, "Create & select");
+  assert.deepEqual(requests("project.createBranch"), [{
+    projectId, machineId: "machine:secondary", repository: "/draft", name: "new-local", baseRef: "draft-main", push: false,
+  }]);
+  assert.deepEqual(requests("project.update"), []);
+  assert.equal(button(dialog, "Integration branch").textContent, "new-local");
+  await press(dialog, "Save changes");
+  assert.equal(control.requests.find(req => req.method === "project.update")?.params.input.config.integrationBranch, "new-local");
+  assert.deepEqual(requests("project.updateIntegrationBranch"), []);
+});
+
+test("Project settings keep manual entry in the draft and discard a late create reply after Cancel", async t => {
+  const { control, requests, project, publish, update } = setup();
+  project.config.repositories = [{ machineId: "machine:primary", path: "/one" }];
+  publish({ resource: "project", value: project });
+  update({});
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
+  const { view } = await openWorkspace(t, control);
+  await action(view, "Edit project settings...");
+  const dialog = view.querySelector("dialog.project-settings-modal")!;
+  await press(dialog, "Integration branch");
+  await fill(dialog.querySelector('.home-branch-editor input')!, "offline/new");
+  await press(dialog, "Use branch");
+  assert.equal(button(dialog, "Integration branch").textContent, "offline/new");
+  assert.deepEqual(requests("project.update"), []);
+  control.handle("project.listBranches", () => ({
+    hasOrigin: true, syncedAt: 2, defaultBaseRef: "main",
+    branches: [{ name: "main", location: "both", committedAt: 1, headSha: "1234abc" }],
+  }));
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: true }));
+  const release = control.holdOnce("project.createBranch");
+  await press(dialog, "Integration branch");
+  await press(dialog, "Create offline/new and select");
+  await press(dialog, "Create & select");
+  await press(dialog.querySelector(".modal-foot")!, "Cancel");
+  await action(view, "Edit project settings...");
+  await act(async () => release());
+  assert.equal(button(view.querySelector("dialog.project-settings-modal")!, "Integration branch").textContent, "release");
+  assert.deepEqual(requests("project.update"), []);
+  assert.equal(requests("project.createBranch").length, 1);
+  assert.deepEqual(requests("project.delete"), []);
+});

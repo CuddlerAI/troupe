@@ -51,6 +51,25 @@ test("Keep Delivered and Archive during Manager replies, work or switching", asy
   }
 });
 
+test("open PR CI replaces the zero Role count and hides Archive in the Manager terminal", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  const rd = { ...pane("pane:rd", "rd", "primary/rd"), role: { roleId: "role:rd", agent: "rd" },
+    state: { kind: "known", activity: { kind: "done" } } as const };
+  scenario.arrange([rd], { kind: "leaf", paneId: rd.id });
+  const pr = { branch: "rd/fix", state: "open", prUrl: "https://example.org/pull/42" } as const;
+  scenario.update({ phase: "delivered", conversationState: { kind: "terminalFallback", reason: "No transcript" } });
+  scenario.updateWorktree({ deliveryBranches: [{ ...pr, ciStatus: "running" }] });
+  const { view } = await openWorkspace(t, scenario.control);
+  const header = view.querySelector(".session-topbar")!;
+  assert.equal(view.querySelectorAll(".closure-strip").length, 0);
+  assert.equal(header.querySelector(".badge-blue")?.textContent, "CI running");
+  assert.doesNotMatch(header.textContent!, /0\/1 running|Archive|Delivered/);
+  await act(async () => { scenario.updateWorktree({ deliveryBranches: [{ ...pr, ciStatus: "failed" }] }); });
+  assert.equal(header.querySelector(".badge-green")?.textContent, "Delivered");
+  assert.match(header.textContent!, /Archive/);
+});
+
 test("Hide Archive while a Role works or switches and restore it when idle", async t => {
   const scenario = sessionScenario();
   scenario.start();

@@ -1,5 +1,5 @@
 import type { WorkspaceStorage } from "./control-storage";
-import type { BlockedReason, Pane, PaneState, Project, Session, Snapshot, Worktree } from "./generated/contract";
+import type { BlockedReason, CiStatus, DeliveryBranch, Pane, PaneState, Project, Session, Snapshot, Worktree } from "./generated/contract";
 import { blockedReasonLabels } from "./pane-activity";
 import { projectSessions } from "./project-sessions";
 
@@ -16,6 +16,15 @@ function blockedBadgeForReason(reason: BlockedReason): BlockedBadge {
 }
 
 type TaskSession = Pick<Session, "phase" | "managerState" | "conversationState">;
+type TaskWorktree = Pick<Worktree, "archiveProgress" | "deliveryBranches">;
+
+export function hasOpenPrCiRunning(worktree?: Pick<Worktree, "deliveryBranches">) {
+  return worktree?.deliveryBranches.some(pr => pr.state === "open" && pr.ciStatus === "running") ?? false;
+}
+
+export function hasOpenPrCiFailed(worktree?: Pick<Worktree, "deliveryBranches">) {
+  return worktree?.deliveryBranches.some(pr => pr.state === "open" && pr.ciStatus === "failed") ?? false;
+}
 
 function isPaneStateRunning(state: PaneState) {
   return state.kind === "switching" || (state.kind === "known" && state.activity.kind === "working");
@@ -27,10 +36,11 @@ export function isPaneRunning(pane: Pane) {
 
 export function isTaskRunning(
   session: TaskSession,
-  worktree: Pick<Worktree, "archiveProgress"> | undefined,
+  worktree: TaskWorktree | undefined,
   activePanes: readonly Pane[],
 ) {
   if (activePanes.some(isPaneRunning)
+    || hasOpenPrCiRunning(worktree)
     || session.phase === "abandoning"
     || worktree?.archiveProgress.status === "running") return true;
   if (session.phase === "delivered") return false;
@@ -39,7 +49,7 @@ export function isTaskRunning(
 
 export function isReadyToArchive(
   session: TaskSession,
-  worktree: Pick<Worktree, "archiveProgress"> | undefined,
+  worktree: TaskWorktree | undefined,
   activePanes: readonly Pane[],
 ) {
   return session.phase === "delivered" && (!worktree || worktree.archiveProgress.status === "notStarted")
@@ -48,7 +58,7 @@ export function isReadyToArchive(
 
 export function taskProgressKind(
   session: TaskSession,
-  worktree: Pick<Worktree, "activity" | "archiveProgress"> | undefined,
+  worktree: TaskWorktree & Pick<Worktree, "activity"> | undefined,
   activePanes: readonly Pane[],
 ): SidebarTaskStatus {
   if (taskBlockedBadge(session, worktree, activePanes)) return "blocked";
@@ -94,14 +104,21 @@ export function deliveryPrLabel(url: string) {
   return match ? (match[1] === "pull" ? "#" : "!") + match[2] : "PR";
 }
 
+export function deliveryPrPriority(pr: DeliveryBranch) {
+  if (pr.state !== "open") return pr.state === "merged" ? 3 : 4;
+  return pr.ciStatus === "running" ? 0 : pr.ciStatus === "failed" ? 1 : 2;
+}
+
 export function primaryDeliveryPr(worktree?: Pick<Worktree, "deliveryBranches">): {
-  label: string; state: "open" | "merged"; url: string;
+  label: string; state: "open" | "merged"; url: string; ciStatus?: CiStatus;
 } | null {
-  const branches = worktree?.deliveryBranches;
-  const open = branches?.find(branch => branch.state === "open");
-  const pr = open ?? branches?.find(branch => branch.state === "merged");
-  if (!pr) return null;
-  return { label: deliveryPrLabel(pr.prUrl), state: open ? "open" : "merged", url: pr.prUrl };
+  let pr: DeliveryBranch | undefined;
+  for (const branch of worktree?.deliveryBranches ?? []) {
+    if (!pr || deliveryPrPriority(branch) < deliveryPrPriority(pr)) pr = branch;
+  }
+  if (!pr || pr.state === "closed") return null;
+  return { label: deliveryPrLabel(pr.prUrl), state: pr.state, url: pr.prUrl,
+    ...(pr.state === "open" && pr.ciStatus ? { ciStatus: pr.ciStatus } : {}) };
 }
 
 type SidebarProject = Pick<Project, "id" | "closed">;

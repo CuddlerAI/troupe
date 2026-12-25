@@ -73,6 +73,16 @@ test("project lifecycle menus separate close and restrict closed projects to reo
   assert.ok(!choices(closed).includes("Reopen project") && !choices(closed).includes("Remove project..."));
 });
 
+test("open PR CI hides Archive task in the tree menu until checks finish", () => {
+  const { session, worktree, choices } = fixture();
+  session.phase = "delivered";
+  const target = { kind: "session" as const, session, worktree };
+  worktree.deliveryBranches = [{ branch: "rd/fix", prUrl: "https://example.org/pull/42", state: "open", ciStatus: "running" }];
+  assert.ok(!choices(target).includes("Archive task"));
+  worktree.deliveryBranches[0].ciStatus = "failed";
+  assert.ok(choices(target).includes("Archive task"));
+});
+
 test("Archive task stays available during Manager activity but hides for Role work and archiving", () => {
   const { session, worktree, instance, actions } = fixture();
   session.phase = "delivered";

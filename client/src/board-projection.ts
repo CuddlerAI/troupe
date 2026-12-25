@@ -1,6 +1,6 @@
 import { compareBoardItems, parseBoardRev, type BoardSessionDetail } from "./board-sync";
 import type {
-  ArchiveRecord, BoardArchiveSummary, BoardEvent, BoardItem, BoardLink, DeliveryBranch, PaneState,
+  ArchiveRecord, BoardArchiveSummary, BoardEvent, BoardItem, BoardLink, DeliveryBranch, DeliveryPr, PaneState,
   Session, Snapshot, Team, Worktree,
 } from "./generated/contract";
 import type { PcbRole } from "./pcb-layout";
@@ -9,7 +9,7 @@ export interface BoardGroup {
   id: string;
   title: string;
   kind: "item" | "dispatch" | "pr" | "ambiguous";
-  state: BoardItem["state"] | null;
+  state: BoardItem["state"] | "closed" | "unknown" | null;
   links: BoardLink[];
   description?: string;
   events: BoardEvent[];
@@ -51,7 +51,8 @@ export function foldBoardPage(previous: BoardHistory | undefined, page: readonly
     }
     const actor = event.kind === "reported" ? event.from : event.to ?? event.from;
     if (event.kind === "dispatched" && event.dispatchId) history.openSignals.set(event.dispatchId, event);
-    if (event.dispatchId && (event.kind === "reported" || event.kind === "reviewAccepted" || event.kind === "reworkRequested")) {
+    if (event.dispatchId && (event.kind === "reported" || event.kind === "reviewAccepted" || event.kind === "reportAccepted"
+      || event.kind === "reviewApproved" || event.kind === "reviewChangesRequested" || event.kind === "reworkRequested")) {
       history.openSignals.delete(event.dispatchId);
     }
     if (actor && event.binding?.kind !== "ambiguous") updateReplayActor(history, actor, event.kind);
@@ -82,7 +83,12 @@ function updateReplayActor(history: BoardHistory, actor: string, kind: BoardEven
       if (previous === "switching") history.actorStates.set(actor, history.beforeHandoff.get(actor) ?? "unknown");
       history.beforeHandoff.delete(actor);
       break;
+    case "reviewChangesRequested":
+    case "reviewApproved":
+      if (previous !== "switching") history.actorStates.set(actor, hasAssignment() ? "working" : kind === "reviewApproved" ? "done" : "blocked");
+      break;
     case "reported":
+    case "reportAccepted":
     case "reviewAccepted":
       if (previous !== "blocked" && previous !== "switching") history.actorStates.set(actor, hasAssignment() ? "working" : "done");
       break;
@@ -151,7 +157,7 @@ function prKey(value: string) {
   return /^[^/:]+\/[^/#]+#\d+$/.test(value) ? value.toLowerCase() : value;
 }
 
-function boardGroups(history: BoardHistory, items: BoardItem[], branches: DeliveryBranch[], live: boolean): BoardGroup[] {
+function boardGroups(history: BoardHistory, items: BoardItem[], branches: (DeliveryBranch | DeliveryPr)[], live: boolean): BoardGroup[] {
   const groups = new Map<string, BoardGroup>();
   const dispatchGroups = new Map<string, string>();
   const prGroups = new Map<string, string>();
@@ -177,24 +183,31 @@ function boardGroups(history: BoardHistory, items: BoardItem[], branches: Delive
     const group = groups.get(id);
     const available = branch && (live || raw === branch.prUrl);
     if (group && (group.kind !== "pr" || group.links.length || !available)) return id;
-    const links: BoardLink[] = available ? [{ kind: "pr", provider: "", externalId: key, label: branch.branch, url: branch.prUrl }] : [];
+    const links: BoardLink[] = available ? [{ kind: "pr", provider: "", externalId: key, label: branch.branch ?? key, url: branch.prUrl }] : [];
     if (group) group.links = links;
     else groups.set(id, { id, title, kind: "pr", state: "inProgress", links, events: [] });
     prGroups.set(key, id);
     return id;
   }
 
+  const reference = (event: BoardEvent) => [...event.inputs, ...event.outputs].find(ref => ref.kind === "pr" && ref.available);
+  const reviewed = new Map<string, BoardEvent["inputs"][number]>();
+  for (const event of history.events) {
+    if (!event.dispatchId || (event.kind !== "reviewApproved" && event.kind !== "reviewChangesRequested")) continue;
+    const pr = reference(event);
+    if (pr) reviewed.set(event.dispatchId, pr);
+  }
   for (const event of history.events) {
     let id: string | undefined;
     if (event.binding?.kind === "ambiguous") {
       id = ambiguousId ??= unusedId("unassigned:ambiguous");
       if (!groups.has(id)) groups.set(id, { id, title: "Awaiting association", kind: "ambiguous", state: null, links: [], events: [] });
     } else {
-      const pr = [...event.inputs, ...event.outputs].find(ref => ref.kind === "pr" && ref.available);
+      const pr = (event.dispatchId ? reviewed.get(event.dispatchId) : undefined) ?? reference(event);
       id = event.itemId ?? event.itemAfter?.itemId ?? undefined;
       if (!id && event.dispatchId) id = dispatchGroups.get(event.dispatchId);
-      if (!id && event.previousDispatchId) id = dispatchGroups.get(event.previousDispatchId);
       if (!id && pr && (event.dispatchId || event.kind === "prUpdated")) id = groupForPr(pr.value, pr.label === "Pull request" ? pr.value : pr.label);
+      if (!id && event.previousDispatchId) id = dispatchGroups.get(event.previousDispatchId);
       if (!id && event.dispatchId) {
         id = unusedId(event.dispatchId);
         groups.set(id, { id, title: event.title, kind: "dispatch", state: "planned", links: [], events: [] });
@@ -205,17 +218,20 @@ function boardGroups(history: BoardHistory, items: BoardItem[], branches: Delive
     if (!group) continue;
     group.events.push(event);
     if (group.kind === "pr" || group.kind === "dispatch") {
-      if (event.kind === "dispatched") group.state = "inProgress";
-      if (event.kind === "reworkRequested" || event.kind === "blocked") group.state = "blocked";
-      if (event.kind === "reviewAccepted" || (event.kind === "prUpdated" && event.detail === "merged")) group.state = "done";
+      if (group.kind === "pr" && group.state === "done") continue;
+      if (event.kind === "dispatched" || event.kind === "reviewApproved") group.state = "inProgress";
+      if (event.kind === "reworkRequested" || event.kind === "blocked" || event.kind === "reviewChangesRequested") group.state = "blocked";
+      if ((group.kind === "dispatch" && event.kind === "reviewAccepted") || (event.kind === "prUpdated" && event.detail === "merged")) group.state = "done";
     }
   }
   if (live) {
     for (const branch of branches) {
       const key = prKey(branch.prUrl);
       if (itemPrs.has(key) && !prGroups.has(key)) continue;
-      const group = groups.get(groupForPr(branch.prUrl, branch.branch))!;
-      if (group.kind === "pr" && branch.state === "merged") group.state = "done";
+      const group = groups.get(groupForPr(branch.prUrl, branch.branch ?? key))!;
+      if (branch.state === "merged") group.state = "done";
+      else if ("number" in branch && branch.state === "closed") group.state = "closed";
+      else if (branch.state === "unknown" && group.state === "inProgress") group.state = "unknown";
     }
   }
   return [...groups.values()];
@@ -228,7 +244,7 @@ export function projectBoard(input: BoardInput) {
   const history = foldBoardPage(undefined, pruned ? [] : detail?.events ?? [], selectedRev);
   const live = selectedRev === null || !!pruned;
   const items = (live ? [...(detail?.items ?? [])] : [...history.items.values()]).sort(compareBoardItems);
-  const groups = boardGroups(history, items, input.worktree?.deliveryBranches ?? archive?.prs ?? [], live);
+  const groups = boardGroups(history, items, archive?.deliveryPrs ?? archive?.prs ?? input.worktree?.deliveryBranches ?? [], live);
   const roles = boardRoles(input, history, session.phase === "archived" && live ? archiveSummary : undefined);
   const latest = history.currentEvent;
   const activePanes = new Set(roles.filter(role => role.state === "working").map(role => role.paneId));

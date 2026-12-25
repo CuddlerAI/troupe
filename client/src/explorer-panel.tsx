@@ -1,3 +1,4 @@
+import { FindSlot } from "./find-bar";
 import { useCallback, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ContextMenu } from "./context-menu";
 import type { ControlClient } from "./control-client";
@@ -365,6 +366,7 @@ function Viewer({ preview, store, machines, controlMachineId, onMention, onNotif
       : <>
         {previewBytes !== null && <Notice>Preview truncated to first {previewBytes.toLocaleString("en-US")} bytes.</Notice>}
         {preview.lineOutsidePreview && <Notice>Line {startLine} is beyond the preview limit.</Notice>}
+        {data.sizeBytes > 0 && <FindSlot key={path} area="file" />}
         {!data.sizeBytes ? <Notice>Empty file</Notice>
           : markdown && viewMode === "preview"
             ? <div className="explorer-markdown" tabIndex={0} aria-label="Markdown preview">
@@ -415,7 +417,7 @@ export function ExplorerPanel({
     retry={() => store.refresh()} />;
   else if (state.preview) body = <Viewer store={store} preview={state.preview} machines={machines} controlMachineId={controlMachineId}
     onMention={onMention} onNotify={onNotify} />;
-  else body = <><SearchBox store={store} state={state} /><div className="explorer-results"><Results state={state} store={store} /></div></>;
+  else body = <><SearchBox store={store} state={state} /><FindSlot area="explorer" /><div className="explorer-results"><Results state={state} store={store} /></div></>;
   return <section className="stage-pane right-split explorer-panel" aria-label="Explorer panel">
     <Toolbar key={JSON.stringify([sessionId, state.rootId])} store={store} state={state} root={root}
       machines={machines} controlMachineId={controlMachineId} onNotify={onNotify} />

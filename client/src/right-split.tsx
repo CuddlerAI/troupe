@@ -296,9 +296,13 @@ function InstanceSplitPane({
 
         {worktree && worktree.deliveryBranches.length > 0 && <div className="standby-card">
           <strong>Delivery PRs</strong>
-          {worktree.deliveryBranches.map(pr => <div key={pr.prUrl} className="tier-row">
+          {worktree.deliveryBranches.map(pr => <div key={pr.prUrl} className="tier-row delivery-pr">
             <a href={pr.prUrl} className="mono">{pr.branch}</a>
             <span className="badge">{pr.state}</span>
+            {pr.state === "open" && pr.ciStatus && <span
+              className={`badge badge-${pr.ciStatus === "running" ? "blue" : pr.ciStatus === "failed" ? "red" : "green"}`}>
+              CI {pr.ciStatus}
+            </span>}
           </div>)}
         </div>}
 

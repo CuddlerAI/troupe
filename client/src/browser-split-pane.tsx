@@ -1,9 +1,11 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { WorkItemState } from "./board-activity";
 import { BoardItemLinks } from "./board-item-links";
 import type { ControlClient } from "./control-client";
+import { FindContext, FindSlot } from "./find-bar";
+import type { StartFind } from "./dom-find";
 import { Icon } from "./icons";
-import type { BrowserApi, BrowserSnapshot, BrowserTabState } from "./browser-api";
+import type { BrowserApi, BrowserBounds, BrowserSnapshot, BrowserTabState } from "./browser-api";
 import { browserPreference } from "./browser-preference";
 import { normalizeBrowserInput, safeBrowserUrl } from "./browser-url";
 import { safeHttpsUrl } from "./external-link";
@@ -85,6 +87,63 @@ export function BrowserSplitPane({
     address.current?.select();
   }, []);
 
+  const find = useContext(FindContext);
+  const openFind = find?.open;
+  const closeFind = find?.close;
+  const findVisibility = useRef<(visible: boolean) => void>(null);
+  const startFind = useCallback<StartFind>(report => {
+    if (!browser || !tabId) throw Error("Find requires an active browser tab");
+    let request: Promise<number | undefined> | undefined;
+    let query = "";
+    let sensitive = false;
+    let visible = true;
+    const begin = () => { void browser.beginFind(scope, tabId).catch(() => {}); };
+    const stop = () => {
+      request = undefined;
+      void browser.stopFind(scope, tabId).catch(() => {});
+    };
+    const unsubscribe = browser.onFindResult(result => {
+      const pending = request;
+      if (!pending || !result.finalUpdate || result.scope !== scope || result.tabId !== tabId) return;
+      void pending.then(id => {
+        if (pending === request && result.requestId === id) report({ current: result.activeMatchOrdinal, total: result.matches });
+      });
+    });
+    const search = (text: string, matchCase: boolean, step?: "next" | "previous") => {
+      query = text;
+      sensitive = matchCase;
+      if (!visible) return;
+      if (!text) {
+        stop();
+        begin();
+        return report({ current: 0, total: 0 });
+      }
+      if (!step) report({ current: 0, total: 0, status: "pending" });
+      const pending = browser.find(scope, tabId, text, { matchCase, forward: step !== "previous", findNext: !step })
+        .catch(() => undefined);
+      request = pending;
+      void pending.then(id => {
+        if (pending === request && id === undefined) report({ current: 0, total: 0, status: "error" });
+      });
+    };
+    begin();
+    findVisibility.current = active => {
+      if (visible === active) return;
+      visible = active;
+      if (!active) stop();
+      else if (query) search(query, sensitive);
+      else begin();
+    };
+    return {
+      search,
+      dispose() {
+        findVisibility.current = null;
+        unsubscribe();
+        if (visible) stop();
+      },
+    };
+  }, [browser, scope, tabId]);
+
   const createBlank = useCallback(async () => {
     if (!browser || creatingBlank.current) return;
     creatingBlank.current = true;
@@ -103,8 +162,17 @@ export function BrowserSplitPane({
   }, [focusAddress]);
 
   useLayoutEffect(() => {
-    if (!hidden) return browser?.onFocusAddress?.(focusAddress);
-  }, [browser, hidden, focusAddress]);
+    if (hidden || !browser) return;
+    const releaseAddress = browser.onFocusAddress?.(focusAddress);
+    const releaseFind = browser.onFindShortcut?.(event => {
+      if (event.scope !== scope || event.tabId !== tabId) return;
+      if (event.action === "close") {
+        const host = section.current?.querySelector<HTMLElement>('[data-find-host="page"]');
+        if (host) closeFind?.(host);
+      } else openFind?.(section.current, event.action);
+    });
+    return () => { releaseAddress?.(); releaseFind?.(); };
+  }, [browser, hidden, focusAddress, openFind, closeFind, scope, tabId]);
 
   useLayoutEffect(() => {
     hadTabs.current = false;
@@ -190,28 +258,39 @@ export function BrowserSplitPane({
     tabs.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tabId]);
 
+  const showViewport = useCallback(async (bounds: BrowserBounds, current: () => boolean) => {
+    if (!browser) return;
+    try {
+      await browser.setBounds(scope, bounds);
+      if (!current()) return;
+      await browser.setVisible(scope, true);
+      if (current()) findVisibility.current?.(true);
+    } catch {
+      if (current()) setActionError("The desktop browser could not display this page.");
+    }
+  }, [browser, scope]);
+
   useLayoutEffect(() => {
     const host = viewport.current;
     if (!browser || !host) return;
     if (!hasTab || hidden) {
+      findVisibility.current?.(false);
       void browser.setVisible(scope, false).catch(() => {});
       return;
     }
-    let active = true;
+    let revision = 0;
     let frame: number | undefined;
     const sync = () => {
+      const request = ++revision;
       frame = undefined;
       const rect = host.getBoundingClientRect();
       const bounds = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
       if (bounds.width <= 0 || bounds.height <= 0) {
+        findVisibility.current?.(false);
         void browser.setVisible(scope, false).catch(() => {});
         return;
       }
-      void browser.setBounds(scope, bounds).then(() => {
-        if (active) return browser.setVisible(scope, true);
-      }).catch(() => {
-        if (active) setActionError("The desktop browser could not display this page.");
-      });
+      void showViewport(bounds, () => revision === request);
     };
     const schedule = () => {
       if (frame === undefined) frame = window.requestAnimationFrame(sync);
@@ -222,14 +301,14 @@ export function BrowserSplitPane({
     window.addEventListener("scroll", schedule, true);
     schedule();
     return () => {
-      active = false;
+      revision++;
       observer.disconnect();
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       void browser.setVisible(scope, false).catch(() => {});
     };
-  }, [browser, hidden, scope, hasTab]);
+  }, [browser, hidden, scope, hasTab, showViewport]);
 
   function tabButton(id: string) {
     return Array.from(tabs.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])
@@ -387,6 +466,11 @@ export function BrowserSplitPane({
           disabled={!browser || !tabId} onClick={() => run("clearSession")}><ActionIcon name="clear" /></button>
       </div>
     </div>
+    {!standby && browser && tabId && <FindSlot key={JSON.stringify([scope, tabId, displayUrl, current?.status])}
+      area="page" start={startFind} restore={origin => {
+        if (origin === section.current) void browser.focusTab(scope, tabId).catch(() => {});
+        else origin?.focus({ preventScroll: true });
+      }} />}
     {actionError && <p className="inline-alert" role="alert">{actionError}</p>}
     <div id={panelId} ref={viewport} role="tabpanel" aria-labelledby={!browser ? panelId + "-fallback" : tabId ? panelId + "-" + tabId : undefined} className="browser-viewport-host"
       data-overlay-count={overlayCount} data-dragging-split={isDraggingSplit ? "true" : "false"} data-native-hidden={hidden ? "true" : "false"}>

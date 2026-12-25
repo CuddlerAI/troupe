@@ -10,7 +10,7 @@ export function isComposerTypingKey(event: FocusKey) {
 const reservedTarget = [
   'input, textarea, select, [contenteditable], [role="textbox"]',
   'button, a[href], summary, [role="button"], [role="menuitem"], [role="option"], [role="tab"]',
-  '.xterm, .browser-split, [popover], dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
+  '[data-find-bar], .xterm, .browser-split, [popover], dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
 ].join(", ");
 
 export function useComposerFocus(input: RefObject<HTMLTextAreaElement | null>, enabled: boolean, onTextChange: (text: string) => void) {

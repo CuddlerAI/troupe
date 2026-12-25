@@ -85,7 +85,7 @@ fn gh(core: &HcSession) -> Result<()> {
 case "$*" in
  "auth status --hostname github.com --active") exit 0;;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --limit 1") echo '[]';;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid,isCrossRepository --head "*" --limit 50"|"pr list -R github.com/team/project --state all --json number,url,state,headRefOid --head "*" --limit 50") cat "$HOME/prs.json";;
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository --head "*" --limit 50") cat "$HOME/prs.json";;
  *) exit 4;;
 esac
 "#,
@@ -328,7 +328,7 @@ fn a_viewed_delivery_stays_live_until_archived_manually_after_review() -> Result
     gh(&core)?;
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED"}])
+        json!([{"isCrossRepository":false,"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED"}])
             .to_string(),
     )?;
     fs::write(
@@ -366,7 +366,7 @@ fn a_viewed_delivery_stays_live_until_archived_manually_after_review() -> Result
     let head = git(&repo, &["rev-parse", &branch]).trim().to_owned();
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED","headRefOid":head}])
+        json!([{"isCrossRepository":false,"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED","headRefOid":head}])
             .to_string(),
     )?;
     git(&repo, &["branch", "user/keep"]);
@@ -761,7 +761,8 @@ fn uncommitted_changes_keep_the_worktree_delivered_until_the_manager_archives_ag
     );
     assert!(!heads.contains("troupe/"), "{heads}");
     let record = call(&mut c, "archive.get", json!({"id":session["id"]}));
-    assert_eq!(record["outcome"], "conclusionsOnly");
+    assert_eq!(record["outcome"], "unknown");
+    assert_eq!(record["outcomeVerification"], "unverified");
     Ok(())
 }
 
@@ -888,7 +889,8 @@ fn archiving_removes_the_session_copy_on_a_remote_primary_machine() -> Result<()
     assert_eq!(all_terminals(&primary)?, Vec::<Value>::new());
     assert_eq!(all_terminals(&local)?, Vec::<Value>::new());
     let record = call(&mut c, "archive.get", json!({"id":session["id"]}));
-    assert_eq!(record["outcome"], "conclusionsOnly");
+    assert_eq!(record["outcome"], "unknown");
+    assert_eq!(record["outcomeVerification"], "unverified");
     assert!(
         record["files"]
             .as_array()
@@ -1110,7 +1112,7 @@ fn a_hosted_worker_branch_is_archived_after_merge_without_importing_a_local_bran
     );
     let head = git(&checkout, &["rev-parse", "HEAD"]).trim().to_owned();
     let set_pr = |status: &str| {
-        fs::write(primary.root().join("prs.json"), json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":status,"headRefOid":head}]).to_string())
+        fs::write(primary.root().join("prs.json"), json!([{"isCrossRepository":false,"number":7,"url":"https://github.com/team/project/pull/7","state":status,"headRefOid":head}]).to_string())
     };
     set_pr("OPEN")?;
     deliver(&primary, &mut c, &session);
@@ -1658,7 +1660,7 @@ fn a_session_with_a_legacy_delivery_timestamp_stays_delivered_when_viewed() -> R
     gh(&core)?;
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED"}])
+        json!([{"isCrossRepository":false,"number":7,"url":"https://github.com/team/project/pull/7","state":"MERGED"}])
             .to_string(),
     )?;
     manager_archives(&core, json!([]))?;

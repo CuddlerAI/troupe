@@ -1,5 +1,5 @@
 import type { RightSidebarShortcut } from "./right-sidebar-tabs";
-import type { WorkspaceDialog } from "./shortcut-keys";
+import type { FindShortcut, WorkspaceDialog } from "./shortcut-keys";
 
 export type BrowserShortcut = RightSidebarShortcut | WorkspaceDialog | "toggle-view";
 
@@ -46,7 +46,28 @@ export function browserOpenOptions(value: unknown): BrowserOpenOptions {
   return options;
 }
 
+export interface BrowserFindShortcut {
+  scope: string;
+  tabId: string;
+  action: FindShortcut | "close";
+}
+
+export interface BrowserFindResult {
+  scope: string;
+  tabId: string;
+  requestId: number;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+}
+
 export interface BrowserApi {
+  beginFind(scope: string, tabId: string): Promise<void>;
+  focusTab(scope: string, tabId: string): Promise<void>;
+  find(scope: string, tabId: string, text: string, options: { forward: boolean; findNext: boolean; matchCase: boolean }): Promise<number | undefined>;
+  stopFind(scope: string, tabId: string): Promise<void>;
+  onFindShortcut(listener: (event: BrowserFindShortcut) => void): () => void;
+  onFindResult(listener: (result: BrowserFindResult) => void): () => void;
   getSnapshot(scope: string): Promise<BrowserSnapshot>;
   createTab(scope: string, url?: string): Promise<void>;
   openUrl(scope: string, url: string, options?: BrowserOpenOptions): Promise<void>;

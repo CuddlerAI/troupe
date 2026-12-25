@@ -979,7 +979,9 @@ export function WorkspaceSidebar({
             {blockedBadge && <span className={blockedBadge.tone === "red" ? "task-reason-chip is-error" : "task-reason-chip"}>
               {blockedBadge.label}
             </span>}
-            {pr && <span className={`task-pr mono ${pr.state}`} title={pr.url}>{pr.label}</span>}
+            {pr && <span className={`task-pr mono ${pr.state}`} data-ci={pr.ciStatus}
+              title={pr.ciStatus ? `${pr.url} · CI ${pr.ciStatus}` : pr.url}
+              aria-label={pr.ciStatus ? `${pr.label} · CI ${pr.ciStatus}` : undefined}>{pr.label}</span>}
             {!expanded && !blockedBadge && activePanes.length > 0 && <span className="mini-role-dots"
               title={activePanes.map(pane => `${pane.name}: ${paneSummary(pane)}`).join("\n")}>
               {activePanes.slice(0, 4).map(pane => <span key={pane.id}

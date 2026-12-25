@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
+import { FindSlot } from "./find-bar";
 import { formatProfileName } from "./cli-flags";
 import type { ControlClient } from "./control-client";
 import type { ArchiveProgress, ArchiveStep, CliProfile, Layout, Machine, Pane, Project, Role, Worktree } from "./generated/contract";
@@ -72,6 +73,11 @@ export function moveTargets(pane: Pane, project: Project | undefined, machines: 
   });
 }
 
+function TerminalFind({ terminal, terminals }: { terminal: PaneTerminal; terminals: Terminals }) {
+  return <FindSlot key={terminal.target.hcTerminalId} area="terminal" start={terminal.screen.startFind}
+    selection={() => terminal.screen.selection?.() ?? ""} restore={() => terminals.focus(terminal)} />;
+}
+
 export function LivePaneScreen({
   pane,
   terminals,
@@ -100,7 +106,9 @@ export function LivePaneScreen({
   useEffect(() => {
     if (terminal && (typeof autoFocus === "function" ? autoFocus() : autoFocus)) terminals.focus(terminal);
   }, [terminal, terminals, autoFocus]);
-  return <div className="pane-screen" inert={concealed} data-pane-input={pane.id} data-shell-input={pane.role ? undefined : true} ref={container} onPointerDown={() => select.current?.()} />;
+  return <div className="pane-screen" inert={concealed} data-pane-input={pane.id} data-shell-input={pane.role ? undefined : true} ref={container} onPointerDown={() => select.current?.()}>
+    {terminal && <TerminalFind terminal={terminal} terminals={terminals} />}
+  </div>;
 }
 
 function PaneLeaf({ pane, profiles, machineName, roleName, switched, terminals, selected, zoomed, archived, parent, switcher, handoff, onSelect, onZoom, onEdit, onRelaunch, onNextLevel, onClose, onResume, onResumeAutomatic }: {
@@ -317,6 +325,8 @@ export function TerminalLeaf({ terminals, id, title }: { terminals: Terminals; i
       {size && <small>{size.cols}×{size.rows}</small>}
       {note && <span role="status">{note}</span>}
     </header>
-    <div className="pane-screen" ref={container} />
+    <div className="pane-screen" ref={container}>
+      {terminal && <TerminalFind terminal={terminal} terminals={terminals} />}
+    </div>
   </section>;
 }

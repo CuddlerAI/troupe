@@ -24,6 +24,7 @@ mod plugin;
 mod plugin_env;
 mod plugin_probe;
 mod prepare;
+mod project_branches;
 mod project_collect;
 mod protocol;
 mod relay_process;
@@ -61,12 +62,14 @@ trp worktree start --name NAME [--team TEAM]    Start a Worktree as Manager
 trp item create|upsert|link|update|close ITEM --op ID [options]
 trp agent prompt AGENT TEXT [--repo OWNER/REPO --pr NUMBER] [--item ITEM] [--after-dispatch ID] [--summary TEXT]    Dispatch as Manager
 trp wait                        Wait for changes in roles
-trp report RESULT [--file PATH] [--dispatch ID]  Report to the Manager
+trp report RESULT [--file PATH] [--dispatch ID] [--verdict approved|changes-requested] [--repo OWNER/REPO] [--pr N] [--head SHA] [--supersedes OLD_PR]  Report to the Manager
 trp pane fail AGENT --dispatch ID --reason REASON
-trp pane ok AGENT --dispatch ID
+trp pane ok AGENT --dispatch ID [--verdict approved|changes-requested] [--repo OWNER/REPO] [--pr N] [--head SHA]
 trp pane answer AGENT OPTION... Answer a role's confirmation with hc key names
 trp pane add ROLE               Add a role Pane to the current Worktree as Manager
 trp pane move AGENT --machine MACHINE  Switch a Role to a CLI Profile on another Machine
+trp delivery register --pr NUMBER
+trp delivery supersede OLD --by NEW
 trp deliver --file PATH [--file PATH]...  Announce delivery with conclusion files as Manager
 trp worktree abandon [--prs-closed] Abandon the current Worktree as Manager
 trp archive                     Start archiving the current Worktree as Manager
@@ -81,7 +84,7 @@ trp control upgrade [--confirm-channel]   Upgrade a running control plane
 trp control uninstall           Uninstall the systemd user service
 trp machine add <hostname>        Log in and register a Machine in hc";
 
-const REPORT_HELP: &str = "trp report RESULT [--file PATH] [--dispatch ID]  Report to the Manager";
+const REPORT_HELP: &str = "trp report RESULT [--file PATH] [--dispatch ID] [--verdict approved|changes-requested] [--repo OWNER/REPO] [--pr N] [--head SHA] [--supersedes OLD_PR]  Report to the Manager";
 
 #[cfg(feature = "test-support")]
 fn test_timeout_secs(variable: &str, default: u64) -> u64 {
@@ -147,9 +150,7 @@ fn main() -> ExitCode {
             "pane.fail",
             serde_json::json!({"agent":agent,"dispatch":id,"reason":reason}),
         ),
-        ["pane", "ok", agent, "--dispatch", id] => {
-            doc_cli::dispatch_command("pane.ok", serde_json::json!({"agent":agent,"dispatch":id}))
-        }
+        ["pane", "ok", agent, args @ ..] => doc_cli::confirm(agent, args),
         ["pane", "answer", agent, option @ ..] if !option.is_empty() => doc_cli::dispatch_command(
             "pane.answer",
             serde_json::json!({"agent":agent,"option":option.join(" ")}),
@@ -158,6 +159,21 @@ fn main() -> ExitCode {
         ["pane", "add", role] => doc_cli::pane_add(role),
         ["pane", "move", agent, "--machine", machine] => doc_cli::pane_move(agent, machine),
         ["worktree", "start", args @ ..] => doc_cli::worktree_start(args),
+        ["delivery", "register", "--pr", number] => {
+            number.parse::<u32>().map_err(Into::into).and_then(|pr| {
+                doc_cli::dispatch_command("delivery.register", serde_json::json!({"pr":pr}))
+            })
+        }
+        ["delivery", "supersede", old, "--by", by] => old
+            .parse::<u32>()
+            .and_then(|old| Ok((old, by.parse::<u32>()?)))
+            .map_err(Into::into)
+            .and_then(|(old, by)| {
+                doc_cli::dispatch_command(
+                    "delivery.supersede",
+                    serde_json::json!({"old":old,"by":by}),
+                )
+            }),
         ["deliver", args @ ..] => doc_cli::deliver(args),
         ["archive"] => doc_cli::archive("worktree.archive", serde_json::json!({})),
         ["worktree", "abandon"] => doc_cli::archive("worktree.abandon", serde_json::json!({})),
@@ -166,6 +182,7 @@ fn main() -> ExitCode {
         }
         ["guide", args @ ..] => guide::run(args),
         ["reconcile-preparation", plan] => prepare::reconcile(plan),
+        ["project-branches", repo, input] => project_branches::run(Path::new(repo), input),
         ["project-collect", "--hosting", request] => project_collect::run_hosting(request),
         ["project-collect", repository, branch] => {
             project_collect::run(Path::new(repository), branch, false)
@@ -193,17 +210,17 @@ fn main() -> ExitCode {
         ["archive-files", directory, delivered @ ..] => archive::conclusions(directory, delivered),
         ["archive-project", input] => archive::project(input),
         [
-            action @ ("probe-delivery" | "close-delivery"),
+            action @ ("probe-delivery" | "probe-delivery-prs" | "close-delivery"),
             host,
             repository,
             branches @ ..,
-        ] => delivery_probe::delivery(host, repository, branches, *action == "close-delivery"),
+        ] => delivery_probe::delivery(host, repository, branches, action),
         ["conclusion-files", paths @ ..] => delivery_probe::files(paths),
         ["probe-hosting", github, gitlab] => plugin_probe::hosting(github, gitlab),
         [
             "probe-login",
             action @ ("exec-with-env" | "check-env" | "probe-hosting" | "probe-delivery"
-            | "close-delivery"),
+            | "probe-delivery-prs" | "close-delivery"),
             args @ ..,
         ] => role_cli::probe_login(action, args),
         ["model-default", cli, args @ ..] => role_cli::login(&["model-default-run", cli], args),

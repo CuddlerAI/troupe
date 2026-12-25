@@ -3,7 +3,8 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { sessionScenario } from "./session-scenario";
-import { ArchiveSummaryBar, formatArchiveFilePaths, sortArchiveFiles } from "../src/archive-record";
+import { ControlClient } from "../src/control-client";
+import { ArchiveSplitPane, ArchiveSummaryBar, formatArchiveFilePaths, sortArchiveFiles } from "../src/archive-record";
 import type { ArchiveFile, ArchiveRecord } from "../src/generated/contract";
 
 const file = (path: string): ArchiveFile => ({ id: path, path, byteSize: "7", copied: true });
@@ -86,4 +87,38 @@ test("the archive summary shows the local archive time after the outcome, with a
   assert.ok(html.includes(archivedAt));
   assert.match(render({ boardSummary }), /Dec 16, 2026, 07:09/);
   assert.doesNotMatch(render({}), /<time/);
+});
+
+function archiveDetails(record: Partial<ArchiveRecord>) {
+  const scenario = sessionScenario();
+  scenario.start();
+  const session = scenario.update({ phase: "archived" });
+  const client = new ControlClient(scenario.control.open, "archive-test");
+  const value: ArchiveRecord = {
+    sessionId: session.id, outcome: "merged", files: [], pending: [], prs: [], leftovers: [], screens: [], summary: [], ...record,
+  };
+  return renderToStaticMarkup(createElement(ArchiveSplitPane, { client, panes: [], machines: [], session, record: value }));
+}
+
+test("delivery and review ledgers distinguish replacement, approval and missing verification", () => {
+  const pr = { repository: "team/project", number: 432, prUrl: "https://github.com/team/project/pull/432" };
+  const replacement = { ...pr, number: 434, prUrl: "https://github.com/team/project/pull/434" };
+  const review = { paneId: "pane:reviewer", prNumber: 434, recordedAt: "2026-01-01", reviewedHeadSha: "a".repeat(40) };
+  const html = archiveDetails({
+    outcome: "unknown", outcomeVerification: "unverified", integrationBranch: "integration",
+    prs: [{ branch: "stale-branch", prUrl: pr.prUrl, state: "open" }],
+    deliveryPrs: [{ ...pr, state: "closed", targetBranch: "main", supersededBy: replacement }, { ...replacement, state: "unknown" }],
+    reviews: [{ ...review, dispatchId: "dispatch:1", verdict: "changesRequested" },
+      { ...review, dispatchId: "dispatch:2", verdict: "approved" }, { ...review, dispatchId: "dispatch:3", verdict: "unknown" }],
+  });
+  for (const text of ["Archive record · Unknown", "Unverified", "integration", "#432", "main", "Closed", "Superseded by #434",
+    "Changes requested", "Passed", "aaaaaaa", "Unknown"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /stale-branch|Legacy archive/);
+  assert.doesNotMatch(archiveDetails({ deliveryPrs: [], reviews: [], outcomeVerification: "verified" }), /Legacy archive/);
+});
+
+test("legacy archive details retain old PRs without claiming verification", () => {
+  const html = archiveDetails({ prs: [{ branch: "old-branch", prUrl: "https://github.com/team/project/pull/1", state: "merged" }] });
+  assert.match(html, /Legacy archive · unverified/);
+  assert.match(html, /old-branch/);
 });

@@ -11,6 +11,7 @@ mod bundle;
 mod cache;
 #[path = "git.rs"]
 mod git;
+pub(crate) use git::{fetch_with_timeout, run_with_timeout};
 #[path = "snapshot.rs"]
 mod snapshot;
 
@@ -151,9 +152,13 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
             let path = cache::cache(&crate::machine_data()?, op, control, project, path, format)?;
             println!("{}", path.display());
         }
-        ["describe", repo, revision] => {
+        [op @ ("describe" | "describe-integration"), repo, revision] => {
             let repo = Path::new(repo);
-            let sha = resolve(repo, revision)?;
+            let sha = if *op == "describe-integration" && !revision.is_empty() {
+                resolve(repo, &crate::prepare::integration_ref(repo, revision)?)?
+            } else {
+                resolve(repo, revision)?
+            };
             let branch = if revision.is_empty() {
                 crate::prepare::current_branch(repo)?
             } else {

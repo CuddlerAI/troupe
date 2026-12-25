@@ -1069,24 +1069,8 @@ async fn perform_move(
         });
     }
     let (target_plan, baseline) = if plan.core == target_core {
-        let sha = exec(
-            &mut peer,
-            target_on.as_deref(),
-            json!([
-                "git",
-                "-C",
-                plan.repository,
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                format!(
-                    "{}^{{commit}}",
-                    plan.baseline.as_ref().unwrap_or(&plan.integration)
-                )
-            ]),
-        )
-        .await?;
-        (plan, sha.trim().to_owned())
+        let source = repository_sync::describe_plan(&mut peer, target_on.as_deref(), &plan).await?;
+        (plan, source.sha)
     } else {
         let source = task_checkouts::source_plan(&state.borrow(), &project, &plan)?;
         repository_sync::prepare_target(state, &mut peer, &project, &input.machine_id, &source)

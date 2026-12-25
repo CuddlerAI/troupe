@@ -1,3 +1,4 @@
+import type { StartFind } from "./dom-find";
 import type { StreamEnd, StreamEvents, TerminalLabel } from "./ipc-types";
 import { Feed, Scheduler, type Screen, type Transport } from "./terminal-feed";
 import { HISTORY_LINES, HOT_TERMINALS, WEBGL_CONTEXTS, assignTiers, type Tier } from "./terminal-tiers";
@@ -5,6 +6,8 @@ import { HISTORY_LINES, HOT_TERMINALS, WEBGL_CONTEXTS, assignTiers, type Tier } 
 export interface PaneTarget { paneId: string; hcMachineId: string | null; hcTerminalId: string; label?: TerminalLabel }
 export interface PaneScreen extends Screen {
   clear?(): void;
+  startFind?: StartFind;
+  selection?(): string;
   accelerate(on: boolean): void;
   dispose(): void;
 }

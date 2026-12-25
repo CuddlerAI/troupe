@@ -6,7 +6,7 @@ import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
 import { checkUiBaseline, dragSeparator, eachWindow, measureContrast, usesColorToken } from "./browser";
 import { checkRailFooter } from "./desktop-updates";
-import { showcaseScenario } from "./workspace-showcase";
+import { addProfile, showcaseScenario } from "./workspace-showcase";
 
 const machine = "gpu-box-01-prod-01-accelerator-remote-machine";
 const model = "gpt-5.4-codex-2026-03-05";
@@ -640,7 +640,58 @@ async function check(page: Page, size: string, out: string) {
   console.log(size + " passed 20 tasks at " + width + "px, pinned progress, Team, Flat, All and hosting warning");
 }
 
-void eachWindow(busyWorkspace, check, page => page.clock.setFixedTime(new Date(2026, 11, 17, 16))).catch(error => {
+async function checkDeliveryCi() {
+  let scenario: ReturnType<typeof sessionScenario>;
+  const pr = { branch: "rd/desktop-checks", prUrl: "https://github.com/example/desktop/pull/473", state: "open" } as const;
+  await eachWindow(() => {
+    scenario = sessionScenario();
+    scenario.start();
+    addProfile(scenario, { machine, model });
+    scenario.update({ name: "Build", currentProfileId: "cli-profile:dev", managerState: { kind: "known", activity: { kind: "idle" } } });
+    scenario.updateWorktree({ activity: { kind: "idle" }, deliveryBranches: [pr] });
+    const rd = { ...pane("pane:rd", "rd", "primary/rd"), role: { roleId: "role:rd", agent: "rd" },
+      state: { kind: "known", activity: { kind: "done" } } as const };
+    scenario.arrange([rd], { kind: "leaf", paneId: rd.id });
+    scenario.transcribe({ user: "Check the desktop build." }, { kind: "manager", options: [], text: "PR #473 is open for review." });
+    return scenario.control;
+  }, async (page, size, out) => {
+    const sidebar = page.getByRole("complementary", { name: "App sidebar" });
+    const width = size === "800x600" ? 200 : 308;
+    await sidebar.locator(".task-pr.open").waitFor();
+    if (width === 200) await page.getByRole("separator", { name: "Resize sidebar" }).press("Home");
+    assert.equal((await sidebar.boundingBox())!.width, width);
+    assert.equal(await sidebar.locator(".project-meta span").last().getAttribute("title"), machine);
+    assert.equal(await page.locator(".topbar .model-id").textContent(), model);
+    const title = sidebar.locator(".tree-task-name");
+    const available = (await title.boundingBox())!.width;
+    for (const ciStatus of ["running", "failed"] as const) {
+      const status = ciStatus === "running" ? "working" : "idle";
+      scenario.updateWorktree({ deliveryBranches: [{ ...pr, ciStatus }] });
+      const tag = sidebar.locator(`.sidebar-task[data-status="${status}"] .task-pr[data-ci="${ciStatus}"]`);
+      await tag.waitFor();
+      assert.equal(await tag.textContent(), "#473");
+      assert.equal(await tag.getAttribute("aria-label"), "#473 · CI " + ciStatus);
+      assert.ok((await title.boundingBox())!.width >= available - 1, "Keep the same space for the task name when CI changes");
+      assert.ok(await title.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "Keep the Build title visible");
+      assert.equal(await sidebar.locator(".rail-blocked, .pending-pill, .wait-alert-dot").count(), 0);
+      const strip = page.locator(".closure-strip");
+      assert.equal(await strip.getAttribute("data-state"), status);
+      assert.equal(await strip.locator(".closure-pr").getAttribute("title"), "PR #473 · CI " + ciStatus);
+      if (ciStatus === "running") assert.doesNotMatch(await strip.innerText(), /0 running|Archive/);
+      for (const theme of ["dark", "light"] as const) {
+        await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+        await page.locator(`html[data-theme="${theme}"]`).waitFor();
+        const name = `sidebar-rail-ci-${ciStatus}-${size}-${theme}`;
+        await checkRows(sidebar, name);
+        await checkUiBaseline(page, name);
+        await page.screenshot({ path: join(out, name + ".png"), animations: "disabled" });
+        console.log(name + " passed");
+      }
+    }
+  });
+}
+
+void checkDeliveryCi().then(() => eachWindow(busyWorkspace, check, page => page.clock.setFixedTime(new Date(2026, 11, 17, 16)))).catch(error => {
   console.error(error);
   process.exitCode = 1;
 });

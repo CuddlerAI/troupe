@@ -137,6 +137,7 @@ export type HealthStatus = "ok" | "warn" | "error" | "neutral";
 export type ResolveRepoRoleAction = "createGlobal" | "bindExisting" | "projectOnly";
 export type TemplateWidget = CustomWidget | BoardWidget;
 export type TemplateConflict = "skip" | "overwrite" | "copy";
+export type BranchLocation = "local" | "origin" | "both";
 export type Cli = "claude" | "codex" | "agy";
 export type ConversationState =
   | {
@@ -236,6 +237,7 @@ export type ArchiveStep =
   | "checkDirectories"
   | "cleanup"
   | "finalize";
+export type CiStatus = "running" | "failed" | "passed";
 export type PullRequestState = "open" | "merged" | "closed";
 export type Layout =
   | {
@@ -456,6 +458,9 @@ export type BoardEventKind =
   | "handoffFailed"
   | "reported"
   | "reviewAccepted"
+  | "reportAccepted"
+  | "reviewApproved"
+  | "reviewChangesRequested"
   | "reworkRequested"
   | "prUpdated"
   | "delivered"
@@ -529,7 +534,10 @@ export type Entity =
       value: Plugin;
     };
 export type BoardRoleState = "idle" | "working" | "done" | "blocked" | "unknown" | "switching" | "closed";
-export type ArchiveOutcome = "merged" | "conclusionsOnly" | "abandoned";
+export type DeliveryPrState = "open" | "merged" | "closed" | "unknown";
+export type ArchiveOutcome = "merged" | "conclusionsOnly" | "abandoned" | "unknown";
+export type ArchiveVerification = "verified" | "unverified" | "legacy";
+export type ReviewVerdictKind = "approved" | "changesRequested" | "unknown";
 export type ConversationContent =
   | {
       attachments?: ConversationAttachment[];
@@ -792,6 +800,7 @@ export type ExplorerResolvedPath =
       status: "outsideRoots";
     };
 export type ConversationSendMode = "auto" | "queue" | "steer";
+export type ReviewDecision = "approved" | "changesRequested";
 export type SeenTarget =
   | {
       kind: "pane";
@@ -1050,6 +1059,24 @@ export interface RpcMethods {
       input: ProbeDirectoryParams;
     };
     result: DirectoryProbeResult;
+  };
+  "project.listBranches": {
+    params: {
+      input: ListBranchesParams;
+    };
+    result: BranchListResult;
+  };
+  "project.createBranch": {
+    params: {
+      input: CreateBranchParams;
+    };
+    result: BranchWriteResult;
+  };
+  "project.pushBranch": {
+    params: {
+      input: PushBranchParams;
+    };
+    result: BranchWriteResult;
   };
   "project.listDirectories": {
     params: {
@@ -1717,6 +1744,18 @@ export interface RpcMethods {
     };
     result: null;
   };
+  "delivery.register": {
+    params: {
+      input: RegisterDelivery;
+    };
+    result: null;
+  };
+  "delivery.supersede": {
+    params: {
+      input: SupersedeDelivery;
+    };
+    result: null;
+  };
   "pane.fail": {
     params: {
       input: FailDispatch;
@@ -2321,6 +2360,43 @@ export interface DotTroupeRoleSummary {
   role: string;
   writesCode: boolean;
 }
+export interface ListBranchesParams {
+  fetch?: boolean;
+  machineId?: MachineId | null;
+  projectId: ProjectId;
+  repository?: string | null;
+}
+export interface BranchListResult {
+  branches: ProjectBranch[];
+  defaultBaseRef?: string | null;
+  hasOrigin: boolean;
+  syncedAt?: number | null;
+}
+export interface ProjectBranch {
+  committedAt: number;
+  headSha: string;
+  location: BranchLocation;
+  name: string;
+}
+export interface CreateBranchParams {
+  baseRef: string;
+  machineId?: MachineId | null;
+  name: string;
+  projectId: ProjectId;
+  push?: boolean;
+  repository?: string | null;
+}
+export interface BranchWriteResult {
+  createdLocally: boolean;
+  pushError?: string | null;
+  pushed: boolean;
+}
+export interface PushBranchParams {
+  machineId?: MachineId | null;
+  name: string;
+  projectId: ProjectId;
+  repository?: string | null;
+}
 export interface ListDirectoriesParams {
   machineId: MachineId;
   path?: string | null;
@@ -2511,6 +2587,7 @@ export interface CleanupPending {
 }
 export interface DeliveryBranch {
   branch: string;
+  ciStatus?: CiStatus | null;
   headSha?: string | null;
   prUrl: string;
   state: PullRequestState;
@@ -2850,12 +2927,16 @@ export interface SkillPackImport {
 export interface ArchiveRecord {
   archivedAt?: string | null;
   boardSummary?: BoardArchiveSummary | null;
+  deliveryPrs?: DeliveryPr[] | null;
   files: ArchiveFile[];
+  integrationBranch?: string | null;
   leftovers: Leftover[];
   managerScreen?: string | null;
   outcome: ArchiveOutcome;
+  outcomeVerification?: ArchiveVerification | null;
   pending: CleanupPending[];
   prs: DeliveryBranch[];
+  reviews?: ArchivedReviewVerdict[] | null;
   screens: ArchivedScreen[];
   sessionId: SessionId;
   summary: string[];
@@ -2879,11 +2960,43 @@ export interface BoardRoleFinalState {
   roleId: RoleId;
   state: BoardRoleState;
 }
+export interface DeliveryPr {
+  branch?: string | null;
+  ciStatus?: CiStatus | null;
+  closedAt?: string | null;
+  headSha?: string | null;
+  itemId?: string | null;
+  mergeCommitSha?: string | null;
+  mergedAt?: string | null;
+  number: number;
+  prUrl: string;
+  repository: string;
+  state: DeliveryPrState;
+  supersededBy?: DeliveryPrRef | null;
+  targetBranch?: string | null;
+  verifiedAt?: string | null;
+}
+export interface DeliveryPrRef {
+  number: number;
+  prUrl?: string | null;
+  repository: string;
+}
 export interface ArchiveFile {
   byteSize: string;
   copied: boolean;
   id: string;
   path: string;
+}
+export interface ArchivedReviewVerdict {
+  confirmedAt?: string | null;
+  dispatchId: DispatchId;
+  itemId?: string | null;
+  paneId: PaneId;
+  prNumber?: number | null;
+  recordedAt: string;
+  repository?: string | null;
+  reviewedHeadSha?: string | null;
+  verdict: ReviewVerdictKind;
 }
 export interface ArchivedScreen {
   paneId: PaneId;
@@ -3227,12 +3340,30 @@ export interface ReviewTarget {
 }
 export interface Report {
   files: string[];
+  head?: string | null;
   paneId: PaneId;
+  pr?: number | null;
+  repo?: string | null;
   result: string;
+  supersedes?: number | null;
+  verdict?: ReviewDecision | null;
 }
 export interface ConfirmDispatch {
   dispatchId: DispatchId;
+  head?: string | null;
   paneId: PaneId;
+  pr?: number | null;
+  repo?: string | null;
+  verdict?: ReviewDecision | null;
+}
+export interface RegisterDelivery {
+  pr: number;
+  worktreeId: WorktreeId;
+}
+export interface SupersedeDelivery {
+  by: number;
+  old: number;
+  worktreeId: WorktreeId;
 }
 export interface FailDispatch {
   dispatchId: DispatchId;
@@ -3510,4 +3641,4 @@ export interface RpcNotifications {
   };
 }
 
-export const CONTRACT_VERSION = "sha256:069d11a66d66ffb3" as const;
+export const CONTRACT_VERSION = "sha256:063fbbfa10a437aa" as const;

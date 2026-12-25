@@ -8,6 +8,7 @@ use tokio::{
 };
 
 pub const WINDOW: usize = 20;
+pub(crate) const DEFAULT_SESSION: &str = "troupe";
 
 pub fn state_home() -> Result<PathBuf> {
     Ok(env::var_os("XDG_STATE_HOME")
@@ -21,15 +22,16 @@ fn session_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+pub(crate) fn socket_override() -> Option<PathBuf> {
+    let path = env::var_os("HC_SOCKET").filter(|p| !p.is_empty())?;
+    session_env("TROUPE_HC_SESSION")
+        .is_none_or(|name| session_env("HC_SESSION") == Some(name))
+        .then(|| path.into())
+}
+
 pub(crate) fn socket_path() -> Result<PathBuf> {
-    let selected = session_env("TROUPE_HC_SESSION");
-    let inherited = session_env("HC_SESSION");
-    if selected
-        .as_ref()
-        .is_none_or(|name| inherited.as_ref() == Some(name))
-        && let Some(path) = env::var_os("HC_SOCKET").filter(|p| !p.is_empty())
-    {
-        return Ok(path.into());
+    if let Some(path) = socket_override() {
+        return Ok(path);
     }
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -39,14 +41,17 @@ pub(crate) fn socket_path() -> Result<PathBuf> {
     struct SocketConfig {
         socket: Option<PathBuf>,
     }
-    if selected.is_none()
-        && inherited.is_none()
+    if session_env("TROUPE_HC_SESSION").is_none()
+        && session_env("HC_SESSION").is_none()
         && let Ok(s) = std::fs::read_to_string(config)
         && let Some(path) = toml::from_str::<SocketConfig>(&s)?.socket
     {
         return Ok(path);
     }
-    let session = session();
+    session_socket_path(&session())
+}
+
+pub(crate) fn session_socket_path(session: &str) -> Result<PathBuf> {
     ensure!(
         !session.is_empty() && !session.contains('/') && session != "." && session != "..",
         "invalid hc session"
@@ -60,7 +65,7 @@ pub(crate) fn socket_path() -> Result<PathBuf> {
         });
     let dir = match runtime {
         Some(dir) => dir.join("herdr-core"),
-        None => state_home()?.join("herdr-core").join(&session),
+        None => state_home()?.join("herdr-core").join(session),
     };
     Ok(dir.join(format!("{session}.sock")))
 }
@@ -68,7 +73,7 @@ pub(crate) fn socket_path() -> Result<PathBuf> {
 pub(crate) fn session() -> String {
     session_env("TROUPE_HC_SESSION")
         .or_else(|| session_env("HC_SESSION"))
-        .unwrap_or_else(|| "troupe".into())
+        .unwrap_or_else(|| DEFAULT_SESSION.into())
 }
 
 #[derive(Clone, Serialize, Deserialize)]

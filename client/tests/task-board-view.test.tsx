@@ -136,15 +136,20 @@ for (const phase of ["executing", "delivered"] as const) {
     assert.equal(view.querySelectorAll('.pcb-signal[data-rev="1"] .pcb-packet').length, 1);
     assert.equal(view.querySelectorAll('.pcb-chip[data-kind="manager"][data-animated="true"]').length, 1);
     assert.equal(view.querySelectorAll('.pcb-chip[data-state="working"][data-animated="true"]').length, 1);
-    for (const kind of ["itemClosed", "reviewAccepted"] as const) {
+    for (const [kind, tone, label] of [
+      ["itemClosed", "green", "Item done"],
+      ["reportAccepted", "cyan", "Report received"],
+      ["reviewChangesRequested", "amber", "Changes requested"],
+      ["reviewApproved", "green", "Review passed"],
+      ["reviewAccepted", "neutral", "Accepted (legacy)"],
+    ] as const) {
       const settled = { ...closed, kind, dispatchId: dispatch.dispatchId, from: props.session.managerId, to: rd.id };
       await render({ snapshot: { ...snapshot, panes: [{ ...rd, state: { kind: "known", activity: { kind: "done" } } }] },
         detail: boardDetail([dispatch, settled], [closed.itemAfter!]) });
       assert.equal(view.querySelector(".pcb-viewport")?.getAttribute("data-paused"), "false");
       assert.equal(view.querySelectorAll('.pcb-chip[data-kind="role"][data-state="done"]').length, 1);
-      assert.equal(view.querySelectorAll('.pcb-signal[data-rev="2"][data-settled="true"][data-tone="green"] path').length, 1);
-      assert.match(view.querySelector('.pcb-chip[data-kind="manager"] .pcb-bubble')?.textContent ?? "",
-        kind === "itemClosed" ? /Item done/ : /Accepted/);
+      assert.equal(view.querySelectorAll('.pcb-signal[data-rev="2"][data-settled="true"][data-tone="' + tone + '"] path').length, 1);
+      assert.equal(view.querySelector('.pcb-chip[data-kind="manager"] .pcb-bubble')?.textContent, label);
       assert.equal(view.querySelectorAll('.pcb-packet, .pcb-chip[data-animated="true"]').length, 0,
         `Preserve the ${kind} interaction without animating a completed dispatch.`);
     }

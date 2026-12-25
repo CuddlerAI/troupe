@@ -8,6 +8,8 @@ use serde_json::Value;
 pub use ssh_config::list_ssh_config;
 use std::{
     env,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
@@ -27,21 +29,30 @@ pub fn valid_host(host: &str) -> bool {
 
 pub(crate) use crate::hc::session;
 
-fn hc_binary() -> std::path::PathBuf {
-    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+fn hc_search_path() -> Vec<PathBuf> {
+    let mut path = env::var_os("PATH")
+        .iter()
+        .flat_map(env::split_paths)
+        .collect::<Vec<_>>();
+    if let Some(home) = env::var_os("HOME") {
+        let bin = PathBuf::from(home).join(".local/bin");
+        if !path.contains(&bin) {
+            path.push(bin);
+        }
+    }
+    path
+}
+
+fn hc_binary() -> Result<PathBuf> {
+    use rustix::fs::{Access, access};
+    hc_search_path().into_iter()
         .map(|dir| dir.join("herdr-core"))
-        .find(|path| {
-            path.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/bin/herdr-core")
-        })
+        .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
+        .with_context(|| format!("herdr-core (hc) is not installed on the control plane. Install herdr-core {HC_MIN} or newer and retry."))
 }
 
 fn hc_command() -> Result<std::process::Command> {
-    let mut command = std::process::Command::new(hc_binary());
+    let mut command = std::process::Command::new(hc_binary()?);
     command
         .env("HC_SESSION", session())
         .env("HC_SOCKET", crate::hc::socket_path()?);
@@ -122,6 +133,159 @@ pub(crate) async fn control_status() -> Result<Value> {
         .await
 }
 
+fn can_start_hc(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+        matches!(
+            cause.kind(),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+        )
+    }) && crate::hc::socket_override().is_none()
+}
+
+fn start_command(session: &str, socket: &Path) -> Result<Command> {
+    let mut cmd = Command::new(hc_binary()?);
+    for (key, _) in env::vars_os() {
+        let name = key.to_string_lossy();
+        if ["CLAUDE", "HERDR", "CODEX", "AGY", "HC_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || matches!(
+                name.as_ref(),
+                "TROUPE_SESSION"
+                    | "TROUPE_PANE"
+                    | "TROUPE_TOKEN"
+                    | "TROUPE_AGENT"
+                    | "TROUPE_CONTROL_ID"
+                    | "TRP_LAUNCH_CONTROL_ID"
+            )
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.args(["server", "start"])
+        .env("HC_SESSION", session)
+        .env("HC_SOCKET", socket)
+        .env("PATH", env::join_paths(hc_search_path())?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+async fn capture(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    (&mut pipe).take(8192).read_to_end(bytes).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
+pub(crate) async fn start_control_hc(session: &str, socket: &Path) -> Result<()> {
+    let mut child = start_command(session, socket)?
+        .spawn()
+        .context("could not run herdr-core server start")?;
+    let out = child.stdout.take().context("missing hc stdout")?;
+    let err = child.stderr.take().context("missing hc stderr")?;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let run = async {
+        tokio::try_join!(
+            child.wait(),
+            capture(out, &mut stdout),
+            capture(err, &mut stderr)
+        )
+    };
+    let reason = match time::timeout(Duration::from_secs(15), run).await {
+        Ok(result) => {
+            let (status, ..) = result.context("waiting for herdr-core server start")?;
+            if status.success() {
+                return Ok(());
+            }
+            format!("failed ({status})")
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            "timed out after 15 seconds".to_owned()
+        }
+    };
+    let detail = start_diagnostic(&stderr, &stdout);
+    anyhow::bail!("herdr-core server start {reason}: {detail}");
+}
+
+fn start_diagnostic(stderr: &[u8], stdout: &[u8]) -> String {
+    let sources = [stderr, stdout];
+    let detail = sources
+        .into_iter()
+        .find_map(|bytes| {
+            let fault = serde_json::from_slice::<Value>(bytes).ok()?;
+            fault["error"]["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            sources
+                .into_iter()
+                .map(String::from_utf8_lossy)
+                .find(|text| !text.trim().is_empty())
+                .map(|text| text.into_owned())
+        })
+        .unwrap_or_else(|| "no diagnostic output".to_owned());
+    detail.trim().chars().take(512).collect()
+}
+
+pub(crate) async fn ensure_control_status() -> Result<Value> {
+    static START: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
+    match control_status().await {
+        Err(error) if can_start_hc(&error) => {}
+        status => return status,
+    }
+    let Ok(mut failure) = START.try_lock() else {
+        if let Some(message) = &*START.lock().await {
+            anyhow::bail!("{message}");
+        }
+        return control_status().await;
+    };
+    *failure = None;
+    let result = start_and_wait_for_status().await;
+    *failure = result.as_ref().err().map(|error| format!("{error:#}"));
+    result
+}
+
+async fn start_and_wait_for_status() -> Result<Value> {
+    let install = std::fs::File::open(crate::Paths::resolve()?.data)?;
+    let until = time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match install.try_lock_shared() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if time::Instant::now() < until => {
+                time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error).context("waiting for trp control install to start hc"),
+        }
+    }
+    match control_status().await {
+        Err(error) if can_start_hc(&error) => {
+            start_control_hc(&session(), &crate::hc::socket_path()?).await?
+        }
+        status => return status,
+    }
+    let deadline = time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match control_status().await {
+            Err(error) if can_start_hc(&error) && time::Instant::now() < deadline => {
+                time::sleep(Duration::from_millis(100)).await;
+            }
+            status => {
+                return status.context("herdr-core server start succeeded but hc is not ready");
+            }
+        }
+    }
+}
+
 fn set_control_identity(machine: &mut Machine, status: &Value) -> Result<()> {
     let id = status["core"]["id"]
         .as_str()
@@ -157,7 +321,7 @@ pub(crate) async fn read_health(
     route: Option<&str>,
 ) -> Result<health::HealthProbe> {
     if route.is_none() {
-        set_control_identity(machine, &control_status().await?)?;
+        set_control_identity(machine, &ensure_control_status().await?)?;
     }
     health::probe(machine, route).await
 }
@@ -194,7 +358,7 @@ pub(crate) async fn finish_health(
 pub(crate) fn record_health_failure(machine: &mut Machine, result: Result<()>) {
     if let Err(error) = result {
         machine.setup = MachineSetup::Failed {
-            message: error.to_string(),
+            message: format!("{error:#}"),
         };
         machine.connection = Connection::Offline;
     }

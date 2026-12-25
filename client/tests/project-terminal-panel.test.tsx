@@ -331,3 +331,19 @@ test("right sidebar arrows move from Roles through a live Project shell to Brows
   assert.deepEqual(focused, []);
   await arrow(terminal, "ArrowRight", button(tabs, "Browser"));
 });
+
+test("Find is attached to the focused Project Terminal and switching shells releases it", async t => {
+  const f = fixture();
+  const { view } = await f.open(t);
+  const input = view.querySelector<HTMLElement>(".project-terminal .xterm")!;
+  const key = () => input.dispatchEvent(new window.KeyboardEvent("keydown", { ctrlKey: true, key: "f", bubbles: true, cancelable: true }));
+  await act(async () => { key(); });
+  const find = () => view.querySelector('.project-terminal .pane-screen [placeholder="Find in terminal"]');
+  assert.ok(find());
+  assert.equal(document.activeElement, find());
+  await press(view, "Close find");
+  assert.equal(document.activeElement, input);
+  await act(async () => { key(); });
+  await press(view, "New project shell");
+  assert.equal(find(), null);
+});

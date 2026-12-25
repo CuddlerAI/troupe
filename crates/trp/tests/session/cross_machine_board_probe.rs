@@ -15,7 +15,7 @@ echo "$*" >> "$HOME/gh-probe.log"
 case "$*" in
  "auth status --hostname github.com --active") exit 0;;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --limit 1") echo '[]';;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid,isCrossRepository --head "*" --limit 50"|"pr list -R github.com/team/project --state all --json number,url,state,headRefOid --head "*" --limit 50") cat "$HOME/prs.json";;
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository --head "*" --limit 50") cat "$HOME/prs.json";;
  *) exit 4;;
 esac
 "#,

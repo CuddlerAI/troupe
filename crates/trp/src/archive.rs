@@ -1115,6 +1115,26 @@ mod tests {
     }
 
     #[test]
+    fn origin_only_integration_distinguishes_merged_and_unpushed_work() -> Result<()> {
+        let f = fixture();
+        let (tree, branch) = f.tree("rd");
+        git(&f.repo, &["branch", "-m", "main"]);
+        let scope = f.scope(&[&tree], &[(&branch, PullRequest::Unknown)]);
+        git(&tree, &["commit", "--allow-empty", "-m", "delivery"]);
+        assert_eq!(
+            problems(&scope)?,
+            [format!("{branch} has unpushed commits: 1")]
+        );
+        git(&tree, &["push", "origin", "HEAD:refs/heads/integration"]);
+        assert!(problems(&scope)?.is_empty());
+        clean(&scope)?;
+        assert!(!tree.exists());
+        assert!(!f.branch_exists(&branch));
+        assert!(!f.branch_exists("integration"));
+        Ok(())
+    }
+
+    #[test]
     fn dirty_trees_and_unpushed_commits_are_reported() {
         let f = fixture();
         let (path, branch) = f.tree("rd");

@@ -448,18 +448,63 @@ pub fn agent_prompt(agent: &str, text: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn review_options(input: &mut Value, opts: &std::collections::HashMap<&str, &str>) -> Result<()> {
+    for key in ["repo", "head", "dispatch"] {
+        if let Some(value) = opts.get(format!("--{key}").as_str()) {
+            input[key] = json!(value);
+        }
+    }
+    if let Some(value) = opts.get("--verdict") {
+        input["verdict"] = match *value {
+            "approved" => json!("approved"),
+            "changes-requested" => json!("changesRequested"),
+            _ => bail!("expected --verdict approved or changes-requested"),
+        };
+    }
+    for (flag, key) in [("--pr", "pr"), ("--supersedes", "supersedes")] {
+        if let Some(value) = opts.get(flag) {
+            input[key] = json!(
+                value
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid {flag} number"))?
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn confirm(agent: &str, args: &[&str]) -> Result<()> {
+    let opts = options(
+        args,
+        &["--dispatch", "--verdict", "--repo", "--pr", "--head"],
+    )?;
+    opts.get("--dispatch").context("expected --dispatch ID")?;
+    let mut input = json!({"agent":agent});
+    review_options(&mut input, &opts)?;
+    dispatch_command("pane.ok", input)
+}
+
 pub fn report_result(result: &str, args: &[&str]) -> Result<()> {
-    let opts = options(args, &["--file", "--dispatch"])?;
+    let opts = options(
+        args,
+        &[
+            "--file",
+            "--dispatch",
+            "--verdict",
+            "--repo",
+            "--pr",
+            "--head",
+            "--supersedes",
+        ],
+    )?;
     let mut input = json!({"result":result});
+    review_options(&mut input, &opts)?;
     if let Some(file) = opts.get("--file") {
         let path = from_working_directory(&env::current_dir()?, file);
         input["file"] = json!(
             path.to_str()
                 .context("conclusion file path must be UTF-8")?
         );
-    }
-    if let Some(dispatch) = opts.get("--dispatch") {
-        input["dispatch"] = json!(dispatch);
     }
     dispatch_command("agent.report", input)
 }

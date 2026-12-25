@@ -1,6 +1,6 @@
 import type { BrowserPreferenceApi, OpenResult } from "./browser-preference-api";
 import type { AppearanceApi } from "./appearance-api";
-import { browserOpenOptions, type BrowserApi, type BrowserShortcut, type BrowserSnapshot } from "./browser-api";
+import { browserOpenOptions, type BrowserApi, type BrowserFindShortcut, type BrowserFindResult, type BrowserShortcut, type BrowserSnapshot } from "./browser-api";
 import type { ControlDiagnosticKind, ControlApi } from "./control-profiles";
 import { externalClickAction } from "./external-link";
 import type { TrpTarget } from "./machine-api";
@@ -169,6 +169,20 @@ contextBridge.exposeInMainWorld("troupe", {
     clearSession: scope => ipcRenderer.invoke("browser:clearSession", scope),
     openExternal: async (scope, tabId) => { await openExternal("browser:openExternal", scope, tabId); },
     toggleDevTools: (scope, tabId) => ipcRenderer.invoke("browser:toggleDevTools", scope, tabId),
+    beginFind: (scope, tabId) => ipcRenderer.invoke("browser:beginFind", scope, tabId),
+    focusTab: (scope, tabId) => ipcRenderer.invoke("browser:focusTab", scope, tabId),
+    find: (scope, tabId, text, options) => ipcRenderer.invoke("browser:find", scope, tabId, text, options),
+    stopFind: (scope, tabId) => ipcRenderer.invoke("browser:stopFind", scope, tabId),
+    onFindShortcut(listener) {
+      const receive = (_event: Electron.IpcRendererEvent, shortcut: BrowserFindShortcut) => listener(shortcut);
+      ipcRenderer.on("browser:findShortcut", receive);
+      return () => { ipcRenderer.off("browser:findShortcut", receive); };
+    },
+    onFindResult(listener) {
+      const receive = (_event: Electron.IpcRendererEvent, result: BrowserFindResult) => listener(result);
+      ipcRenderer.on("browser:findResult", receive);
+      return () => { ipcRenderer.off("browser:findResult", receive); };
+    },
     onFocusAddress(listener) {
       const focus = () => listener();
       ipcRenderer.on("browser:focusAddress", focus);

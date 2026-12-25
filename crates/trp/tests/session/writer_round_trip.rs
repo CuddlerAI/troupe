@@ -643,6 +643,15 @@ fn writer_moves_with_cli_and_returns_with_profile_after_guard_retry() -> Result<
         |p| p["terminal"]["machineId"] == target && p["transferProgress"].is_null(),
     );
     assert_eq!(extra["currentProfileId"], temp_remote["id"]);
+    git(
+        &repo,
+        &[
+            "update-ref",
+            "refs/remotes/origin/integration",
+            "refs/heads/integration",
+        ],
+    );
+    git(&repo, &["branch", "-m", "integration", "main"]);
     add_panes::move_pane_online(&mut c, &db, id, &source_id)?;
     let back_to_first = wait_within(
         ROLE_LAUNCH_TIMEOUT,
@@ -651,5 +660,7 @@ fn writer_moves_with_cli_and_returns_with_profile_after_guard_retry() -> Result<
     );
     assert_eq!(back_to_first["currentProfileId"], local["id"]);
     assert_eq!(back_to_first["automaticModel"], false);
+    assert_eq!(git(&repo, &["branch", "--list", "integration"]), "");
+    expect_checkout(&source, &head, &index, &[0, 253, 6])?;
     Ok(())
 }

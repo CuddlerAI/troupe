@@ -91,11 +91,24 @@ def main():
     pr_set_child_subreaper = 36
     if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "setting PR_SET_CHILD_SUBREAPER")
-    core = subprocess.Popen(["/bin/sh", "-c", 'export TP_HC_CORE_PID=$$; exec hc serve'],
-                            stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        Path("core.pid.tmp").write_text(str(core.pid))
-        Path("core.pid.tmp").replace("core.pid")
+        if len(sys.argv) > 1:
+            binary = shutil.which("herdr-core")
+            if binary is None:
+                raise RuntimeError("herdr-core not found on PATH")
+            bindir = root / "bin"
+            bindir.mkdir(exist_ok=True)
+            (bindir / "herdr-core").symlink_to(Path(binary).resolve())
+            env = dict(os.environ, PATH=str(bindir), TROUPE_DATA_DIR=str(root / "data"),
+                       TROUPE_CONFIG_DIR=str(root / "config/troupe"))
+            del env["HC_SESSION"], env["HC_SOCKET"]
+            subprocess.Popen([sys.argv[1], "control"], env=env,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        else:
+            core = subprocess.Popen(["/bin/sh", "-c", 'export TP_HC_CORE_PID=$$; exec hc serve'],
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            Path("core.pid.tmp").write_text(str(core.pid))
+            Path("core.pid.tmp").replace("core.pid")
         sys.stdin.buffer.read()
     finally:
         finish_fixture(root)

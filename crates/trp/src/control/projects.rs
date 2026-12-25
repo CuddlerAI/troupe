@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::{Catalog, primary_repository};
+use crate::control::project_metrics;
 use crate::prepare::DirectoryResponse;
+use crate::project_branches::{Operation, Reply};
 use troupe_contract::{
     config::ProjectConfig,
     domain::Entity,
@@ -160,6 +162,130 @@ async fn browser_command<T: DeserializeOwned>(
     match directory_command(state, machine_id, &core, argv).await? {
         DirectoryResponse::Success(value) => Ok(value),
         DirectoryResponse::Invalid { invalid_input } => Err(Fault::invalid(invalid_input)),
+    }
+}
+
+fn branch_fault(kind: &str, message: &str) -> Fault {
+    Fault {
+        data: Some(json!({"kind":kind})),
+        ..Fault::invalid(message.into())
+    }
+}
+
+pub(super) async fn list_branches(
+    state: &Shared,
+    input: ListBranchesParams,
+) -> Result<Value, Fault> {
+    let project = state.borrow().accepted.project(&input.project_id.0)?;
+    let op = Operation::List {
+        integration: project.config.integration_branch.clone(),
+        fetch: input.fetch,
+    };
+    branch_command(state, &project, input.machine_id, input.repository, op).await
+}
+
+pub(super) async fn create_branch(
+    state: &Shared,
+    input: CreateBranchParams,
+) -> Result<Value, Fault> {
+    let project = state.borrow().accepted.project(&input.project_id.0)?;
+    let op = Operation::Create {
+        name: input.name,
+        base_ref: input.base_ref,
+        push: input.push,
+    };
+    branch_command(state, &project, input.machine_id, input.repository, op).await
+}
+
+pub(super) async fn push_branch(state: &Shared, input: PushBranchParams) -> Result<Value, Fault> {
+    let project = state.borrow().accepted.project(&input.project_id.0)?;
+    let op = Operation::Push { name: input.name };
+    branch_command(state, &project, input.machine_id, input.repository, op).await
+}
+
+async fn branch_command(
+    state: &Shared,
+    project: &Project,
+    machine: Option<MachineId>,
+    repository: Option<String>,
+    op: Operation,
+) -> Result<Value, Fault> {
+    let machine = machine
+        .as_ref()
+        .unwrap_or(&project.config.primary_machine_id);
+    let offline = || branch_fault("machineOffline", "Primary machine is offline.");
+    let unavailable = || {
+        branch_fault(
+            "repositoryUnavailable",
+            "The selected Git repository is unavailable.",
+        )
+    };
+    let (core, path) = {
+        let state = state.borrow();
+        let core = crate::db::machine_core(&state.store.db, machine)?;
+        let local = state.control_machine.as_ref().is_some_and(|id| {
+            id == machine
+                || core
+                    .as_deref()
+                    .is_some_and(|core| id.0.strip_prefix("machine:") == Some(core))
+        });
+        if !local {
+            let machines = state.store.machines()?;
+            let target = machines
+                .iter()
+                .find(|m| &m.id == machine || (core.is_some() && m.hc_machine_id == core));
+            if let Some(target) = target {
+                if !matches!(target.connection, Connection::Online) {
+                    return Err(offline());
+                }
+            } else if core.is_none()
+                || !project
+                    .config
+                    .repositories
+                    .iter()
+                    .any(|r| &r.machine_id == machine)
+            {
+                return Err(Fault::invalid("Machine is not registered.".into()));
+            }
+        }
+        let core = core.ok_or_else(offline)?;
+        let path = match repository {
+            Some(path) => path,
+            None => project_repository_on(&state, project, &core)?.ok_or_else(unavailable)?,
+        };
+        (core, path)
+    };
+    if !Path::new(&path).is_absolute() || path.chars().any(char::is_control) {
+        return Err(unavailable());
+    }
+    let mut peer = Peer::bounded(Duration::from_secs(65)).await?;
+    let MachineRoute::Address(on) = available_route(state, &mut peer, &core).await? else {
+        return Err(offline());
+    };
+    let argv = [
+        "trp",
+        "project-branches",
+        &path,
+        &serde_json::to_string(&op).map_err(anyhow::Error::from)?,
+    ];
+    let output = peer
+        .call("machine.exec", json!({"on":on, "argv":argv, "timeout":60}))
+        .await?;
+    match serde_json::from_str(&exec_output(output)?).context("Invalid branch command result")? {
+        Reply::List(list) => {
+            if list.has_origin && matches!(op, Operation::List { fetch: true, .. }) {
+                project_metrics::branches_changed(state, &project.id, &core, &path, None);
+            }
+            Ok(json!(list))
+        }
+        Reply::Write(result) => {
+            if let Operation::Create { name, .. } = &op {
+                project_metrics::branches_changed(state, &project.id, &core, &path, Some(name));
+            }
+            Ok(json!(result))
+        }
+        Reply::Unavailable => Err(unavailable()),
+        Reply::Rejected(reason) => Err(Fault::invalid(reason)),
     }
 }
 
@@ -359,6 +485,14 @@ pub(in crate::control) async fn probe_project_change(
         let create: troupe_contract::params::NewProject = super::super::params(req)?;
         (None, create.config)
     };
+    if id.is_some()
+        && !config.integration_branch.is_empty()
+        && crate::prepare::invalid_branch_name(&config.integration_branch)
+    {
+        return Err(Fault::invalid(
+            "integrationBranch must be a valid Git branch name.".into(),
+        ));
+    }
     let Some(repo) = primary_repository(&config) else {
         return Ok(());
     };

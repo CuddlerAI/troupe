@@ -89,6 +89,8 @@ for (const platform of ["darwin", "linux", "win32"]) {
       assert.deepEqual([...dialog.querySelectorAll("h3")].map(heading => heading.textContent),
         ["Global Navigation", "Right Sidebar", "Composer", "Context Menu & Dialogs"]);
       const keys = [...dialog.querySelectorAll("kbd")].map(key => key.textContent);
+      for (const label of ["Find", "Find next", "Find previous"]) assert.ok([...dialog.querySelectorAll("dt")].some(dt => dt.textContent === label));
+      for (const binding of mac ? ["⌘F", "⌘G", "⌘⇧G"] : ["Ctrl+F", "Ctrl+G", "Ctrl+Shift+G"]) assert.ok(keys.some(key => key?.includes(binding)));
       for (const binding of mac ? ["⌘K", "⌘/", "⌘⌥B", "⌘⇧R", "⌘⇧T", "⌘⇧E", "⌘↵", "⌥↑"] :
         ["Ctrl+K", "Ctrl+/", "Ctrl+Alt+B", "Ctrl+Shift+R", "Ctrl+Shift+T", "Ctrl+Shift+E", "Ctrl+↵", "Alt+↑"]) assert.ok(keys.includes(binding), binding);
       assert.ok(!keys.includes(mac ? "Ctrl+/" : "⌘/"));

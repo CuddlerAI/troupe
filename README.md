@@ -116,6 +116,17 @@ trp control install
 
 On Linux `arm64`, use `trp-aarch64-unknown-linux-musl`. The macOS binaries are `trp-aarch64-apple-darwin` and `trp-x86_64-apple-darwin`.
 
+`trp control install` starts Troupe's dedicated local `herdr-core` session (default `HC_SESSION=troupe`). To choose another session, set `TROUPE_HC_SESSION` when installing. The installer ignores the terminal's `HC_SESSION` and `HC_SOCKET`.
+
+`trp control` starts the session as needed on startup, after a reboot, or when the local socket stops accepting connections. If you explicitly set `HC_SOCKET` for the selected session at runtime, the socket owner manages startup.
+
+If the control plane Machine stays offline in **Machines & Models**, check the session on that Machine and start it if needed. If you installed `herdr-core` later, click **Retry** to check again.
+
+```sh
+HC_SESSION=troupe hc server status
+HC_SESSION=troupe hc server start
+```
+
 3. **Verify SSH and connect in Troupe.** Make sure a non-interactive SSH login can resolve both `trp` and `hc`. For an SSH alias named `devbox`, check from your Mac:
 
 ```sh
@@ -165,7 +176,7 @@ After `make install`, run `npx playwright-core install chromium-headless-shell`.
 
 | Command | Browser scenarios |
 | --- | --- |
-| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Roles and Project creation](client/tests/layout/roles-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [Settings shell](client/tests/layout/settings-layout.ts), [Light and Dark appearance](client/tests/layout/appearance-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
+| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Roles and Project creation](client/tests/layout/roles-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [Settings shell](client/tests/layout/settings-layout.ts), [Light and Dark appearance](client/tests/layout/appearance-layout.ts), [Find in view](client/tests/layout/find-in-page-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
 
 To reproduce a single scenario after the build, run `node` from the repository root with one of these entry points.
 
@@ -189,6 +200,7 @@ client/dist/tests/layout/skill-layout.js
 client/dist/tests/layout/plugin-layout.js
 client/dist/tests/layout/settings-layout.js
 client/dist/tests/layout/appearance-layout.js
+client/dist/tests/layout/find-in-page-layout.js
 client/dist/tests/layout/ui-baseline-layout.js
 ```
 

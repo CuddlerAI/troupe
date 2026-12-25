@@ -14,7 +14,7 @@ fn phase(c: &mut Client, session: &Value) -> Value {
     call(c, "session.get", json!({"id":session["id"]}))["phase"].clone()
 }
 
-fn fake_tools(core: &HcSession) -> Result<()> {
+pub(super) fn fake_tools(core: &HcSession) -> Result<()> {
     let gh = core.root().join("bin/gh");
     fs::write(
         &gh,
@@ -22,17 +22,20 @@ fn fake_tools(core: &HcSession) -> Result<()> {
 echo "$*" >> "$HOME/gh.log"
 [ -f "$HOME/gh-login" ] || exit 1
 case "$*" in
+ *",statusCheckRollup"*) [ ! -f "$HOME/deny-checks" ] || exit 1;;
+esac
+case "$*" in
  "auth status --hostname github.com --active") exit 0;;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid,isCrossRepository --head "*" --limit 50") cat "$HOME/prs.json";;
+ "pr view "*" -R github.com/team/project --json "*) cat "$HOME/pr-$3.json";;
  "pr close 7 -R github.com/team/project") sed -i 's/OPEN/CLOSED/g' "$HOME/prs.json"
   if [ -f "$HOME/hold-close" ]; then touch "$HOME/closed"; while [ ! -f "$HOME/finish-close" ]; do sleep .05; done; fi;;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --limit 1") [ -f "$HOME/gh-list-fail" ] && exit 1; echo '[]';;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --head "*" --limit 50")
-  if [ -f "$HOME/hold-poll" ]; then touch "$HOME/poll-started"; while [ ! -f "$HOME/closed" ]; do sleep .05; done; fi
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefOid"*" --limit 1") [ -f "$HOME/gh-list-fail" ] && exit 1; echo '[]';;
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository"*" --head "*" --limit 50")
+  if [ -f "$HOME/hold-poll" ] && [ ! -f "$HOME/poll-started" ]; then touch "$HOME/poll-started"; while [ ! -f "$HOME/closed" ]; do sleep .05; done; fi
   [ -f "$HOME/head-fail" ] && exit 5
   case "$*" in
    *"--head rd/topic --limit "*) cat "$HOME/topic.json"; exit;;
-   *"--head integration --limit "*) echo '[{"number":99,"url":"https://github.com/team/project/pull/99","state":"OPEN"}]'; exit;;
+   *"--head integration --limit "*) echo '[{"isCrossRepository":false,"number":99,"url":"https://github.com/team/project/pull/99","state":"OPEN"}]'; exit;;
   esac
   agent=$(echo "$*" | sed 's|.*--head troupe/\([^/]*\)/.*|\1|')
   if [ -f "$HOME/prs-$agent.json" ]; then cat "$HOME/prs-$agent.json"; else cat "$HOME/prs.json"; fi;;
@@ -49,7 +52,8 @@ echo "$*" >> "$HOME/glab.log"
 [ -f "$HOME/glab-login" ] || exit 1
 case "$*" in
  "api --hostname gitlab.example.org projects/group%2Fsub%2Frepo/merge_requests?state=all&per_page=1") echo '[]';;
- "api --hostname gitlab.example.org projects/group%2Fsub%2Frepo/merge_requests?state=all&per_page=50&source_branch="*) cat "$HOME/mrs.json";;
+ "api --hostname gitlab.example.org projects/group%2Fsub%2Frepo/merge_requests?state=all&per_page=50&source_branch="*" --paginate") cat "$HOME/mrs.json";;
+ "api --hostname gitlab.example.org projects/group%2Fsub%2Frepo/merge_requests/7/pipelines?per_page=1") cat "$HOME/pipelines.json";;
  *) exit 4;;
 esac
 "#,
@@ -313,6 +317,172 @@ fn a_role_terminal_cannot_deliver() -> Result<()> {
 }
 
 #[test]
+fn github_delivery_ci_retries_without_checks_when_rollup_is_denied() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fake_tools(&core)?;
+    fs::write(core.root().join("gh-login"), "")?;
+    fs::write(core.root().join("deny-checks"), "")?;
+    let url = "https://github.com/team/project/pull/7";
+    fs::write(
+        core.root().join("prs.json"),
+        json!([{
+            "number":7,"url":url,"state":"OPEN","headRefOid":"abc","isCrossRepository":false
+        }])
+        .to_string(),
+    )?;
+    let output = core
+        .command(TRP)
+        .env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin", core.root().display()),
+        )
+        .args(["probe-delivery", "github.com", "team/project", "rd/fix"])
+        .output()?;
+    let probe: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        probe["pullRequests"]["rd/fix"],
+        json!({
+            "branch":"rd/fix","prUrl":url,"state":"open","headSha":"abc"
+        })
+    );
+    let log = fs::read_to_string(core.root().join("gh.log"))?;
+    assert!(log.contains(
+        "mergedAt,closedAt,mergeCommit,isCrossRepository,statusCheckRollup --head rd/fix"
+    ));
+    assert!(log.contains("mergedAt,closedAt,mergeCommit,isCrossRepository --head rd/fix"));
+    Ok(())
+}
+
+#[test]
+fn open_pr_delivery_ci_broadcasts_without_repeating_board_events() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fs::write(
+        core.root().join("claude.json"),
+        r#"{"steps":[{"state":"idle"},{"capture_input":"task"},{"await_file":"never"}]}"#,
+    )?;
+    fs::write(
+        core.root().join("codex.json"),
+        json!({"steps":[
+            {"state":"idle"},{"await_file":"deliver"},
+            {"run":["sh","-c","echo done > result.md && trp deliver --file result.md"]},
+            {"await_file":"never"}
+        ]})
+        .to_string(),
+    )?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    let (_server, mut c) = control(&core);
+    let (session, wt, _) = hosted(&core, &mut c, GITHUB, "gh-login")?;
+    let mut observer = Client::connect(&core.root().join("data"));
+    observer.handshake("ci", None);
+    call(&mut observer, "events.resume", json!({}));
+    for (state, ci, activity) in [
+        ("PENDING", "running", "working"),
+        ("ERROR", "failed", "idle"),
+        ("PENDING", "running", "working"),
+        ("SUCCESS", "passed", "done"),
+    ] {
+        fs::write(core.root().join("prs.json"), json!([{
+            "number":7,"url":"https://github.com/team/project/pull/7","state":"OPEN",
+            "headRefOid":"abc","isCrossRepository":false,"statusCheckRollup":[{"__typename":"StatusContext","state":state}]
+        }]).to_string())?;
+        assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+        let read = |c: &mut Client| call(c, "worktree.get", json!({"id":wt["id"]}));
+        assert_eq!(read(&mut c)["deliveryBranches"][0]["ciStatus"], ci);
+        let timeout = std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let msg = observer.receive_with_timeout(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            let event = &msg["params"]["record"]["event"];
+            let value = &event["change"]["entity"]["value"];
+            if event["kind"] == "domainChanged"
+                && value["id"] == wt["id"]
+                && value["deliveryBranches"][0]["ciStatus"] == ci
+            {
+                break;
+            }
+        }
+        wait_within(
+            timeout,
+            || read(&mut c),
+            |w| w["activity"]["kind"] == activity,
+        );
+        if ci == "failed" {
+            fs::write(core.root().join("deliver"), "")?;
+            wait_for(|| phase(&mut c, &session), |p| p == "delivered");
+        }
+    }
+    assert_eq!(phase(&mut c, &session), "delivered");
+    let read = |c: &mut Client| call(c, "worktree.get", json!({"id":wt["id"]}));
+    let current = read(&mut c);
+    let branch = current["deliveryBranches"][0]["branch"].as_str().unwrap();
+    let mut direct = github_pr(7, branch, "OPEN");
+    direct["headRefOid"] = json!("abc");
+    direct["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+    fs::write(core.root().join("pr-7.json"), direct.to_string())?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+    assert_eq!(read(&mut c)["deliveryBranches"][0]["ciStatus"], "running");
+    assert_eq!(phase(&mut c, &session), "delivered");
+    direct.as_object_mut().unwrap().remove("statusCheckRollup");
+    fs::write(core.root().join("pr-7.json"), direct.to_string())?;
+    fs::write(core.root().join("deny-checks"), "")?;
+    assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+    let fallback = read(&mut c);
+    assert_eq!(fallback["deliveryBranches"][0]["state"], "open");
+    assert!(fallback["deliveryBranches"][0].get("ciStatus").is_none());
+    assert_eq!(phase(&mut c, &session), "delivered");
+    fs::remove_file(core.root().join("deny-checks"))?;
+    let mut lower = github_pr(6, branch, "OPEN");
+    lower["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+    direct["statusCheckRollup"] = json!([{"state":"SUCCESS"}]);
+    fs::write(
+        core.root().join("prs.json"),
+        json!([lower, direct]).to_string(),
+    )?;
+    assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+    let selected = read(&mut c);
+    assert_eq!(selected["deliveryBranches"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["deliveryBranches"][0]["ciStatus"], "passed");
+    assert_eq!(phase(&mut c, &session), "delivered");
+    fs::write(core.root().join("pr-6.json"), lower.to_string())?;
+    fs::write(core.root().join("pr-7.json"), direct.to_string())?;
+    fs::write(core.root().join("prs.json"), json!([lower]).to_string())?;
+    assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+    assert_eq!(
+        read(&mut c)["deliveryBranches"],
+        selected["deliveryBranches"]
+    );
+    assert_eq!(phase(&mut c, &session), "delivered");
+    fs::write(core.root().join("prs.json"), "[]")?;
+    assert_eq!(check(&mut c, &session)["hostingAccess"], "ready");
+    assert!(fs::read_to_string(core.root().join("gh.log"))?.contains("pr view 6 "));
+    assert_eq!(
+        read(&mut c)["deliveryBranches"],
+        selected["deliveryBranches"]
+    );
+    assert_eq!(phase(&mut c, &session), "delivered");
+    let history = call(
+        &mut c,
+        "board.read",
+        json!({"sessionId":session["id"],"mode":"events"}),
+    );
+    assert_eq!(
+        history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "prUpdated")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn merged_delivery_pr_moves_the_session_to_delivered() -> Result<()> {
     let core = HcSession::start()?;
     install(&core)?;
@@ -331,7 +501,7 @@ fn merged_delivery_pr_moves_the_session_to_delivered() -> Result<()> {
     let (session, wt, pane) = {
         fs::write(
             core.root().join("prs.json"),
-            json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"OPEN","headRefOid":"abc7"}])
+            json!([{"isCrossRepository":false,"number":7,"url":"https://github.com/team/project/pull/7","state":"OPEN","headRefOid":"abc7"}])
                 .to_string(),
         )?;
         hosted(&core, &mut c, GITHUB, "gh-login")?
@@ -380,6 +550,10 @@ fn merged_delivery_pr_moves_the_session_to_delivered() -> Result<()> {
     );
     assert_eq!(phase(&mut c, &session), "executing");
     assert_ne!(open["activity"]["kind"], "done");
+    fs::write(
+        core.root().join("pr-7.json"),
+        github_pr(7, &branch(&session, &pane), "CLOSED").to_string(),
+    )?;
     fs::write(core.root().join("head-fail"), "")?;
     let failed_from = fs::read_to_string(core.root().join("gh.log"))?
         .lines()
@@ -387,8 +561,8 @@ fn merged_delivery_pr_moves_the_session_to_delivered() -> Result<()> {
     fs::write(
         core.root().join("prs.json"),
         json!([
-            {"number":5,"url":"https://github.com/team/project/pull/5","state":"MERGED"},
-            {"number":9,"url":"https://github.com/team/project/pull/9","state":"OPEN"}
+            {"isCrossRepository":false,"number":5,"url":"https://github.com/team/project/pull/5","state":"MERGED"},
+            {"isCrossRepository":false,"number":9,"url":"https://github.com/team/project/pull/9","state":"OPEN"}
         ])
         .to_string(),
     )?;
@@ -444,8 +618,8 @@ fn merged_delivery_pr_moves_the_session_to_delivered() -> Result<()> {
     fs::write(
         core.root().join("prs.json"),
         json!([
-            {"number":5,"url":"https://github.com/team/project/pull/5","state":"MERGED"},
-            {"number":9,"url":"https://github.com/team/project/pull/9","state":"CLOSED"}
+            {"isCrossRepository":false,"number":5,"url":"https://github.com/team/project/pull/5","state":"MERGED"},
+            {"isCrossRepository":false,"number":9,"url":"https://github.com/team/project/pull/9","state":"CLOSED"}
         ])
         .to_string(),
     )?;
@@ -537,7 +711,7 @@ fn all_closed_delivery_prs_wait_for_the_user_before_a_working_role() -> Result<(
     );
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"}])
+        json!([{"isCrossRepository":false,"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"}])
             .to_string(),
     )?;
     check(&mut c, &session);
@@ -561,8 +735,8 @@ fn all_closed_delivery_prs_wait_for_the_user_before_a_working_role() -> Result<(
     fs::write(
         core.root().join("prs.json"),
         json!([
-            {"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"},
-            {"number":6,"url":"https://github.com/team/project/pull/6","state":"CLOSED"}
+            {"isCrossRepository":false,"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"},
+            {"isCrossRepository":false,"number":6,"url":"https://github.com/team/project/pull/6","state":"CLOSED"}
         ])
         .to_string(),
     )?;
@@ -593,7 +767,7 @@ fn all_closed_delivery_prs_wait_for_the_user_before_a_working_role() -> Result<(
     assert_eq!(notices(&core)?, 1);
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":4,"url":"https://github.com/team/project/pull/4","state":"OPEN"}])
+        json!([{"isCrossRepository":false,"number":4,"url":"https://github.com/team/project/pull/4","state":"OPEN"}])
             .to_string(),
     )?;
     check(&mut c, &session);
@@ -604,8 +778,8 @@ fn all_closed_delivery_prs_wait_for_the_user_before_a_working_role() -> Result<(
     fs::write(
         core.root().join("prs.json"),
         json!([
-            {"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"},
-            {"number":4,"url":"https://github.com/team/project/pull/4","state":"CLOSED"}
+            {"isCrossRepository":false,"number":3,"url":"https://github.com/team/project/pull/3","state":"CLOSED"},
+            {"isCrossRepository":false,"number":4,"url":"https://github.com/team/project/pull/4","state":"CLOSED"}
         ])
         .to_string(),
     )?;
@@ -620,6 +794,83 @@ fn all_closed_delivery_prs_wait_for_the_user_before_a_working_role() -> Result<(
         "working"
     );
     assert_eq!(notices(&core)?, 2);
+    Ok(())
+}
+
+#[test]
+fn gitlab_delivery_ci_queries_only_the_decisive_open_mr_and_degrades() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fake_tools(&core)?;
+    fs::write(core.root().join("glab-login"), "")?;
+    let probe = || -> Result<Value> {
+        let output = core
+            .command(TRP)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", core.root().display()),
+            )
+            .args([
+                "probe-delivery",
+                "gitlab.example.org",
+                "group/sub/repo",
+                "rd/fix",
+            ])
+            .output()?;
+        let result: Value = serde_json::from_slice(&output.stdout)?;
+        let branch = &result["pullRequests"]["rd/fix"];
+        let rows = result["allPullRequests"].as_array().unwrap();
+        let selected = rows.iter().find(|pr| pr["number"] == 7).unwrap();
+        assert_eq!(selected.get("ciStatus"), branch.get("ciStatus"));
+        assert!(
+            rows.iter()
+                .all(|pr| pr["number"] == 7 || pr.get("ciStatus").is_none())
+        );
+        Ok(branch.clone())
+    };
+    let mr = |iid: u64, state: &str| {
+        json!({
+            "iid":iid,"web_url":format!("https://gitlab.example.org/group/sub/repo/-/merge_requests/{iid}"),
+            "state":state,"sha":"abc","source_project_id":1,"target_project_id":1
+        })
+    };
+    let rows = core.root().join("mrs.json");
+    let pipelines = core.root().join("pipelines.json");
+    fs::write(
+        &rows,
+        json!([mr(5, "opened"), mr(7, "opened"), mr(9, "merged")]).to_string(),
+    )?;
+    for (status, expected) in [
+        ("created", "running"),
+        ("waiting_for_resource", "running"),
+        ("preparing", "running"),
+        ("pending", "running"),
+        ("running", "running"),
+        ("scheduled", "running"),
+        ("failed", "failed"),
+        ("success", "passed"),
+    ] {
+        fs::write(&pipelines, json!([{"status":status}]).to_string())?;
+        assert_eq!(probe()?["ciStatus"], expected, "{status}");
+    }
+    for value in ["[]", r#"[{"status":"canceled"}]"#, "invalid"] {
+        fs::write(&pipelines, value)?;
+        assert!(probe()?.get("ciStatus").is_none());
+    }
+    fs::remove_file(&pipelines)?;
+    let open = probe()?;
+    assert_eq!(open["state"], "open");
+    assert!(open.get("ciStatus").is_none());
+    for state in ["merged", "closed"] {
+        fs::write(&rows, json!([mr(7, state)]).to_string())?;
+        let pr = probe()?;
+        assert_eq!(pr["state"], state);
+        assert!(pr.get("ciStatus").is_none());
+    }
+    let log = fs::read_to_string(core.root().join("glab.log"))?;
+    let calls: Vec<_> = log.lines().filter(|l| l.contains("/pipelines")).collect();
+    assert_eq!(calls.len(), 12);
+    assert!(calls.iter().all(|l| l.ends_with("/7/pipelines?per_page=1")));
     Ok(())
 }
 
@@ -645,8 +896,8 @@ fn gitlab_delivery(scheme: &str) -> Result<()> {
     fs::write(
         core.root().join("mrs.json"),
         json!([
-            {"iid":1,"web_url":format!("{source}/1"),"state":"closed"},
-            {"iid":2,"web_url":url,"state":"merged","sha":"def2"}
+            {"source_project_id":1,"target_project_id":1,"iid":1,"web_url":format!("{source}/1"),"state":"closed"},
+            {"source_project_id":1,"target_project_id":1,"iid":2,"web_url":url,"state":"merged","sha":"def2"}
         ])
         .to_string(),
     )?;
@@ -767,7 +1018,15 @@ fn every_opened_branch_must_be_merged_or_closed_before_delivery() -> Result<()> 
         || call(&mut c, "pane.list", json!({})),
         |rows| rows.as_array().is_some_and(|ps| ps.len() == 2),
     );
-    let (first, second) = (&roles[0], &roles[1]);
+    let role = |name: &str| {
+        roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pane| pane["name"] == name)
+            .unwrap()
+    };
+    let (first, second) = (role("rd"), role("rd2"));
     let write_prs = |pane: &Value, rows: Value| {
         fs::write(
             core.root()
@@ -777,11 +1036,11 @@ fn every_opened_branch_must_be_merged_or_closed_before_delivery() -> Result<()> 
     };
     write_prs(
         first,
-        json!([{"number":1,"url":"https://github.com/team/project/pull/1","state":"MERGED"}]),
+        json!([{"isCrossRepository":false,"number":1,"url":"https://github.com/team/project/pull/1","state":"MERGED"}]),
     )?;
     write_prs(
         second,
-        json!([{"number":2,"url":"https://github.com/team/project/pull/2","state":"OPEN"}]),
+        json!([{"isCrossRepository":false,"number":2,"url":"https://github.com/team/project/pull/2","state":"OPEN"}]),
     )?;
     set_hosting(&mut c, &m["projectId"], GITHUB);
     let checked = call(&mut c, "project.checkHosting", json!({"id":m["projectId"]}));
@@ -800,10 +1059,17 @@ fn every_opened_branch_must_be_merged_or_closed_before_delivery() -> Result<()> 
     assert_eq!(phase(&mut c, &session), "executing", "{both}");
     write_prs(second, json!([]))?;
     check(&mut c, &session);
+    assert_eq!(phase(&mut c, &session), "executing");
+    fs::write(
+        core.root().join("pr-2.json"),
+        github_pr(2, &branch(&session, second), "CLOSED").to_string(),
+    )?;
+    check(&mut c, &session);
     let delivered = call(&mut c, "worktree.get", json!({"id":wt["id"]}));
     assert_eq!(
         delivered["deliveryBranches"],
-        json!([{"branch":branch(&session, first),"prUrl":"https://github.com/team/project/pull/1","state":"merged","headSha":null}])
+        json!([{"branch":branch(&session, first),"prUrl":"https://github.com/team/project/pull/1","state":"merged","headSha":null},
+            {"branch":branch(&session,second),"prUrl":"https://github.com/team/project/pull/2","state":"closed","headSha":"a".repeat(40)}])
     );
     assert_eq!(phase(&mut c, &session), "delivered");
     Ok(())
@@ -821,7 +1087,7 @@ fn manager_abandon_closes_the_delivery_pr_without_requesting_rework() -> Result<
         {"run":["sh","-c",r#"trp worktree abandon > "$HOME/abandoned""#]},{"state":"idle"},{"await_file":"never"}]}).to_string())?;
     fs::write(
         core.root().join("prs.json"),
-        json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"OPEN","isCrossRepository":false},{"number":8,"url":"https://github.com/team/project/pull/8","state":"OPEN","isCrossRepository":true}])
+        json!([{"number":7,"url":"https://github.com/team/project/pull/7","state":"OPEN","isCrossRepository":false,"statusCheckRollup":[{"state":"PENDING"}]},{"number":8,"url":"https://github.com/team/project/pull/8","state":"OPEN","isCrossRepository":true}])
             .to_string(),
     )?;
     let (_server, mut c) = control(&core);
@@ -856,6 +1122,9 @@ fn manager_abandon_closes_the_delivery_pr_without_requesting_rework() -> Result<
     assert_eq!(progress["status"], "completed", "{progress}");
     let record = call(&mut c, "archive.get", json!({"id":session["id"]}));
     assert_eq!(record["prs"][0]["state"], "closed");
+    for key in ["prs", "deliveryPrs"] {
+        assert!(record[key][0].get("ciStatus").is_none());
+    }
     assert!(
         fs::read_to_string(core.root().join("gh.log"))?
             .contains("pr close 7 -R github.com/team/project")
@@ -1011,7 +1280,7 @@ trp agent prompt rd Work --item second && touch "$HOME/issued""#]}, {"await_file
     let url = "https://github.com/team/project/pull/478";
     fs::write(
         core.root().join("topic.json"),
-        json!([{"number":478,"url":url,"state":"OPEN"}]).to_string(),
+        json!([{"isCrossRepository":false,"number":478,"url":url,"state":"OPEN"}]).to_string(),
     )?;
     let (_server, mut c) = control(local);
     let (session, wt, _) = hosted(core, &mut c, GITHUB, "gh-login")?;
@@ -1108,7 +1377,8 @@ fn new_open_pr_resumes_a_delivered_session_and_records_the_next_delivery() -> Re
         let url = format!("https://github.com/team/project/pull/{number}");
         fs::write(
             core.root().join(file),
-            json!([{"number":number,"url":url,"state":state}]).to_string(),
+            json!([{"isCrossRepository":false,"number":number,"url":url,"state":state}])
+                .to_string(),
         )?;
         assert_eq!(check(c, &session)["hostingAccess"], "ready");
         Ok(())
@@ -1214,7 +1484,7 @@ fn known_branch_cannot_be_claimed_by_a_second_worktree() -> Result<()> {
     let url = "https://github.com/team/project/pull/42";
     fs::write(
         core.root().join("topic.json"),
-        json!([{"number":42,"url":url,"state":"OPEN"}]).to_string(),
+        json!([{"isCrossRepository":false,"number":42,"url":url,"state":"OPEN"}]).to_string(),
     )?;
     let (_server, mut c) = control(&core);
     let manager = setup(&mut c, &core, "", json!([]));
@@ -1257,5 +1527,268 @@ fn known_branch_cannot_be_claimed_by_a_second_worktree() -> Result<()> {
     );
     assert_eq!(branches(&mut c, &w1)[0]["branch"], "rd/topic");
     assert_eq!(queries()? - before, 1, "Query each branch once per probe");
+    Ok(())
+}
+
+fn github_pr(number: u32, branch: &str, state: &str) -> Value {
+    let mut row = json!({"number":number,"state":state,"headRefName":branch,"baseRefName":"main","headRefOid":"a".repeat(40),
+        "url":format!("https://github.com/team/project/pull/{number}"),"isCrossRepository":false});
+    if state == "MERGED" {
+        row["mergedAt"] = json!("2026-12-02T00:00:00Z");
+        row["mergeCommit"] = json!({"oid":"b".repeat(40)});
+    }
+    if state != "OPEN" {
+        row["closedAt"] = json!("2026-12-02T00:00:00Z");
+    }
+    row
+}
+
+#[test]
+fn delivery_ci_preserves_ledger_metadata_when_listing_or_looking_up_by_number() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fake_tools(&core)?;
+    fs::write(core.root().join("gh-login"), "")?;
+    let probe = |action: &str, target: &str| -> Result<Value> {
+        let output = core
+            .command(TRP)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", core.root().display()),
+            )
+            .args([action, "github.com", "team/project", target])
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let mut open = github_pr(7, "rd/fix", "OPEN");
+    open["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+    let mut merged = github_pr(8, "rd/fix", "MERGED");
+    merged["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+    fs::write(
+        core.root().join("prs.json"),
+        json!([open, merged]).to_string(),
+    )?;
+    fs::write(core.root().join("pr-7.json"), open.to_string())?;
+    let listed = probe("probe-delivery", "rd/fix")?;
+    let rows = &listed["allPullRequests"];
+    assert_eq!(listed["pullRequests"]["rd/fix"]["ciStatus"], "running");
+    assert_eq!(rows[0]["ciStatus"], "running");
+    assert_eq!(rows[0]["baseRefName"], "main");
+    assert!(rows[1].get("ciStatus").is_none());
+    assert_eq!(rows[1]["mergeCommit"], merged["mergeCommit"]);
+    let direct = probe("probe-delivery-prs", "7")?;
+    assert_eq!(direct["allPullRequests"][0], rows[0]);
+    assert_eq!(direct["pullRequests"], listed["pullRequests"]);
+    fs::write(core.root().join("deny-checks"), "")?;
+    open.as_object_mut().unwrap().remove("statusCheckRollup");
+    fs::write(core.root().join("pr-7.json"), open.to_string())?;
+    let fallback = probe("probe-delivery-prs", "7")?;
+    let pr = &fallback["allPullRequests"][0];
+    assert_eq!(pr["state"], "open");
+    assert_eq!(pr["baseRefName"], "main");
+    assert!(pr.get("ciStatus").is_none());
+    let log = fs::read_to_string(core.root().join("gh.log"))?;
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("pr view 7 ") && line.contains("statusCheckRollup"))
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("pr view 7 ") && !line.contains("statusCheckRollup"))
+    );
+    Ok(())
+}
+
+fn archived_ledger(core: &HcSession, c: &mut Client, session: &Value) -> Result<Value> {
+    fs::write(core.root().join("archive"), "")?;
+    wait_until("delivery ledger archived", || {
+        phase(c, session) == "archived"
+    });
+    Ok(call(c, "archive.get", json!({"id":session["id"]})))
+}
+
+#[test]
+fn delivery_432_replaced_by_434_excludes_links_and_rejects_cycles_and_merged_sources() -> Result<()>
+{
+    let core = HcSession::start()?;
+    install(&core)?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    for (n, state) in [(432, "CLOSED"), (434, "MERGED"), (435, "CLOSED")] {
+        fs::write(
+            core.root().join(format!("pr-{n}.json")),
+            github_pr(n, "rd/old", state).to_string(),
+        )?;
+    }
+    super::fallback::script(
+        &core,
+        "claude",
+        json!([{"state":"idle"},{"capture_input":"task"},{"await_file":"report"},
+        {"run":["sh","-ec",r#"if trp report bad --supersedes 432; then exit 1; fi
+if trp report bad --pr 432 --supersedes 432; then exit 1; fi
+path=$(sed -n 's/.*Use \(.*\) as the result file.*/\1/p' "$HOME/task")
+echo wrong > "$path"
+if trp report bad --pr 432 --supersedes 434 --file "$path"; then exit 1; fi
+touch "$HOME/rejected""#]},
+        {"await_file":"continue-report"},
+        {"run":["sh","-ec",r#"path=$(sed -n 's/.*Use \(.*\) as the result file.*/\1/p' "$HOME/task")
+echo corrected > "$path"
+trp report 'See https://github.com/team/project/pull/409' --pr 434 --supersedes 432 --file "$path"
+touch "$HOME/replaced""#]},{"await_file":"hold"}]),
+        0,
+    )?;
+    super::fallback::script(
+        &core,
+        "codex",
+        json!([{"state":"working"},{"await_file":"replaced"},
+        {"run":["sh","-ec",r#"if trp delivery supersede 434 --by 432; then exit 1; fi
+trp delivery register --pr 435
+trp delivery supersede 435 --by 432
+if trp delivery supersede 432 --by 435; then exit 1; fi
+echo archived > results.md
+trp deliver --file results.md && touch "$HOME/managed""#]},
+        {"await_file":"archive"},{"run":["trp","archive"]},{"state":"idle"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let (_server, mut c) = control(&core);
+    let (session, _, _) = hosted(&core, &mut c, GITHUB, "gh-login")?;
+    fs::write(core.root().join("report"), "")?;
+    wait_until("rejected replacement", || {
+        core.root().join("rejected").exists()
+    });
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    let copied: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_artifact_files WHERE name='panes/rd/result.md')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(!copied, "A rejected replacement cannot publish a result");
+    fs::write(core.root().join("continue-report"), "")?;
+    wait_until("replacement chain", || core.root().join("managed").exists());
+    let record = archived_ledger(&core, &mut c, &session)?;
+    assert_eq!(record["outcome"], "merged");
+    let prs = record["deliveryPrs"].as_array().unwrap();
+    assert_eq!(
+        prs.iter()
+            .map(|p| p["number"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [432, 434, 435]
+    );
+    assert_eq!(prs[0]["supersededBy"]["number"], 434);
+    assert_eq!(prs[0]["state"], "closed");
+    assert!(prs[0]["mergedAt"].is_null());
+    assert_eq!(prs[1]["state"], "merged");
+    assert_eq!(prs[1]["targetBranch"], "main");
+    assert!(prs[1]["supersededBy"].is_null());
+    assert_eq!(prs[2]["supersededBy"]["number"], 432);
+    Ok(())
+}
+
+#[test]
+fn delivery_432_closed_alone_is_verified_conclusions_only() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let mut fork = github_pr(434, "rd/old", "MERGED");
+    fork["isCrossRepository"] = json!(true);
+    let mut closed = github_pr(432, "rd/old", "CLOSED");
+    closed.as_object_mut().unwrap().remove("headRefName");
+    fs::write(
+        core.root().join("prs.json"),
+        json!([closed, fork]).to_string(),
+    )?;
+    super::fallback::script(
+        &core,
+        "claude",
+        json!([{"state":"idle"},{"capture_input":"task"},{"await_file":"hold"}]),
+        0,
+    )?;
+    super::fallback::script(
+        &core,
+        "codex",
+        json!([{"state":"working"},{"await_file":"archive"},
+        {"run":["sh","-ec","echo archived > result.md && trp deliver --file result.md && trp archive"]},{"state":"idle"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let (_server, mut c) = control(&core);
+    let (session, _, _) = hosted(&core, &mut c, GITHUB, "gh-login")?;
+    let record = archived_ledger(&core, &mut c, &session)?;
+    assert_eq!(record["deliveryPrs"].as_array().unwrap().len(), 1);
+    assert_eq!(record["deliveryPrs"][0]["state"], "closed");
+    assert_eq!(record["outcome"], "conclusionsOnly");
+    assert_eq!(record["outcomeVerification"], "verified");
+    Ok(())
+}
+
+#[test]
+fn delivery_460_465_keeps_deleted_custom_branch_seen_only_at_report() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    super::fallback::script(
+        &core,
+        "claude",
+        json!([{"state":"idle"},{"capture_input":"task"},{"await_file":"switch"},
+        {"run":["sh","-ec",r#"original=$(git branch --show-current)
+git switch -c rd/topic
+trp report 'custom delivery'
+git switch "$original"
+git branch -d rd/topic
+touch "$HOME/switched""#]},{"await_file":"hold"}]),
+        0,
+    )?;
+    super::fallback::script(
+        &core,
+        "codex",
+        json!([{"state":"working"},{"await_file":"archive"},{"run":["trp","archive"]},{"state":"idle"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let (_server, mut c) = control(&core);
+    let (session, wt, _) = hosted(&core, &mut c, GITHUB, "gh-login")?;
+    fs::write(core.root().join("switch"), "")?;
+    wait_until("brief branch checkout", || {
+        core.root().join("switched").exists()
+    });
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM worktree_observed_branches WHERE worktree=? AND branch='rd/topic'",[wt["id"].as_str().unwrap()],|r|r.get::<_,u32>(0))?,1);
+    let first = github_pr(460, "rd/topic", "MERGED");
+    let mut second = github_pr(465, "rd/topic", "OPEN");
+    second["baseRefName"] = json!("release");
+    for rows in [
+        json!([first]),
+        json!([first, second]),
+        json!([first, second]),
+    ] {
+        fs::write(core.root().join("topic.json"), rows.to_string())?;
+        check(&mut c, &session);
+    }
+    assert_eq!(phase(&mut c, &session), "executing");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM worktree_delivery_prs", [], |r| r
+            .get::<_, u32>(0))?,
+        2
+    );
+    second = github_pr(465, "rd/topic", "MERGED");
+    second["baseRefName"] = json!("release");
+    fs::write(core.root().join("topic.json"), "[]")?;
+    fs::write(core.root().join("pr-465.json"), second.to_string())?;
+    check(&mut c, &session);
+    assert_eq!(phase(&mut c, &session), "delivered");
+    fs::write(core.root().join("gh.log"), "")?;
+    let record = archived_ledger(&core, &mut c, &session)?;
+    assert!(fs::read_to_string(core.root().join("gh.log"))?.contains("--head rd/topic "));
+    assert_eq!(record["outcome"], "merged");
+    assert_eq!(record["outcomeVerification"], "verified");
+    assert_eq!(record["integrationBranch"], "integration");
+    let prs = record["deliveryPrs"].as_array().unwrap();
+    assert_eq!(prs.len(), 2);
+    assert_eq!(record["prs"].as_array().unwrap().len(), 2);
+    for (pr, (n, target)) in prs.iter().zip([(460, "main"), (465, "release")]) {
+        assert_eq!(pr["number"], n);
+        assert_eq!(pr["targetBranch"], target);
+        assert_eq!(pr["state"], "merged");
+        assert_eq!(pr["mergeCommitSha"], "b".repeat(40));
+        assert!(pr["verifiedAt"].is_string());
+        assert!(pr["mergedAt"].is_string());
+    }
     Ok(())
 }

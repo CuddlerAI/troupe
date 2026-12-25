@@ -20,6 +20,7 @@ import "./workspace-sidebar-filter.css";
 import "./workspace-sidebar-rail.css";
 import "./desktop-updates.css";
 import "./shortcuts-modal.css";
+import "./find-bar.css";
 import "./toast-stack.css";
 import "./settings.css";
 import "./appearance.css";

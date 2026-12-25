@@ -919,6 +919,10 @@ mod tests {
             "kept": ["Kept: /work/a/rd (Uncommitted changes)", "Kept: /work/b/rd (Uncommitted changes)"]
         });
         let record = ArchiveRecord {
+            outcome_verification: None,
+            integration_branch: None,
+            delivery_prs: None,
+            reviews: None,
             session_id: session_id.clone(),
             archived_at: None,
             board_summary: None,

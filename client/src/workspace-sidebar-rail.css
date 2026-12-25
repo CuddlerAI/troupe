@@ -351,7 +351,7 @@
   line-height: 15px;
   white-space: nowrap;
 }
-.task-reason-chip.is-error {
+.task-reason-chip.is-error, .task-pr[data-ci="failed"] {
   color: color-mix(in srgb, var(--red) 65%, var(--foreground));
   background: color-mix(in srgb, var(--red) 16%, var(--background));
 }
@@ -363,6 +363,8 @@
   text-overflow: ellipsis;
 }
 .task-pr.merged { color: var(--green-foreground); background: var(--green-soft); }
+.task-pr[data-ci="running"] { color: var(--blue-foreground); background: var(--blue-soft); }
+.task-pr[data-ci="failed"] { font-weight: 600; box-shadow: inset 0 -2px var(--red); }
 .mini-role-dots { gap: 3px; min-height: 13px; background: var(--secondary); }
 .mini-role-dots .dot { width: 5px; height: 5px; border: none; animation: none; }
 .mini-role-dots .dot-ring { border: 1px solid var(--dim-foreground); }

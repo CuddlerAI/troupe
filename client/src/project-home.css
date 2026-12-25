@@ -223,7 +223,105 @@
   overflow: hidden;
 }
 .home-popover:focus { outline: none; }
-.home-branch-popover { width: min(420px, calc(100vw - 24px)); }
+.home-branch-popover {
+  width: min(396px, calc(100vw - 24px));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.home-branch-popover .home-popover-title { margin-right: auto; }
+.home-branch-popover :is(input, .field, .btn), .field:has(> .branch-trigger) { min-width: 0; }
+.home-branch-popover svg, .branch-trigger svg, .home-branch-tag svg { flex: none; }
+.branch-trigger { color: var(--cyan-foreground); }
+.home-branch-tag.problem, .home-branch-tag.problem:hover:not(:disabled), .branch-trigger.problem {
+  color: var(--amber-foreground);
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 36%, transparent);
+}
+.branch-body, .branch-controls, .branch-notice, .branch-detail, .branch-new, .branch-error { flex: none; }
+.branch-body { display: flex; flex-direction: column; min-width: 0; gap: 12px; padding: 12px; }
+.branch-controls { display: grid; padding: 10px 12px 8px; gap: 8px; }
+.branch-line, .branch-search, .branch-meta, .branch-actions, .branch-push {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.branch-line { justify-content: space-between; }
+.branch-search { position: relative; flex: 1; min-width: 0; }
+.branch-search > svg { position: absolute; left: 10px; color: var(--muted-foreground); pointer-events: none; }
+.branch-search input { padding-inline: 32px 28px; }
+.branch-search button { position: absolute; right: 6px; padding: 0; }
+.branch-controls .btn-sm { height: 31px; }
+.branch-options {
+  padding: 0 6px 6px;
+  min-height: 66px;
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.branch-choice {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  min-height: 44px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  gap: 8px;
+  text-align: left;
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  line-height: 1.36;
+}
+.branch-choice.active, .branch-bases .combo-item.active { background: var(--secondary); }
+.branch-choice.active { box-shadow: inset 0 0 0 1px var(--border); }
+.branch-choice > svg { color: var(--muted-foreground); }
+.branch-choice[aria-selected="true"] :is(svg, .branch-name), .branch-meta span { color: var(--cyan-foreground); }
+.branch-info, .branch-name, .branch-trigger > span, .branch-notice > span { flex: 1; min-width: 0; }
+.branch-name, .branch-trigger > span, .branch-new .btn span, .branch-missing strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.branch-meta, .branch-hint, .branch-detail {
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+.branch-meta { margin-top: 2px; }
+.branch-detail, .branch-notice { display: flex; align-items: flex-start; gap: 8px; }
+.branch-detail {
+  min-height: 54px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.branch-new { padding: 8px; border-top: 1px solid var(--border); }
+.branch-new .btn { justify-content: flex-start; width: 100%; }
+.branch-error { padding: 8px 12px; }
+.branch-notice {
+  background: var(--amber-soft);
+  color: var(--amber-foreground);
+  padding: 10px;
+  font-size: var(--text-sm);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.branch-missing { margin: 10px 12px 0; }
+.branch-notice .btn { background: var(--card); align-self: center; }
+.branch-notice p { margin: 4px 0 0; }
+.branch-actions { justify-content: flex-end; flex-wrap: wrap; }
+.branch-push { font-size: var(--text-sm); cursor: pointer; }
+.branch-push input { width: 14px; height: 14px; margin: 0; }
+.branch-push:has(input:disabled) { color: var(--muted-foreground); cursor: default; }
+.branch-bases { width: min(370px, calc(100vw - 24px)); font-size: var(--text-sm); }
+.home-branch-popover button:disabled { opacity: 1; color: var(--muted-foreground); background: var(--secondary); }
+@media (height <= 640px) {
+  .branch-body { padding-block: 8px; gap: 8px; }
+  .branch-controls { padding-block: 6px; gap: 4px; }
+  .branch-missing { margin-top: 6px; padding: 6px; font-size: var(--text-xs); }
+  .branch-detail { padding-block: 6px; min-height: 44px; }
+  .branch-options { min-height: 52px; }
+}
 .home-history-popover { width: min(368px, calc(100vw - 24px)); }
 .home-popover-head {
   flex: none;

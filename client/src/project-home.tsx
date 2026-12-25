@@ -1,17 +1,18 @@
-import { useCallback, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { FindSlot } from "./find-bar";
 import type { ControlClient } from "./control-client";
 import { CollectorApprovals } from "./collector-approvals";
 import { useConfirmDialog } from "./confirm-dialog";
 import { ContextMenu, type ContextMenuEntry } from "./context-menu";
 import { editMessage } from "./conversation-drafts";
-import { useEscapeHandler } from "./escape-stack";
-import { gitBranchError, useFormValidation } from "./form-validation";
+import { AnchoredPopover } from "./anchored-popover";
+import { IntegrationBranchPicker } from "./integration-branch-picker";
 import type { BoardChangeKind, BoardHistoryEntry, Project, ProjectBoardState, Snapshot } from "./generated/contract";
 import { Icon } from "./icons";
 import { findMachine, machineLabel, useControlMachineId } from "./machine-label";
 import { getTopModalDialog, subscribeModalDialogs } from "./modal-dialog";
 import { buildModelOptions } from "./model-spec";
-import { useOverlayPresence } from "./overlay-guard";
+import { formatRelativeTime } from "./relative-time";
 import { ProjectBoardStore } from "./project-board-store";
 import { ProjectHomeTeam, type TeamDraft } from "./project-home-team";
 import type { RepoConfigEdit } from "./repo-config";
@@ -21,7 +22,7 @@ import { useRequest } from "./use-request";
 import { WidgetCanvas } from "./widget-canvas";
 import { WidgetLibrary } from "./widget-library";
 
-type Editor = { kind: "branch"; value: string; revision: number } | ({ kind: "team" } & TeamDraft);
+type Editor = { kind: "branch"; target: string; revision: number } | ({ kind: "team" } & TeamDraft);
 
 const HISTORY_BADGES: Record<BoardChangeKind, { label: string; className: string }> = {
   layout: { label: "Layout", className: "badge" },
@@ -37,16 +38,6 @@ function boardHistory(board: ProjectBoardState): BoardHistoryEntry[] {
     kind: "layout" as const,
     label: "Project configuration changed",
   }));
-}
-
-function formatRelativeTime(createdAt: number, now = Date.now()) {
-  const diff = Math.max(0, now - createdAt);
-  if (diff < 60_000) return "Just now";
-  const minutes = Math.floor(diff / 60_000);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
 }
 
 function affectedConfigScopes(entries: readonly BoardHistoryEntry[]): string[] {
@@ -75,137 +66,6 @@ function isEditableTarget(target: EventTarget | null) {
   if (target.closest(".xterm, dialog[open]")) return true;
   if (target.isContentEditable) return true;
   return target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
-}
-
-function AnchoredPopover({
-  anchorRef,
-  fallbackAnchorRef,
-  exemptRefs,
-  align,
-  preferredWidth,
-  preferredHeight,
-  className,
-  label,
-  canDismiss = true,
-  focusOnOpen = false,
-  onDismiss,
-  children,
-}: {
-  anchorRef: RefObject<HTMLElement | null>;
-  fallbackAnchorRef?: RefObject<HTMLElement | null>;
-  exemptRefs?: readonly RefObject<HTMLElement | null>[];
-  align: "left" | "right";
-  preferredWidth: number;
-  preferredHeight: number;
-  className: string;
-  label: string;
-  canDismiss?: boolean;
-  focusOnOpen?: boolean;
-  onDismiss(): void;
-  children: ReactNode;
-}) {
-  const dismissRef = useRef(onDismiss);
-  dismissRef.current = onDismiss;
-  const canDismissRef = useRef(canDismiss);
-  canDismissRef.current = canDismiss;
-  const fallbackRef = useRef(fallbackAnchorRef);
-  fallbackRef.current = fallbackAnchorRef;
-  const exemptRef = useRef(exemptRefs);
-  exemptRef.current = exemptRefs;
-
-  useEscapeHandler(true, () => {
-    if (canDismissRef.current) dismissRef.current();
-  });
-  useOverlayPresence(true);
-
-  const bindPopover = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return;
-    const place = () => {
-      const primary = anchorRef.current;
-      const fallback = fallbackRef.current?.current ?? null;
-      const anchor = primary?.isConnected ? primary : (fallback?.isConnected ? fallback : null);
-      const pad = 12;
-      const minTop = 44;
-      const width = node.offsetWidth || preferredWidth;
-      const height = node.offsetHeight || preferredHeight;
-      if (anchor) {
-        const rect = anchor.getBoundingClientRect();
-        const desiredLeft = align === "right" ? rect.right - width : rect.left;
-        const left = Math.max(pad, Math.min(desiredLeft, window.innerWidth - width - pad));
-        const below = rect.bottom + 6;
-        const maxTop = Math.max(minTop, window.innerHeight - height - pad);
-        const top = Math.max(minTop, Math.min(below, maxTop));
-        node.style.left = `${left}px`;
-        node.style.top = `${top}px`;
-        node.style.maxHeight = `${Math.max(120, window.innerHeight - top - pad)}px`;
-      } else {
-        node.style.left = `${pad}px`;
-        node.style.top = `${minTop}px`;
-        node.style.maxHeight = `${Math.max(120, window.innerHeight - minTop - pad)}px`;
-      }
-    };
-    place();
-    if (focusOnOpen) node.focus({ preventScroll: true });
-    const onOutside = (event: PointerEvent) => {
-      if (!canDismissRef.current) return;
-      const target = event.target;
-      if (!(target instanceof window.Node)) return;
-      if (node.contains(target) || anchorRef.current?.contains(target)) return;
-      if (exemptRef.current?.some(ref => ref.current?.contains(target))) return;
-      const element = target instanceof window.Element ? target : target.parentElement;
-      if (element?.closest("dialog[open]")) return;
-      dismissRef.current();
-    };
-    document.addEventListener("pointerdown", onOutside, true);
-    window.addEventListener("resize", place);
-    window.addEventListener("scroll", place, true);
-    return () => {
-      document.removeEventListener("pointerdown", onOutside, true);
-      window.removeEventListener("resize", place);
-      window.removeEventListener("scroll", place, true);
-    };
-  }, [align, anchorRef, focusOnOpen, preferredHeight, preferredWidth]);
-
-  return <div ref={bindPopover} className={`home-popover ${className}`} role="dialog" aria-label={label} tabIndex={-1}>
-    {children}
-  </div>;
-}
-
-function BranchEditor({ value, saving, change, clearError, save, cancel }: {
-  value: string;
-  saving: boolean;
-  change(value: string): void;
-  clearError(): void;
-  save(): void;
-  cancel(): void;
-}) {
-  const id = useId();
-  const validation = useFormValidation({ branch: gitBranchError(value) });
-  return <form className="home-branch-editor" noValidate onSubmit={event => {
-    event.preventDefault();
-    if (saving) return;
-    clearError();
-    if (validation.validate(event.currentTarget)) save();
-  }}>
-    <div className="home-popover-head">
-      <label htmlFor={id} className="home-popover-title">Integration branch</label>
-      <button type="button" className="btn btn-ghost btn-xs home-popover-close" aria-label="Close branch editor"
-        disabled={saving} onClick={cancel}><Icon name="close" size={14} /></button>
-    </div>
-    <div className="home-popover-body">
-      <div className="field">
-        <div className="home-branch-controls">
-          <input id={id} className="input mono" autoFocus required value={value} disabled={saving}
-            {...validation.field("branch")} onChange={event => change(event.currentTarget.value)} />
-          <button type="submit" className="btn btn-sm btn-primary" disabled={saving}>Save branch</button>
-          <button type="button" className="btn btn-sm" disabled={saving} onClick={cancel}>Cancel</button>
-        </div>
-        {validation.error("branch")
-          ? <span className="field-error" id={validation.errorId("branch")}>{validation.error("branch")}</span>
-          : <span className="home-popover-hint">Applies to new Worktrees and auto-saves separately from layout.</span>}
-      </div>
-    </div>
-  </form>;
 }
 
 function HistoryPopover({
@@ -315,7 +175,6 @@ export function ProjectHome({
   const mainRef = useRef<HTMLElement | null>(null);
   const [handledOpenNonce, setHandledOpenNonce] = useState<number | null>(null);
   const consumedNonceRef = useRef<number | null>(null);
-  const branchButton = useRef<HTMLButtonElement>(null);
   const savePillButton = useRef<HTMLButtonElement>(null);
   const historyButton = useRef<HTMLButtonElement>(null);
   const pendingFocusUnsub = useRef<(() => void) | null>(null);
@@ -359,7 +218,9 @@ export function ProjectHome({
   const connection = machine?.connection ?? (primaryMachineId === controlId ? "online" : "unknown");
   const machineName = machineLabel(snapshot.machines, controlId, primaryMachineId);
   const path = repositories.find(location => location.machineId === primaryMachineId)?.path;
-  const branch = board?.integrationBranch ?? project.config.integrationBranch;
+  const branch = board?.integrationBranch ?? project.config.integrationBranch ?? "";
+  const branchTarget = JSON.stringify([project.id, primaryMachineId, path]);
+  if (editor?.kind === "branch" && editor.target !== branchTarget) setEditor(null);
   const entries = board ? boardHistory(board) : [];
 
   const taskManager = board?.managers.find(item => item.id === managerId) ?? board?.managers[0];
@@ -385,7 +246,6 @@ export function ProjectHome({
   }
 
   function closeEditor() {
-    if (editor?.kind === "branch") branchButton.current?.focus();
     if (editor?.kind === "team" && board) store.clearError();
     setEditor(null);
   }
@@ -555,10 +415,10 @@ export function ProjectHome({
     }
   }
 
-  async function saveBranch() {
-    if (!editor || editor.kind !== "branch" || !board || saving) return;
-    const saved = await store.updateBranch(editor.value.trim(), editor.revision);
-    if (saved || store.getSnapshot().board?.revision !== editor.revision) closeEditor();
+  async function saveBranch(value: string) {
+    if (!editor || editor.kind !== "branch" || !board || saving) return false;
+    const saved = await store.updateBranch(value, editor.revision);
+    return saved || store.getSnapshot().board?.revision !== editor.revision;
   }
 
   async function saveTeam(confirmRepoConfigPaths = false): Promise<boolean> {
@@ -651,21 +511,15 @@ export function ProjectHome({
             <span>No repository on primary machine</span>
           </span>}
           <span className="home-info-sep" aria-hidden="true" />
-          <button type="button" className="home-chip home-branch-tag mono" ref={branchButton}
-            aria-label="Edit integration branch" aria-haspopup="dialog" aria-expanded={editor?.kind === "branch"}
-            disabled={!board || saving} title={branch ? `Integration branch: ${branch}` : "Set integration branch"}
-            onClick={() => {
-              if (editor?.kind === "branch") closeEditor();
-              else if (board) {
-                setHistorySource(null);
-                setSplitMenu(null);
-                setEditor({ kind: "branch", value: board.integrationBranch, revision: board.revision });
-              }
-            }}>
-            <Icon name="git-branch" size={14} />
-            <span>{branch || "Set branch"}</span>
-            <Icon name="chevron-down" size={14} />
-          </button>
+          <IntegrationBranchPicker key={branchTarget} client={client} projectId={project.id} value={branch}
+            disabled={!board || saving} open={editor?.kind === "branch" && editor.target === branchTarget}
+            onOpen={() => {
+              if (!board) return;
+              setHistorySource(null);
+              setSplitMenu(null);
+              setEditor({ kind: "branch", target: branchTarget, revision: board.revision });
+            }}
+            onClose={closeEditor} onSelect={saveBranch} clearError={() => store.clearError()} />
           <button type="button" className="home-chip home-team-tag" aria-label="Edit roles"
             aria-haspopup="dialog" aria-expanded={editor?.kind === "team"} disabled={!team || saving}
             title={team ? `${project.config.name} Roles` : "Roles unavailable"}
@@ -726,6 +580,7 @@ export function ProjectHome({
     {error && editor?.kind !== "team" && <div className="home-feedback" role="alert">{error}
       {!board && <button type="button" className="btn btn-xs" disabled={loading} onClick={() => void store.refresh()}>Retry</button>}
     </div>}
+    <FindSlot area="project" />
     <div className="home-content">
       {board && <CollectorApprovals board={board} store={store} saving={saving} hasError={Boolean(error || creation.error)} />}
       {board ? <WidgetCanvas board={board} layout={optimisticLayout ?? board.layout} store={store} saving={saving} />
@@ -733,19 +588,6 @@ export function ProjectHome({
       {library && board && <WidgetLibrary board={board} store={store} saving={saving} taskAction={newWidgetTask} taskError={creation.error} boardError={error}
         onSaved={library.onSaved} close={() => setLibrary(null)} />}
     </div>
-    {editor?.kind === "branch" && <AnchoredPopover
-      anchorRef={branchButton}
-      align="left"
-      preferredWidth={420}
-      preferredHeight={148}
-      className="home-branch-popover"
-      label="Edit integration branch"
-      canDismiss={!saving}
-      onDismiss={closeEditor}
-    >
-      <BranchEditor value={editor.value} saving={saving}
-        change={value => setEditor({ ...editor, value })} clearError={() => store.clearError()} save={() => void saveBranch()} cancel={closeEditor} />
-    </AnchoredPopover>}
     {historySource && board && <HistoryPopover
       anchorRef={historySource === "pill" ? savePillButton : historyButton}
       fallbackAnchorRef={historyButton}

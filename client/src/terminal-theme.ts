@@ -20,6 +20,15 @@ export function terminalTheme(style: CSSStyleDeclaration): ITheme {
   return theme;
 }
 
+export function terminalFindColors() {
+  const style = window.getComputedStyle(document.documentElement);
+  const color = (name: string) => style.getPropertyValue("--terminal-find-" + name).trim();
+  return {
+    matchBackground: color("match"), activeMatchBackground: color("current"), activeMatchBorder: color("border"),
+    matchOverviewRuler: color("match"), activeMatchColorOverviewRuler: color("border"),
+  };
+}
+
 function lightSurface(state: AppearanceState) {
   return resolvedTheme(state) === "light" && state.terminalSurface === "match-theme";
 }

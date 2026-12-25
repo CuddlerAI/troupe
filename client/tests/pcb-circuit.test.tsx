@@ -52,7 +52,7 @@ test("the PCB resolves parallel packets to a crowded Role grid and opens the cli
 test("settled PCB signals preserve their traces and chip bubbles without moving packets", async t => {
   const { view, root } = mountCircuit(t);
   const roles: PcbRole[] = [{ roleId: "rd", roleName: "Developer", paneId: "p0", state: "done" }];
-  const settled: BoardEvent["kind"][] = ["reviewAccepted", "itemClosed", "delivered", "archived", "abandoned", "reported",
+  const settled: BoardEvent["kind"][] = ["reportAccepted", "reviewChangesRequested", "reviewApproved", "reviewAccepted", "itemClosed", "delivered", "archived", "abandoned", "reported",
     "handoffCompleted", "handoffFailed", "prUpdated", "unblocked", "itemCreated", "itemUpdated", "itemLinked", "worktreeStarted", "answerSent"];
   for (const kind of settled) {
     const event = { ...signal(kind), packet: "Result" };
@@ -64,7 +64,7 @@ test("settled PCB signals preserve their traces and chip bubbles without moving 
     assert.equal(trace.getAttribute("data-settled"), "true", kind);
     assert.equal(view.querySelector('[data-chip-id="pane:p0"] .pcb-bubble text')?.textContent, "Result", kind);
     assert.equal(view.querySelectorAll('[data-animated="true"]').length, 0, kind);
-    if (kind === "reviewAccepted" || kind === "itemClosed") assert.equal(trace.getAttribute("data-tone"), "green", kind);
+    if (kind === "reviewApproved" || kind === "itemClosed") assert.equal(trace.getAttribute("data-tone"), "green", kind);
   }
 });
 
@@ -105,4 +105,17 @@ test("an ongoing Handoff on a closed Pane leaves the Manager and an idle Role cl
   assert.equal(view.querySelector('[data-chip-id="group:rd"]')?.getAttribute("data-animated"), "false");
   assert.equal(view.querySelector('[data-kind="manager"]')?.getAttribute("data-animated"), "false");
   assert.equal(view.querySelectorAll(".pcb-packet").length, 0);
+});
+
+test("PCB separates report receipt, review verdicts and legacy signals", async t => {
+  const { view, root } = mountCircuit(t);
+  const roles: PcbRole[] = [{ roleId: "role:reviewer", roleName: "Reviewer", paneId: "p0", state: "done" }];
+  for (const [kind, label, tone] of [
+    ["reportAccepted", "Report received", "cyan"], ["reviewChangesRequested", "Changes requested", "amber"],
+    ["reviewApproved", "Review passed", "green"], ["reviewAccepted", "Accepted (legacy)", "neutral"],
+  ] as const) {
+    await act(() => root.render(<PcbCircuit roles={roles} signals={[signal(kind)]} onOpenChat={() => {}} />));
+    assert.equal(view.querySelector(".pcb-signal")?.getAttribute("data-tone"), tone);
+    assert.equal(view.querySelector('[data-chip-id="pane:p0"] .pcb-bubble text')?.textContent, label);
+  }
 });

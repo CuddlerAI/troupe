@@ -3,7 +3,7 @@ import test from "node:test";
 import { emptySnapshot } from "../src/domain-state";
 import type { Activity, DeliveryBranch, Manager, Pane } from "../src/generated/contract";
 import {
-  isDraftTask, loadSidebarGrouping, primaryDeliveryPr, projectMonogram, projectProgressSummary,
+  hasOpenPrCiFailed, hasOpenPrCiRunning, isDraftTask, isReadyToArchive, loadSidebarGrouping, primaryDeliveryPr, projectMonogram, projectProgressSummary,
   saveSidebarGrouping, SIDEBAR_GROUPING_KEY, sortWaitingTasks, taskBlockedBadge, taskProgressKind,
   taskSidebarLane, workspaceProgressSummary, type SidebarTaskStatus,
 } from "../src/sidebar-progress";
@@ -108,6 +108,45 @@ const github: DeliveryBranch = { branch: "rd/feature", state: "open", prUrl: "ht
 const gitlab: DeliveryBranch = { branch: "rd/docs", state: "merged", prUrl: "https://gitlab.com/example/app/-/merge_requests/42" };
 const next: DeliveryBranch = { branch: "rd/next", state: "open", prUrl: "https://github.com/example/app/pull/328" };
 const closed: DeliveryBranch = { branch: "rd/old", state: "closed", prUrl: "https://github.com/example/app/pull/300" };
+
+test("open PR CI runs before delivery, keeps archive hidden and never makes failure a block", () => {
+  const { session, worktree } = activeTask();
+  session.managerState = { kind: "known", activity: { kind: "idle" } };
+  for (const phase of ["executing", "delivered"] as const) {
+    session.phase = phase;
+    worktree.deliveryBranches = [{ ...github, ciStatus: "running" }];
+    assert.equal(taskProgressKind(session, worktree, []), "working");
+    assert.equal(isReadyToArchive(session, worktree, []), false);
+    assert.equal(taskProgressKind(session, worktree, [knownPane(blocked)]), "blocked");
+    for (const ciStatus of ["failed", "passed", undefined] as const) {
+      worktree.deliveryBranches = [{ ...closed, ciStatus: "running" }, { ...gitlab, ciStatus: "running" }, { ...github, ciStatus }];
+      assert.equal(taskProgressKind(session, worktree, []), phase === "delivered" ? "done" : "idle");
+      assert.equal(taskBlockedBadge(session, worktree, []), null);
+      assert.equal(isReadyToArchive(session, worktree, []), phase === "delivered");
+      assert.equal(taskProgressKind(session, worktree, [knownPane({ kind: "working" })]), "working");
+    }
+  }
+});
+
+test("open PR CI selects running before failed, then other open and merged PRs", () => {
+  const branches: DeliveryBranch[] = [
+    { ...gitlab, ciStatus: "running" }, { ...closed, ciStatus: "failed" },
+    { ...github, ciStatus: "passed" }, { ...next, ciStatus: "failed" },
+    { ...github, prUrl: "https://github.com/example/app/pull/329", ciStatus: "running" },
+  ];
+  const worktree = { deliveryBranches: branches };
+  assert.deepEqual(primaryDeliveryPr(worktree), { label: "#329", url: branches[4].prUrl, state: "open", ciStatus: "running" });
+  assert.ok(hasOpenPrCiRunning(worktree));
+  assert.ok(hasOpenPrCiFailed(worktree));
+  branches.pop();
+  assert.equal(hasOpenPrCiRunning(worktree), false);
+  assert.deepEqual(primaryDeliveryPr(worktree), { label: "#328", url: next.prUrl, state: "open", ciStatus: "failed" });
+  branches.pop();
+  assert.equal(hasOpenPrCiFailed(worktree), false);
+  assert.deepEqual(primaryDeliveryPr(worktree), { label: "#327", url: github.prUrl, state: "open", ciStatus: "passed" });
+  branches.pop();
+  assert.deepEqual(primaryDeliveryPr(worktree), { label: "!42", url: gitlab.prUrl, state: "merged" });
+});
 
 test("the first open PR takes precedence over merged and closed deliveries", () => {
   const deliveryBranches = [closed, gitlab, github, next];

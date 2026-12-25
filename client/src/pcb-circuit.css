@@ -20,6 +20,7 @@
   stroke-linejoin: round;
 }
 .pcb-signal { color: var(--pcb-cyan); }
+.pcb-signal[data-tone=neutral] { color: var(--pcb-chip-text); }
 .pcb-signal[data-tone=violet] { color: var(--pcb-violet); }
 .pcb-signal[data-tone=amber] { color: var(--pcb-amber); }
 .pcb-signal[data-tone=red] { color: var(--pcb-red); }

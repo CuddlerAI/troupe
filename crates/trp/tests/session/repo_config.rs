@@ -91,6 +91,55 @@ fn isolation_reload_and_restore_keep_project_defaults_local() -> Result<()> {
 }
 
 #[test]
+fn branch_picker_save_and_undo_leave_the_manifest_and_git_branch_alone() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let repo = role_repo(&core, &[(".troupe/project.json", MANIFEST)])?;
+    let manifest = repo.join(".troupe/project.json");
+    let inode = fs::metadata(&manifest)?.ino();
+    let (_server, mut c) = control(&core);
+    let mut project = call(&mut c, "project.create", project_input(&core));
+    let id = project["id"].clone();
+    let board = call(&mut c, "projectBoard.get", json!({"projectId":id}));
+    let created = call(
+        &mut c,
+        "project.createBranch",
+        json!({"projectId":id,"name":"local/test","baseRef":"integration"}),
+    );
+    assert_eq!(created["createdLocally"], true);
+    let mut revision = board["revision"].clone();
+    for branch in ["local/test", "offline/draft"] {
+        let saved = call(
+            &mut c,
+            "project.updateIntegrationBranch",
+            json!({
+                "projectId":id,"expectedRevision":revision,"integrationBranch":branch
+            }),
+        );
+        revision = saved["revision"].clone();
+        assert_eq!(saved["integrationBranch"], branch);
+        assert_eq!(fs::read_to_string(&manifest)?, MANIFEST);
+    }
+    let undone = call(
+        &mut c,
+        "projectBoard.undo",
+        json!({"projectId":id,"expectedRevision":revision,"steps":2}),
+    );
+    assert_eq!(undone["integrationBranch"], "integration");
+    git(&repo, &["show-ref", "--verify", "refs/heads/local/test"]);
+    project["config"]["integrationBranch"] = json!("bad..branch");
+    assert_eq!(edit(&mut c, "project", &project)["error"]["code"], -32602);
+    project["config"]["integrationBranch"] = json!("manual/next");
+    assert_eq!(
+        edit(&mut c, "project", &project)["result"]["config"]["integrationBranch"],
+        "manual/next"
+    );
+    assert_eq!(fs::metadata(&manifest)?.ino(), inode);
+    assert_eq!(fs::read_to_string(&manifest)?, MANIFEST);
+    Ok(())
+}
+
+#[test]
 fn isolation_local_updates_ignore_external_changes_and_stale_fingerprints() -> Result<()> {
     let core = HcSession::start()?;
     install(&core)?;

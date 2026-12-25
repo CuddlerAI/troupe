@@ -393,6 +393,28 @@ test("the filter field keeps workspace search and clear separate with a Manager,
   }
 });
 
+test("open PR CI moves a quiet task between Running and Waiting without requesting input", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  const session = scenario.update({ name: "Review" });
+  const pr = { branch: "rd/review", state: "open", prUrl: "https://example.org/pull/42" } as const;
+  scenario.updateWorktree({ activity: { kind: "idle" }, deliveryBranches: [pr] });
+  const { view } = await openWorkspace(t, scenario.control, undefined, session.id);
+  const sidebar = view.querySelector("aside.sidebar")!;
+  for (const ciStatus of ["running", "failed", "passed"] as const) {
+    await act(async () => { scenario.updateWorktree({ deliveryBranches: [{ ...pr, ciStatus }] }); });
+    const lane = ciStatus === "running" ? "Running" : "Waiting";
+    const tag = button(sidebar, "Toggle " + lane + " tasks").closest(".task-lane")!.querySelector(".task-pr.open")!;
+    assert.equal(tag.textContent, "#42");
+    assert.equal(tag.getAttribute("data-ci"), ciStatus);
+    assert.ok(tag.getAttribute("title")?.includes("CI " + ciStatus));
+    assert.ok(tag.getAttribute("aria-label")?.includes("CI " + ciStatus));
+    assert.equal(sidebar.querySelectorAll(".task-reason-chip, .pending-pill, .wait-alert-dot, .rail-blocked").length, 0);
+  }
+  await act(async () => { scenario.updateWorktree({ deliveryBranches: [{ ...pr, state: "merged", ciStatus: "failed" }] }); });
+  assert.equal(sidebar.querySelector(".task-pr.merged")?.getAttribute("data-ci"), null);
+});
+
 test("an open PR with all Roles done stays in calm Waiting until delivery without a Draft / Idle lane", async t => {
   const scenario = sessionScenario();
   scenario.start();

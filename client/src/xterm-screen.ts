@@ -1,4 +1,7 @@
-import { themedTerminal } from "./terminal-theme";
+import { SearchAddon } from "@xterm/addon-search";
+import { appearance } from "./appearance";
+import type { StartFind } from "./dom-find";
+import { terminalFindColors, terminalTheme, themedTerminal } from "./terminal-theme";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
@@ -14,6 +17,7 @@ export class XtermScreen implements PaneScreen {
     cols: 80, rows: 24, scrollback: HISTORY_LINES, allowProposedApi: true, fontSize: 13,
     fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace',
   }));
+  private refreshAfterClear?: () => void;
   private fit = new FitAddon();
   private webgl?: WebglAddon;
   private accelerated = false;
@@ -34,7 +38,7 @@ export class XtermScreen implements PaneScreen {
       this.terminal.textarea?.addEventListener("focus", () => this.handlers?.focused());
       this.terminal.textarea?.addEventListener("blur", () => this.handlers?.blurred());
     }
-    this.observer.observe(container);
+    this.observer.observe(this.element);
     this.pane.setDisplayed(true);
     this.render();
     this.measure();
@@ -47,8 +51,77 @@ export class XtermScreen implements PaneScreen {
     };
   }
 
+  selection() {
+    return this.terminal.getSelection();
+  }
+
+  readonly startFind: StartFind = report => {
+    const term = this.terminal;
+    const highlightLimit = 1000;
+    let total = 0;
+    const install = () => {
+      const addon = new SearchAddon({ highlightLimit });
+      term.loadAddon(addon);
+      addon.onDidChangeResults(({ resultIndex, resultCount }) => {
+        total = resultCount;
+        const current = resultIndex < 0 && total > 0 ? null : resultIndex + 1;
+        report(total === highlightLimit ? { current, total, limited: true } : { current, total });
+      });
+      return addon;
+    };
+    let addon = install();
+    const selectionTheme = () => {
+      const colors = terminalFindColors();
+      const theme = term.options.theme;
+      term.options.theme = { ...theme, selectionBackground: colors.activeMatchBackground, selectionForeground: theme?.foreground };
+      return colors;
+    };
+    let decorations = selectionTheme();
+    const contrast = term.options.minimumContrastRatio;
+    term.options.minimumContrastRatio = 10;
+    let text = "";
+    let sensitive = false;
+    const search = (query: string, matchCase: boolean, step?: "next" | "previous") => {
+      if (!step) addon.clearDecorations();
+      text = query;
+      sensitive = matchCase;
+      if (!query) {
+        term.clearSelection();
+        report({ current: 0, total: 0 });
+        return;
+      }
+      const options = { caseSensitive: matchCase, decorations };
+      if (step === "previous") {
+        if (!addon.findPrevious(query, options) && total) addon.findPrevious(query, options);
+      } else addon.findNext(query, options);
+    };
+    this.refreshAfterClear = () => {
+      addon.dispose();
+      addon = install();
+      term.clearSelection();
+      search(text, sensitive);
+    };
+    const unsubscribe = appearance.subscribe(() => {
+      decorations = selectionTheme();
+      search(text, sensitive);
+    });
+    return {
+      search,
+      dispose: () => {
+        this.refreshAfterClear = undefined;
+        unsubscribe();
+        addon.clearDecorations();
+        addon.dispose();
+        term.clearSelection();
+        term.options.minimumContrastRatio = contrast;
+        term.options.theme = terminalTheme(window.getComputedStyle(document.documentElement));
+      },
+    };
+  };
+
   clear() {
     this.terminal.clear();
+    this.refreshAfterClear?.();
   }
 
   focus() {

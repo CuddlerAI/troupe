@@ -456,6 +456,18 @@ fn register(api: &mut impl ApiSink) {
         "project.probeDirectory",
         "Probe directory existence, Git work tree status and current branch on a Machine.",
     );
+    api.method::<ListBranchesParams, BranchListResult>(
+        "project.listBranches",
+        "List local and origin branches on the primary Machine or a draft repository, optionally fetching origin first.",
+    );
+    api.method::<CreateBranchParams, BranchWriteResult>(
+        "project.createBranch",
+        "Create a branch without checking it out and optionally push it to origin. Does not save Project settings.",
+    );
+    api.method::<PushBranchParams, BranchWriteResult>(
+        "project.pushBranch",
+        "Retry publishing an existing local branch to origin without creating or switching branches.",
+    );
     api.method::<ListDirectoriesParams, DirectoryListResult>(
         "project.listDirectories",
         "List up to 2000 visible subdirectories on a Machine, starting at its home directory by default. An optional query filters names by case-insensitive substring before the limit is applied.",
@@ -702,7 +714,15 @@ fn register(api: &mut impl ApiSink) {
     );
     api.method::<ConfirmDispatch, ()>(
         "pane.ok",
-        "Confirm the dispatch and clear its consecutive failures.",
+        "Accept the report, confirm any review verdict and clear consecutive failures.",
+    );
+    api.method::<RegisterDelivery, ()>(
+        "delivery.register",
+        "Register a delivery PR for this Worktree as Manager.",
+    );
+    api.method::<SupersedeDelivery, ()>(
+        "delivery.supersede",
+        "Record the replacement of an unmerged delivery PR as Manager.",
     );
     api.method::<FailDispatch, ()>("pane.fail", "Record failure for the Pane and dispatch.");
     api.method::<AnswerPane, ()>(

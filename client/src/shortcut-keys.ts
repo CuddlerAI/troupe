@@ -24,3 +24,15 @@ export function shortcutLabels(mac: boolean) {
   const shift = mac ? "⇧" : "Shift+";
   return { command, alt, shift, steer: command + "↵", editQueued: alt + "↑" };
 }
+
+export type FindShortcut = "open" | "next" | "previous";
+
+export function findShortcut(event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">, mac: boolean): FindShortcut | undefined {
+  if (event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (hasCommandModifier(event, mac)) {
+    if (key === "f" && !event.shiftKey) return "open";
+    if (key !== "g") return;
+  } else if (key !== "f3" || event.ctrlKey || event.metaKey) return;
+  return event.shiftKey ? "previous" : "next";
+}

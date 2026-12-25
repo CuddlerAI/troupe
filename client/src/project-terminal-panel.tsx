@@ -11,7 +11,7 @@ import type { Notify } from "./toast-stack";
 
 const noSubscription = () => () => {};
 const initialVersion = () => 0;
-const canFocusShell = () => !document.activeElement?.closest('[role="tablist"]');
+const canFocusShell = () => !document.activeElement?.closest('[role="tablist"], [data-find-bar]');
 
 function revealTab(tab: HTMLButtonElement | null) {
   tab?.scrollIntoView?.({ block: "nearest", inline: "nearest" });

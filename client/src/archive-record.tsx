@@ -1,3 +1,4 @@
+import { FindSlot } from "./find-bar";
 import { useState } from "react";
 import { formatFullArchiveTime, recordArchiveTime } from "./archive-time";
 import { useConfirmDialog } from "./confirm-dialog";
@@ -52,9 +53,10 @@ export function sortArchiveFiles(files: readonly ArchiveFile[], prefix = commonA
 }
 
 function archiveOutcomeLabel(record: ArchiveRecord, session: Session) {
+  if (record.outcome === "unknown") return "Unknown";
   if (record.outcome === "merged") return "Merged";
   if (record.outcome === "abandoned") return "Abandoned";
-  if (!session.worktreeId && !record.files.length && !record.prs.length) return "Archived draft";
+  if (!session.worktreeId && !record.files.length && !(record.deliveryPrs ?? record.prs).length) return "Archived draft";
   return "Conclusions only";
 }
 
@@ -69,19 +71,52 @@ export function ArchiveSummaryBar({ session, record, archiveSplitOpen, onToggle 
   onToggle(): void;
 }) {
   const archivedAt = recordArchiveTime(record);
+  const prs = record.deliveryPrs ?? record.prs;
   return <section className="archive-summary-bar" aria-label="Archive summary">
     <strong>Archive · {archiveOutcomeLabel(record, session)}</strong>
     {archivedAt && <span className="archive-summary-time"><Icon name="clock" size={14} />
       <time dateTime={archivedAt}>{formatFullArchiveTime(archivedAt)}</time>
     </span>}
     {record.files.length > 0 && <span>{countLabel(record.files.length, "file")}</span>}
-    {record.prs.length > 0 && <span>{countLabel(record.prs.length, "PR")}</span>}
+    {prs.length > 0 && <span>{countLabel(prs.length, "PR")}</span>}
     {record.pending.length > 0 && <span className="badge badge-amber">{record.pending.length} pending</span>}
     {record.leftovers.length > 0 && <span className="badge badge-amber">{countLabel(record.leftovers.length, "leftover")}</span>}
     <button type="button" className="btn btn-secondary btn-xs" aria-expanded={archiveSplitOpen} onClick={onToggle}>
       {archiveSplitOpen ? "Hide details" : "Details"}
     </button>
   </section>;
+}
+
+const deliveryLabels = { merged: "Merged", closed: "Closed", open: "Open", unknown: "Unknown" };
+const deliveryTones = { merged: "badge-green", closed: "", open: "badge-blue", unknown: "badge-amber" };
+const reviewLabels = { approved: "Passed", changesRequested: "Changes requested", unknown: "Unknown" };
+const reviewTones = { approved: "badge-green", changesRequested: "badge-amber", unknown: "" };
+
+function ArchiveDelivery({ record }: { record: ArchiveRecord }) {
+  const prs = record.deliveryPrs ?? record.prs;
+  const legacy = record.deliveryPrs == null || record.outcomeVerification === "legacy";
+  return <>
+    {legacy ? <p className="dim-copy">Legacy archive · unverified</p>
+      : record.outcomeVerification === "unverified" && <p><span className="badge badge-amber">Unverified</span> Hosting verification incomplete</p>}
+    {prs.length > 0 && <div className="archive-ledger">
+      <h3>Delivery PRs</h3>
+      {record.integrationBranch && <p className="dim-copy">Integration branch <code>{record.integrationBranch}</code></p>}
+      <ul aria-label="Delivery PRs">{prs.map(pr => <li key={pr.prUrl}>
+        <a href={pr.prUrl} title={pr.branch ?? pr.prUrl}>{"number" in pr ? "#" + pr.number : pr.branch}</a>
+        {"targetBranch" in pr && pr.targetBranch && <span>to <code>{pr.targetBranch}</code></span>}
+        <span className={"badge " + deliveryTones[pr.state]}>{deliveryLabels[pr.state]}</span>
+        {"supersededBy" in pr && pr.supersededBy && <span className="dim-copy">Superseded by #{pr.supersededBy.number}</span>}
+      </li>)}</ul>
+    </div>}
+    {record.reviews && record.reviews.length > 0 && <div className="archive-ledger">
+      <h3>Reviews</h3>
+      <ul aria-label="Reviews">{record.reviews.map(review => <li key={review.dispatchId} title={review.confirmedAt ?? review.recordedAt}>
+        {review.prNumber != null && <span title={review.repository ?? undefined}>#{review.prNumber}</span>}
+        {review.reviewedHeadSha && <code title={review.reviewedHeadSha}>{review.reviewedHeadSha.slice(0, 8)}</code>}
+        <span className={"badge " + reviewTones[review.verdict]}>{reviewLabels[review.verdict]}</span>
+      </li>)}</ul>
+    </div>}
+  </>;
 }
 
 export function ArchiveSplitPane({ client, session, record, panes, machines, onViewBoardReplay }: {
@@ -130,6 +165,7 @@ export function ArchiveSplitPane({ client, session, record, panes, machines, onV
     <header className="view-subbar">
       <strong>Archive record · {outcome}</strong>
     </header>
+    <FindSlot area="archive" />
     <div className="archive-split-body">
       {Array.from(pending, ([id, items]) => {
         const label = machineName(id);
@@ -152,12 +188,7 @@ export function ArchiveSplitPane({ client, session, record, panes, machines, onV
       </div>}
       {outcome === "Archived draft" && <p className="dim-copy">Archived before starting a Worktree. No conclusion files were recorded.</p>}
       {outcome === "Conclusions only" && !record.files.length && <p className="dim-copy">No conclusion files were recorded.</p>}
-      {record.prs.length > 0 && <div>
-        <h3>Delivery PRs</h3>
-        <ul aria-label="Delivery PRs">{record.prs.map(pr => <li key={pr.prUrl}>
-          <a href={pr.prUrl}>{pr.branch}</a> · {pr.state === "merged" ? "Merged" : pr.state === "closed" ? "Closed" : "Open"}
-        </li>)}</ul>
-      </div>}
+      <ArchiveDelivery record={record} />
       {record.files.length > 0 && <div>
         <h3>Result files</h3>
         <ul aria-label="Result files">{sortArchiveFiles(record.files, prefix).map(item => <li key={item.id}>

@@ -2529,10 +2529,13 @@ trp report verified --file "$path" && touch "$HOME/final-report""#]},
     assert_eq!(failed["detail"], "changes");
     let checked = events
         .iter()
-        .find(|e| e["kind"] == "reviewAccepted")
+        .find(|e| e["kind"] == "reportAccepted")
         .unwrap();
     assert_eq!(checked["dispatchId"], three);
     assert_eq!(checked["inputs"], reports[3]["outputs"]);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM dispatch_reviews WHERE verdict='unknown' AND recorded_by='system' AND receipt_state='confirmed'", [], |r|r.get::<_,i64>(0))?,1);
+    assert!(!events.iter().any(|e| e["kind"] == "reviewApproved"));
     Ok(())
 }
 

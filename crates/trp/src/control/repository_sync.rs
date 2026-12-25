@@ -24,10 +24,25 @@ pub(in crate::control) async fn command(
 }
 
 #[derive(Deserialize)]
-struct Revision {
-    sha: String,
+pub(in crate::control) struct Revision {
+    pub(in crate::control) sha: String,
     branch: Option<String>,
     remote: Option<String>,
+}
+
+pub(in crate::control) async fn describe_plan(
+    peer: &mut Peer,
+    on: Option<&str>,
+    plan: &Plan,
+) -> Result<Revision> {
+    describe(
+        peer,
+        on,
+        &plan.repository,
+        plan.baseline.as_deref().unwrap_or(&plan.integration),
+        plan.baseline.is_none(),
+    )
+    .await
 }
 
 async fn describe(
@@ -35,9 +50,15 @@ async fn describe(
     on: Option<&str>,
     repo: &Path,
     revision: &str,
+    integration: bool,
 ) -> Result<Revision> {
+    let op = if integration {
+        "describe-integration"
+    } else {
+        "describe"
+    };
     Ok(serde_json::from_str(
-        &command(peer, on, json!(["describe", repo, revision])).await?,
+        &command(peer, on, json!([op, repo, revision])).await?,
     )?)
 }
 
@@ -93,7 +114,9 @@ pub(in crate::control) async fn sync_commit(
     target_on: Option<&str>,
     target_repo: &Path,
 ) -> Result<String> {
-    let sha = describe(peer, source_on, source_repo, revision).await?.sha;
+    let sha = describe(peer, source_on, source_repo, revision, false)
+        .await?
+        .sha;
     let objects = inventory(peer, target_on, target_repo, &sha).await?;
     if !objects.present {
         transfer(
@@ -226,15 +249,7 @@ pub(in crate::control) async fn prepare_target(
         .find(|r| r.machine_id == *machine);
     let source_on = available_route(state, peer, &primary.core).await?;
     let source = match &source_on {
-        MachineRoute::Address(on) => Some(
-            describe(
-                peer,
-                on.as_deref(),
-                &primary.repository,
-                primary.baseline.as_deref().unwrap_or(&primary.integration),
-            )
-            .await?,
-        ),
+        MachineRoute::Address(on) => Some(describe_plan(peer, on.as_deref(), primary).await?),
         MachineRoute::Unavailable => None,
     };
     let mut plan = primary.clone();

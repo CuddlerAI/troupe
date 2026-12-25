@@ -116,6 +116,17 @@ trp control install
 
 Linux `arm64` 请使用 `trp-aarch64-unknown-linux-musl`；macOS 对应二进制为 `trp-aarch64-apple-darwin` 与 `trp-x86_64-apple-darwin`。
 
+`trp control install` 会自动启动 Troupe 专用的本机 `herdr-core` 会话（默认 `HC_SESSION=troupe`）。如需指定其他会话，请在安装时设置 `TROUPE_HC_SESSION`。安装程序会忽略当前终端的 `HC_SESSION` 和 `HC_SOCKET`。
+
+`trp control` 在启动时或本机 socket 无法连接时会按需启动该会话，Machine 重启后也能自动恢复。若在运行时为当前会话显式指定了 `HC_SOCKET`，则由该 socket 的管理方负责启动。
+
+若控制面 Machine 在 **Machines & Models** 中持续离线，可在该 Machine 上检查会话状态，必要时手动启动。如果之后才安装 `herdr-core`，点击 **Retry** 即可重新检查。
+
+```sh
+HC_SESSION=troupe hc server status
+HC_SESSION=troupe hc server start
+```
+
 3. **验证 SSH 并在 Troupe 中连接：** 确保非交互式 SSH 登录的 `PATH` 能找到 `trp` 与 `hc`。假设 SSH 别名为 `devbox`，在 Mac 上执行验证：
 
 ```sh

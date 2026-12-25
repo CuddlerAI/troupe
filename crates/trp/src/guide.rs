@@ -52,7 +52,7 @@ Coordinate Sessions, board items, on-demand Roles, dispatches, and verifications
 4. Wait for child Role updates with `trp wait`.
 5. Roles report back via `trp report <result> [--file <path>] [--dispatch <id>]`, forwarded as `<troupe from="<agent>">`.
 6. Verify every report explicitly:
-   - Accept: `trp pane ok <agent> --dispatch <id>`
+   - Accept the report, including a review requesting changes: `trp pane ok <agent> --dispatch <id>`
    - Request rework: `trp pane fail <agent> --dispatch <id> --reason <reason>`
 
 ## When to Load Detailed References
@@ -100,9 +100,15 @@ const DISPATCH_RETRY_CHAIN_REF: &str = r#"# Dispatch Verification and Retry Chai
   - `--repo <owner/repo> --pr <number>` targets a pull request review (accepted only for Reviewer Roles, with PR number >= 1).
 - The control plane validates `--item`, `--after-dispatch`, and `--repo`/`--pr` before creating dormant Role Panes or `git worktree` directories.
 
+## Delivery PRs
+- Coding Roles register delivery with `trp report <result> --pr <number> [--supersedes <old-pr>]`. Links in report text remain references.
+- Managers can use `trp delivery register --pr <number>` or `trp delivery supersede <old-pr> --by <new-pr>`. Only replace an unmerged PR. Hosting verification determines merge status and the actual target branch.
+
 ## Explicit Verification
-- Call `trp pane ok <agent> --dispatch <id>` once you confirm the Role's deliverable meets requirements; this resets consecutive failure counts for that dispatch.
-- Call `trp pane fail <agent> --dispatch <id> --reason <reason>` with a non-empty reason when rework is required.
+- Reviewers use `trp report <result> --dispatch <id> --verdict approved|changes-requested [--repo <owner/repo>] [--pr <number>] [--head <40-hex-sha>]`. Use the assigned repository, PR and HEAD. Omitted fields inherit the review target.
+- Call `trp pane ok <agent> --dispatch <id>` to acknowledge receipt and reset the failure count. This confirms the pending verdict, including requests for changes. A missing verdict is unknown.
+- To supply or override a Reviewer verdict, add `--verdict approved|changes-requested [--repo <owner/repo>] [--pr <number>] [--head <40-hex-sha>]` to `trp pane ok`. Approval applies to the reviewed HEAD. Only a verified merge completes the PR.
+- Call `trp pane fail <agent> --dispatch <id> --reason <reason>` with a non-empty reason when the reporting Role must redo the assignment. This invalidates a pending verdict.
 - When multiple dispatches are active or recent on one Pane, match the report to its exact `dispatch:<id>` before verifying.
 
 ## Chaining Retries and Automatic Fallback

@@ -156,7 +156,7 @@ trp report Verified --dispatch "$(cat "$HOME/two")" --file "$path" && touch "$HO
     let observe_pr = |state: &str| {
         fs::write(
             core.root().join("prs.json"),
-            json!([{"number":31,"url":pr,"state":state,"headRefOid":sha.trim()}]).to_string(),
+            json!([{"isCrossRepository":false,"number":31,"url":pr,"state":state,"headRefOid":sha.trim()}]).to_string(),
         )
     };
     observe_pr("OPEN")?;
@@ -210,7 +210,7 @@ trp report Verified --dispatch "$(cat "$HOME/two")" --file "$path" && touch "$HO
             "dispatchPending",
             "dispatched",
             "reported",
-            "reviewAccepted",
+            "reportAccepted",
             "itemClosed",
             "prUpdated",
             "delivered",
@@ -256,7 +256,7 @@ trp report Verified --dispatch "$(cat "$HOME/two")" --file "$path" && touch "$HO
         .unwrap();
     assert_eq!(verified["outputs"][0]["kind"], "artifactRef");
     assert_eq!(verified["outputs"][1]["value"], "Verified");
-    assert_eq!(fact("reviewAccepted")["inputs"], verified["outputs"]);
+    assert_eq!(fact("reportAccepted")["inputs"], verified["outputs"]);
     assert_eq!(fact("delivered")["outputs"][0]["label"], "result.md");
     assert_eq!(fact("archived")["detail"], "merged");
     assert_eq!(board["items"][0]["links"][0]["url"], pr);

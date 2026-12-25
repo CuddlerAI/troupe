@@ -230,6 +230,25 @@ pub(super) fn config_changed(state: &Shared, project: &str) {
     }
 }
 
+pub(super) fn branches_changed(
+    state: &Shared,
+    project: &ProjectId,
+    machine: &str,
+    repository: &str,
+    created: Option<&str>,
+) {
+    let relevant = {
+        let control = state.borrow();
+        control.project_metrics.active(&project.0)
+            && matches!(current_target(&control, project), Ok(Some(target))
+                if target.machine == machine && target.repository == repository
+                    && created.is_none_or(|name| name == target.branch))
+    };
+    if relevant {
+        schedule(state, project.clone(), Refresh::Manual);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Refresh {
     Inspect,

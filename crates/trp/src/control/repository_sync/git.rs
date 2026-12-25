@@ -5,27 +5,79 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn fetch_with_timeout(command: &mut Command, timeout: Duration) -> Result<bool> {
+pub(crate) fn fetch_with_timeout(command: &mut Command, timeout: Duration) -> Result<bool> {
+    Ok(run_with_timeout(command.stderr(Stdio::null()), timeout)?
+        .is_some_and(|out| out.status.success()))
+}
+
+pub(crate) fn run_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<Option<std::process::Output>> {
     use rustix::process::{Pid, Signal, kill_process_group};
     let mut child = command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()?;
+    let result = collect_output(&mut child, timeout);
+    if !matches!(result, Ok(Some(_))) {
+        if let Some(pid) = Pid::from_raw(child.id() as i32) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
+}
+
+fn collect_output(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<Option<std::process::Output>> {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use std::io::{ErrorKind, Read};
+    let mut pipe = child.stderr.take();
+    if let Some(pipe) = &pipe {
+        rustix::io::retry_on_intr(|| fcntl_setfl(pipe, OFlags::NONBLOCK))?;
+    }
+    let mut stderr = Vec::new();
+    let mut buffer = [0; 8192];
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.success());
+        let status = match child.try_wait() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            status => status?,
+        };
+        let mut read = 0;
+        if let Some(pipe) = &mut pipe {
+            match pipe.read(&mut buffer) {
+                Ok(n) => {
+                    read = n;
+                    stderr.drain(..(stderr.len() + n).saturating_sub(buffer.len()));
+                    stderr.extend_from_slice(&buffer[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(status) = status
+            && read == 0
+        {
+            return Ok(Some(std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr,
+            }));
         }
         if Instant::now() >= deadline {
-            let pid = Pid::from_raw(child.id() as i32).context("missing git process")?;
-            let _ = kill_process_group(pid, Signal::KILL);
-            child.wait()?;
-            return Ok(false);
+            return Ok(None);
         }
-        #[allow(clippy::disallowed_methods)]
-        std::thread::sleep(Duration::from_millis(25));
+        if read == 0 {
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -251,6 +303,22 @@ mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verbose_git_hooks_cannot_block_a_push_on_a_full_pipe() -> Result<()> {
+        let mut hook = Command::new("sh");
+        hook.args([
+            "-c",
+            "head -c 262144 /dev/zero >&2 && printf '! [remote rejected]' >&2",
+        ])
+        .stderr(Stdio::piped());
+        let output =
+            run_with_timeout(&mut hook, Duration::from_secs(3))?.context("push timed out")?;
+        assert!(output.status.success());
+        assert_eq!(output.stderr.len(), 8192);
+        assert!(output.stderr.ends_with(b"! [remote rejected]"));
         Ok(())
     }
 

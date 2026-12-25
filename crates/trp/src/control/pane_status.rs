@@ -1,5 +1,6 @@
 use super::*;
 use rusqlite::OptionalExtension;
+use std::collections::HashSet;
 use tokio::time::{Instant, sleep};
 
 const RETRY: Duration = Duration::from_millis(500);
@@ -1144,8 +1145,9 @@ pub(super) fn recover(state: &Shared) -> Result<()> {
     let state = state.clone();
     tokio::task::spawn_local(async move {
         let mut changes = state.borrow().changes.subscribe();
+        let mut ci_only = HashSet::new();
         loop {
-            let deadline = match summarize(&state) {
+            let deadline = match summarize(&state, &mut ci_only) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("Worktree status: {e:#}");
@@ -2335,6 +2337,13 @@ pub(super) fn seen(state: &Shared, input: Seen) -> Result<Value, Fault> {
     Ok(Value::Null)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivitySource {
+    Default,
+    CiOnly,
+    PaneDone,
+}
+
 fn aggregate<'a>(
     wt: &Worktree,
     session: &'a Session,
@@ -2342,7 +2351,7 @@ fn aggregate<'a>(
     asking: bool,
     hosting_ready: bool,
     branched: bool,
-) -> Result<(Activity, bool)> {
+) -> Result<(Activity, ActivitySource)> {
     let mut working = false;
     let mut done = false;
     for state in std::iter::once(&session.manager_state).chain(
@@ -2353,7 +2362,10 @@ fn aggregate<'a>(
         if let PaneState::Known { activity } = state {
             match activity {
                 Activity::Blocked { .. } => {
-                    return Ok((serde_json::from_value(json!(activity))?, false));
+                    return Ok((
+                        serde_json::from_value(json!(activity))?,
+                        ActivitySource::Default,
+                    ));
                 }
                 Activity::Working => working = true,
                 Activity::Done => done = true,
@@ -2369,19 +2381,24 @@ fn aggregate<'a>(
                 actions: vec![],
                 quota_exhausted: None,
             },
-            false,
+            ActivitySource::Default,
         ));
     }
     if working {
-        return Ok((Activity::Working, false));
+        return Ok((Activity::Working, ActivitySource::Default));
+    }
+    if wt.delivery_branches.iter().any(|pr| {
+        matches!(pr.state, PullRequestState::Open) && pr.ci_status == Some(CiStatus::Running)
+    }) {
+        return Ok((Activity::Working, ActivitySource::CiOnly));
     }
     if matches!(session.phase, SessionPhase::Delivered) {
-        return Ok((Activity::Done, false));
+        return Ok((Activity::Done, ActivitySource::Default));
     }
     if branched && !hosting_ready && done {
-        return Ok((Activity::Done, true));
+        return Ok((Activity::Done, ActivitySource::PaneDone));
     }
-    Ok((Activity::Idle, false))
+    Ok((Activity::Idle, ActivitySource::Default))
 }
 
 fn reworking(db: &rusqlite::Connection, wt: &Worktree, panes: &[Pane]) -> Result<bool> {
@@ -2426,7 +2443,8 @@ fn reworking(db: &rusqlite::Connection, wt: &Worktree, panes: &[Pane]) -> Result
     Ok(started)
 }
 
-fn summarize(state: &Shared) -> Result<Option<Duration>> {
+fn summarize(state: &Shared, previous_ci_only: &mut HashSet<String>) -> Result<Option<Duration>> {
+    let mut ci_only = HashSet::new();
     let mut s = state.borrow_mut();
     let mut deadline = None;
     let now = unix_ms() as i64;
@@ -2474,10 +2492,14 @@ fn summarize(state: &Shared) -> Result<Option<Duration>> {
                 .db
                 .execute("DELETE FROM delivery_rework WHERE worktree=?", [&wt.id.0])?;
         }
-        let (next, pane_done) =
+        let (next, source) =
             aggregate(&wt, &session, panes.iter(), asking, hosting_ready, branched)?;
+        if source == ActivitySource::CiOnly {
+            ci_only.insert(wt.id.0.clone());
+        }
         let waiting = matches!(wt.activity, Activity::Working)
-            && (pane_done || matches!(next, Activity::Idle));
+            && !previous_ci_only.contains(&wt.id.0)
+            && (source == ActivitySource::PaneDone || matches!(next, Activity::Idle));
         let start = if waiting {
             Some(since.unwrap_or(now))
         } else {
@@ -2507,12 +2529,98 @@ fn summarize(state: &Shared) -> Result<Option<Duration>> {
     if changed {
         publish(&s)?;
     }
+    *previous_ci_only = ci_only;
     Ok(deadline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_ci_works_ahead_of_done_but_never_overrides_blocked() -> Result<()> {
+        let mut wt = proptest_pane_status::dummy_worktree();
+        let mut session = test_session(&wt.session_id, &wt.id);
+        let activity = |wt: &Worktree, session: &Session| -> Result<Activity> {
+            Ok(aggregate(wt, session, std::iter::empty(), false, true, true)?.0)
+        };
+        for (state, ci) in [
+            ("open", "running"),
+            ("closed", "running"),
+            ("merged", "running"),
+            ("open", "failed"),
+            ("open", "passed"),
+        ] {
+            wt.delivery_branches = serde_json::from_value(json!([{
+                "branch":"rd/fix","prUrl":"https://github.com/team/project/pull/7","state":state,"ciStatus":ci
+            }]))?;
+            let running = state == "open" && ci == "running";
+            session.manager_state = PaneState::Known {
+                activity: Activity::Idle,
+            };
+            session.phase = SessionPhase::Executing;
+            assert_eq!(
+                json!(activity(&wt, &session)?)["kind"],
+                if running { "working" } else { "idle" }
+            );
+            session.phase = SessionPhase::Delivered;
+            assert_eq!(
+                json!(activity(&wt, &session)?)["kind"],
+                if running { "working" } else { "done" }
+            );
+            session.manager_state = PaneState::Known {
+                activity: blocked(BlockedReason::Question),
+            };
+            assert!(matches!(activity(&wt, &session)?, Activity::Blocked { .. }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_ci_ends_immediately_but_pane_work_keeps_idle_grace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = crate::control::test_state(dir.path())?;
+        let mut wt = proptest_pane_status::dummy_worktree();
+        let mut session = test_session(&wt.session_id, &wt.id);
+        state.borrow().store.db.execute(
+            "INSERT INTO worktree_machine_plans(worktree,session,is_primary,plan,status_ready)
+             VALUES(?,?,1,'{\"agents\":[]}',1)",
+            params![wt.id.0, session.id.0],
+        )?;
+        let mut ci_only = HashSet::new();
+        let mut observe =
+            |ci: Option<&str>, manager: Activity| -> Result<(Value, Option<Duration>)> {
+                session.manager_state = PaneState::Known { activity: manager };
+                wt.delivery_branches = serde_json::from_value(json!([{
+                    "branch":"rd/fix","prUrl":"https://github.com/team/project/pull/7",
+                    "state":"open","ciStatus":ci
+                }]))?;
+                {
+                    let mut s = state.borrow_mut();
+                    let tx = s.store.db.transaction()?;
+                    store::put(&tx, "session", &session.id.0, &session)?;
+                    store::put(&tx, "worktree", &wt.id.0, &wt)?;
+                    tx.commit()?;
+                }
+                let deadline = summarize(&state, &mut ci_only)?;
+                wt = store::get(&state.borrow().store.db, "worktree", &wt.id.0)?;
+                Ok((json!(wt.activity)["kind"].clone(), deadline))
+            };
+        for result in [Some("failed"), Some("passed"), None] {
+            assert_eq!(
+                observe(Some("running"), Activity::Idle)?,
+                (json!("working"), None)
+            );
+            assert_eq!(observe(result, Activity::Idle)?, (json!("idle"), None));
+        }
+        observe(Some("running"), Activity::Idle)?;
+        observe(Some("running"), Activity::Working)?;
+        assert_eq!(
+            observe(None, Activity::Idle)?,
+            (json!("working"), Some(IDLE_GRACE))
+        );
+        Ok(())
+    }
 
     #[test]
     fn default_screen_timing() {

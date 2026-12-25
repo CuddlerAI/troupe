@@ -4078,6 +4078,10 @@ test("Edit project settings offers one control machine in both selectors before 
 
 test("Edit project settings saves repository changes and keeps the draft after a rule conflict", limit, async t => {
   const { scenario, project } = roleConfigScenario();
+  scenario.control.handle("project.listBranches", () => ({
+    hasOrigin: true, syncedAt: Date.now(), defaultBaseRef: "integration",
+    branches: ["integration", "release"].map(name => ({ name, location: "both" as const, headSha: "abc1234", committedAt: 1 })),
+  }));
   const local = "machine:desk";
   scenario.storeMachine({ ...sshWorker, id: local, address: { kind: "desktop", clientId: "desk" } });
   const config = {
@@ -4112,6 +4116,13 @@ test("Edit project settings saves repository changes and keeps the draft after a
     prepareCommand: "make bootstrap\nmake setup", cleanupCommand: "make cleanup\nmake prune",
   };
   for (const key of Object.keys(edits) as (keyof typeof edits)[]) {
+    if (key === "integrationBranch") {
+      const trigger = find(dialog, "#edit-project-integrationBranch");
+      assert.equal(trigger.textContent, config[key]);
+      await click(trigger);
+      await click(find(dialog, ".branch-choice", edits[key]));
+      continue;
+    }
     if (key !== "name") assert.equal(field(key).value, config[key]);
     await type(field(key), edits[key]);
   }
@@ -4130,7 +4141,9 @@ test("Edit project settings saves repository changes and keeps the draft after a
   const message = find(dialog, "[role='alert']").textContent!;
   assert.match(message, /1001/);
   assert.match(message, /release approval/);
-  for (const [key, value] of Object.entries(edits)) assert.equal(field(key).value, value);
+  for (const [key, value] of Object.entries(edits)) {
+    assert.equal(key === "integrationBranch" ? find(dialog, "#edit-project-integrationBranch").textContent : field(key).value, value);
+  }
   assert.deepEqual(all<HTMLInputElement>(dialog, "[name='path']").map(input => input.value), repositories.map(repo => repo.path));
   const rules = "Keep the release branch protected\nRequire approval";
   await act(async () => scenario.storeProject({ ...project, config: { ...config, repository: "orchard-renamed" } }));
@@ -4454,14 +4467,23 @@ test("Edit project settings returns to invalid General fields without losing the
 });
 
 test("Edit project preserves row-specific errors and validates the optional integration branch", limit, async t => {
-  const { scenario } = projectSettingsScenario();
+  const { scenario, project } = projectSettingsScenario();
+  scenario.storeProject({ ...project, config: { ...project.config, integrationBranch: "main" } });
+  scenario.control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
   const { dialog, tab, save } = await openProjectSettings(t, scenario);
   const add = find(dialog, "button", "Add repository");
-  const optionalBranch = find<HTMLInputElement>(dialog, "[name='integrationBranch']");
+  async function editBranch() {
+    await click(find(dialog, "#edit-project-integrationBranch"));
+    return find<HTMLInputElement>(dialog, ".home-branch-editor input");
+  }
+  const optionalBranch = await editBranch();
+  assert.equal(optionalBranch.value, "main");
   await type(optionalBranch, "   ");
-  await checkBlurError(optionalBranch, add, /valid Git branch/i);
+  await checkBlurError(optionalBranch, find(dialog, "button", "Use branch"), /valid Git branch/i);
   await type(optionalBranch, "");
   assert.equal(optionalBranch.hasAttribute("aria-invalid"), false);
+  await click(find(dialog, "button", "Use branch"));
+  assert.equal(find(dialog, "#edit-project-integrationBranch").textContent, "Set branch");
   await click(add);
   await click(add);
   const paths = all<HTMLInputElement>(dialog, "input[name='path']").slice(-2);
@@ -4478,16 +4500,18 @@ test("Edit project preserves row-specific errors and validates the optional inte
   assert.equal(second.getAttribute("aria-describedby"), secondId);
   await type(second, "/srv/new");
   assert.equal(second.hasAttribute("aria-invalid"), false);
-  const branch = find<HTMLInputElement>(dialog, "[name='integrationBranch']");
+  const branch = await editBranch();
   await type(branch, "feature/invalid..branch");
-  await save();
+  await click(find(dialog, "button", "Use branch"));
   assert.ok(document.activeElement === branch);
   assert.match(document.getElementById(branch.getAttribute("aria-describedby")!)!.textContent!, /valid Git branch/i);
   assert.deepEqual(scenario.requests("project.update"), []);
   await type(branch, "");
   assert.equal(branch.hasAttribute("aria-invalid"), false);
+  await click(find(dialog, "button", "Use branch"));
   await save();
   assert.equal(scenario.requests("project.update").length, 1);
+  assert.equal(scenario.control.requests.find(req => req.method === "project.update")?.params.input.config.integrationBranch, "");
 });
 
 test("Edit project settings validates both tabs before saving and retries only the failed Team step", limit, async t => {

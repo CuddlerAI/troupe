@@ -1,3 +1,4 @@
+import { FindSlot } from "./find-bar";
 import { useState, type ReactNode } from "react";
 import { BrowserSettings } from "./browser-settings";
 import { AppearancePage } from "./appearance-controls";
@@ -107,14 +108,17 @@ export function SettingsView({
   }
 
   function topbar(title: string, description?: string, actions?: ReactNode) {
-    return <div className="topbar">
-      <div className="topbar-left">
-        {sidebarToggle}
-        <strong className="topbar-project">{title}</strong>
-        {description && <span className="settings-topbar-sub">{description}</span>}
+    return <>
+      <div className="topbar">
+        <div className="topbar-left">
+          {sidebarToggle}
+          <strong className="topbar-project">{title}</strong>
+          {description && <span className="settings-topbar-sub">{description}</span>}
+        </div>
+        {actions && <div className="topbar-right">{actions}</div>}
       </div>
-      {actions && <div className="topbar-right">{actions}</div>}
-    </div>;
+      <FindSlot area="settings" />
+    </>;
   }
 
   if (tab === "overview") {

@@ -24,6 +24,7 @@ const poses: Record<BoardEventKind, BotPose> = {
   worktreeStarted: "discussing", dispatchPending: "discussing", dispatched: "typing", dispatchUncertain: "blocked",
   blocked: "blocked", unblocked: "typing", answerSent: "discussing", answerUncertain: "blocked",
   handoffStarted: "handoff", handoffCompleted: "handoff", handoffFailed: "blocked", reported: "carrying",
+  reportAccepted: "done", reviewApproved: "done", reviewChangesRequested: "rework",
   reviewAccepted: "done", reworkRequested: "rework", prUpdated: "inspecting", delivered: "done",
   archived: "done", abandoned: "idle",
 };

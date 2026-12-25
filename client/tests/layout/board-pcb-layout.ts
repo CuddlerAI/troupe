@@ -4,7 +4,9 @@ import type { Locator, Page } from "playwright-core";
 import { developmentWorkflow } from "../board-workflows";
 import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
-import { eachWindow } from "./browser";
+import { checkUiBaseline, eachWindow } from "./browser";
+import { addProfile, showcaseScenario } from "./workspace-showcase";
+import type { BoardEvent } from "../../src/generated/contract";
 
 const sizes = ["800x600", "1320x840"];
 
@@ -192,11 +194,11 @@ async function checkCompletion(page: Page, scenario: ReturnType<typeof sessionSc
   }
   await pcb.locator('.pcb-chip[data-state="done"]').waitFor();
   await archive.waitFor();
-  const trace = pcb.locator('.pcb-signal[data-rev="7"][data-tone="green"][data-settled="true"] path');
+  const trace = pcb.locator('.pcb-signal[data-rev="7"][data-tone="neutral"][data-settled="true"] path');
   const drawn = await trace.evaluate(path => path instanceof SVGPathElement
     && path.getTotalLength() > 0 && getComputedStyle(path).stroke === getComputedStyle(path).color);
   assert.ok(drawn, "Accepted work must retain its colored trace");
-  await pcb.locator('.pcb-chip[data-kind="manager"] .pcb-bubble').getByText("Accepted", { exact: true }).waitFor();
+  await pcb.locator('.pcb-chip[data-kind="manager"] .pcb-bubble').getByText("Accepted (legacy)", { exact: true }).waitFor();
   assert.equal(await pcb.getAttribute("data-paused"), "false");
   assert.equal(await pcb.locator(".pcb-packet, .pcb-chip[data-animated=true]").count(), 0);
   await checkStaticChips(pcb.locator(".pcb-chip"));
@@ -221,10 +223,36 @@ async function checkCompletion(page: Page, scenario: ReturnType<typeof sessionSc
   console.log(size + " passed delivered dispatch, settled animation and archive or abandon pause");
 }
 
-async function checkArchive(page: Page, size: string) {
+const profile = {
+  machine: "gpu-box-01-prod-01-accelerator-remote-machine",
+  model: "gpt-5.4-codex-2026-03-05-extra-long-context",
+};
+
+async function ledgerShots(page: Page, size: string, out: string, view: string) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.locator('html[data-theme="' + colorScheme + '"]').waitFor();
+    const name = "ledger-" + size + "-" + colorScheme + "-" + view;
+    await checkUiBaseline(page, name);
+    const overflow = await page.locator(".archive-split-body, .archive-ledger, .archive-ledger li, .board-item-top").evaluateAll(
+      rows => rows.filter(row => row.scrollWidth > row.clientWidth + 1).map(row => row.textContent));
+    assert.deepEqual(overflow, [], name);
+    await page.screenshot({ path: join(out, name + ".png") });
+  }
+}
+
+async function archiveRow(page: Page, size: string) {
+  if (size === "800x600") {
+    await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
+    assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);
+  }
   const archived = page.locator(".archived-sessions");
   if (!(await archived.evaluate(el => el.hasAttribute("open")))) await archived.locator("summary").click();
-  const row = archived.getByRole("button", { name: "Retry failed uploads No date", exact: true });
+  return archived.getByRole("button", { name: "Retry failed uploads No date", exact: true });
+}
+
+async function checkArchive(page: Page, size: string, out: string) {
+  const row = await archiveRow(page, size);
   assert.equal(await row.count(), 1, "Show No date for a legacy archive without a timestamp");
   await row.click();
   const record = page.getByRole("region", { name: "Archive record" });
@@ -233,7 +261,8 @@ async function checkArchive(page: Page, size: string) {
   assert.equal(await record.count(), 0);
   await row.click({ button: "right" });
   await page.getByRole("menuitem", { name: "View archive", exact: true }).click();
-  await record.waitFor();
+  await record.getByText("Legacy archive · unverified").waitFor();
+  await ledgerShots(page, size, out, "legacy");
   assert.equal(await page.locator(".stage-split").getAttribute("data-active-view"), "chat");
   await page.getByRole("tablist", { name: "Right sidebar tabs" }).getByRole("tab", { name: "Archive", selected: true }).waitFor();
   await page.getByRole("button", { name: "Hide right sidebar" }).click();
@@ -259,6 +288,68 @@ async function checkArchive(page: Page, size: string) {
   assert.ok(await chat.evaluate(el => el === document.activeElement));
   assert.equal(await page.locator("[data-manager-input]").count(), 0);
   console.log(size + " passed archive context menu, read-only replay, history navigation and archive record entry");
+}
+
+function reviewedArchive() {
+  const scenario = sessionScenario();
+  scenario.start();
+  const control = showcaseScenario(scenario, profile);
+  scenario.update({ name: "Retry failed uploads" });
+  const repository = "example/app";
+  const pr = (number: number) => ({ number, repository, prUrl: "https://github.com/example/app/pull/" + number });
+  const reference = { kind: "pr", label: "Pull request", source: "GitHub", value: "example/app#434", available: true } as const;
+  const review = { paneId: "pane:review", prNumber: 434, repository, recordedAt: "2026-12-20T09:00:00Z" };
+  const base = { sessionId: "session:demo", from: scenario.managerId, to: review.paneId, inputs: [reference], outputs: [],
+    recordedAt: review.recordedAt, dispatchId: "dispatch:first" };
+  const events: BoardEvent[] = [
+    { ...base, rev: "1", kind: "dispatched", title: "Review retry handling" },
+    { ...base, rev: "2", kind: "reportAccepted", title: "Report accepted" },
+    { ...base, rev: "3", kind: "reviewChangesRequested", title: "Changes requested", detail: "changesRequested" },
+    { ...base, rev: "4", kind: "reviewApproved", title: "Review approved", dispatchId: "dispatch:final", detail: "approved" },
+    { ...base, rev: "5", kind: "prUpdated", title: "PR merged", dispatchId: null, detail: "merged", inputs: [],
+      outputs: [{ ...reference, value: pr(434).prUrl }] },
+  ];
+  control.setBoard(base.sessionId, { items: [], events, archiveSummary: {
+    finalRev: "5", archivedAt: "2026-12-20T10:00:00Z", keyMilestones: [], eventsPruned: false,
+    summary: { latestKind: "prUpdated", latestTitle: "PR merged", doneCount: 1, totalCount: 2 },
+    roleFinalStates: [{ paneId: review.paneId, roleId: "role:review", state: "done" }],
+  } });
+  scenario.archive({
+    outcome: "merged", outcomeVerification: "verified", integrationBranch: "integration", pending: [], files: [], prs: [],
+    leftovers: [], screens: [], summary: [], deliveryPrs: [
+      { ...pr(432), state: "closed", targetBranch: "integration", supersededBy: pr(434) },
+      { ...pr(434), state: "merged", targetBranch: "main" },
+    ], reviews: [
+      { ...review, dispatchId: base.dispatchId, reviewedHeadSha: "5e1f43dc".repeat(5), verdict: "changesRequested" },
+      { ...review, dispatchId: "dispatch:final", reviewedHeadSha: "ae5363da".repeat(5), verdict: "approved" },
+    ],
+  });
+  return control;
+}
+
+async function checkLedger(page: Page, size: string, out: string) {
+  const row = await archiveRow(page, size);
+  await row.click();
+  await page.getByRole("button", { name: "Details", exact: true }).click();
+  const record = page.getByRole("region", { name: "Archive record" });
+  await record.getByText("Superseded by #434").waitFor();
+  await record.getByText("Changes requested", { exact: true }).waitFor();
+  await record.getByText("Passed", { exact: true }).waitFor();
+  await ledgerShots(page, size, out, "archive");
+  await record.getByRole("button", { name: "View board replay" }).click();
+  const stage = page.locator(".board-stage");
+  if (await record.isVisible()) await page.getByRole("button", { name: "Hide right sidebar" }).click();
+  for (const [state, view] of [["Done", "merged"], ["In progress", "approved"], ["Blocked", "changes"]]) {
+    if (view !== "merged") await stage.getByRole("button", { name: "Previous step" }).click();
+    const card = stage.locator(".board-item-card").filter({ hasText: "#434" });
+    await card.getByText(state, { exact: true }).waitFor();
+    if (view === "merged") await stage.locator(".board-item-card").filter({ hasText: "#432" }).getByText("Closed").waitFor();
+    const reviewer = stage.locator(".pcb-chip").filter({ has: page.locator(".pcb-chip-name", { hasText: "review" }) });
+    await reviewer.getByText(view === "changes" ? "BLOCKED" : "DONE", { exact: true }).waitFor();
+    await card.scrollIntoViewIfNeeded();
+    await ledgerShots(page, size, out, view);
+  }
+  console.log(size + " verified delivery ledger, receipt and verdict states in both themes");
 }
 
 async function main() {
@@ -292,9 +383,11 @@ async function main() {
     scenario.start();
     const events = developmentWorkflow("session:demo", scenario.managerId);
     scenario.control.setBoard("session:demo", { items: [events.at(-1)!.itemAfter!], events });
+    addProfile(scenario, profile);
     scenario.archive({ outcome: "merged", pending: [], files: [], prs: [], leftovers: [], screens: [], summary: [] });
     return scenario.control;
-  }, checkArchive, undefined, sizes);
+  }, checkArchive);
+  await eachWindow(reviewedArchive, checkLedger);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

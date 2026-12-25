@@ -58,7 +58,9 @@ async function checkBrowserControls(browser: Locator) {
     const tabControls = [tabs.querySelector(".browser-tabs")!, add].map(rect);
     const controls = [...toolbar.querySelectorAll("input, button, a")].map(rect);
     const singleRow = controls.every(box => Math.abs((box.top + box.bottom) - (controls[0].top + controls[0].bottom)) < 2);
-    return panel.firstElementChild === tabs && tabs.nextElementSibling === toolbar && toolbar.nextElementSibling === page
+    const slot = toolbar.nextElementSibling;
+    const closed = slot?.matches('[data-find-host="page"]:empty') && slot.getBoundingClientRect().height === 0;
+    return panel.firstElementChild === tabs && tabs.nextElementSibling === toolbar && (slot === page || closed && slot?.nextElementSibling === page)
       && rows.every(withinPanel) && separate(rows) && tabControls.every(withinPanel) && separate(tabControls)
       && controls.length === 7 && singleRow && controls.every(withinPanel) && separate(controls)
       && toolbar.scrollWidth <= toolbar.clientWidth

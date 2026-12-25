@@ -674,6 +674,309 @@ exec "{}" "$@""#,
 }
 
 #[test]
+fn project_branches_follow_the_primary_machine_and_settings_overrides() {
+    let rig = Rig::new();
+    install_trp(&rig);
+    let repo = rig.remote.root().join("project with spaces");
+    git_repository(&rig.remote, &repo);
+    let server = rig.start();
+    let mut client = Client::connect(&rig.dir);
+    client.handshake("branches", None);
+    let worker = add_machine(&mut client);
+    let control = control_machine_id(&mut client);
+    let project = ok(
+        &mut client,
+        "project.create",
+        json!({
+            "name":"branches", "primaryMachineId":worker["id"], "integrationBranch":"missing",
+            "repositories":[{"machineId":worker["id"],"path":repo}]
+        }),
+    );
+    let id = &project["id"];
+    let list = "project.listBranches";
+    let local = ok(&mut client, list, json!({"projectId":id}));
+    assert_eq!(local["hasOrigin"], false);
+    assert_eq!(local["defaultBaseRef"], "main");
+    assert_eq!(local["branches"][0]["name"], "main");
+    assert_eq!(local["branches"][0]["location"], "local");
+    assert!(local["branches"][0]["headSha"].as_str().unwrap().len() >= 7);
+    assert!(local["branches"][0]["committedAt"].as_i64().unwrap() > 0);
+    assert!(local.get("syncedAt").is_none());
+    let alias = format!("machine:{}", worker["hcMachineId"].as_str().unwrap());
+    let by_alias = ok(&mut client, list, json!({"projectId":id,"machineId":alias}));
+    assert_eq!(by_alias["branches"], local["branches"]);
+
+    let target = rig.control.root().join("draft");
+    let git = |args: &[&str]| {
+        let out = rig.control.command("git").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-b", "main", "draft"]);
+    let draft = json!({"projectId":id,"machineId":control,"repository":target,"fetch":true});
+    let empty = ok(&mut client, list, draft.clone());
+    assert_eq!(empty["branches"], json!([]));
+    assert!(empty["defaultBaseRef"].is_null());
+    git(&[
+        "-C",
+        "draft",
+        "remote",
+        "add",
+        "origin",
+        repo.to_str().unwrap(),
+    ]);
+    git(&["-C", repo.to_str().unwrap(), "branch", "release/v1"]);
+    let before_fetch = ok(
+        &mut client,
+        list,
+        json!({"projectId":id, "machineId":control,"repository":target}),
+    );
+    assert!(before_fetch.get("syncedAt").is_none());
+    let fetched = ok(&mut client, list, draft.clone());
+    let sync_time = fs::metadata(target.join(".git/FETCH_HEAD"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(fetched["syncedAt"], sync_time);
+    assert_eq!(fetched["defaultBaseRef"], "origin/main");
+    assert_eq!(fetched["branches"][1]["name"], "release/v1");
+    assert_eq!(fetched["branches"][1]["location"], "origin");
+    git(&["-C", "draft", "remote", "set-head", "origin", "release/v1"]);
+    let preferred = ok(
+        &mut client,
+        list,
+        json!({"projectId":id, "machineId":control,"repository":target}),
+    );
+    assert_eq!(preferred["defaultBaseRef"], "origin/release/v1");
+    assert_eq!(preferred["syncedAt"], sync_time);
+    assert_eq!(preferred["branches"].as_array().unwrap().len(), 2);
+    git(&["-C", "draft", "branch", "main", "origin/main"]);
+    git(&[
+        "-C",
+        "draft",
+        "worktree",
+        "add",
+        "--detach",
+        "../linked",
+        "main",
+    ]);
+    let linked =
+        json!({"projectId":id,"machineId":control,"repository":rig.control.root().join("linked")});
+    assert!(
+        ok(&mut client, list, linked.clone())
+            .get("syncedAt")
+            .is_none()
+    );
+    git(&["-C", "linked", "fetch", "origin"]);
+    let linked_time = fs::metadata(target.join(".git/worktrees/linked/FETCH_HEAD"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert_eq!(ok(&mut client, list, linked)["syncedAt"], linked_time);
+    git(&["-C", "draft", "remote", "set-head", "origin", "main"]);
+    git(&["-C", repo.to_str().unwrap(), "branch", "-d", "release/v1"]);
+    let both = ok(&mut client, list, draft);
+    assert_eq!(both["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(both["branches"][0]["location"], "both");
+    assert_eq!(both["defaultBaseRef"], "main");
+    let created = ok(
+        &mut client,
+        "project.createBranch",
+        json!({
+            "projectId":id, "machineId":control,"repository":target,"name":"draft/local","baseRef":"main","push":false
+        }),
+    );
+    assert_eq!(created["pushed"], false);
+    git(&[
+        "-C",
+        "draft",
+        "show-ref",
+        "--verify",
+        "refs/heads/draft/local",
+    ]);
+    let original = ok(&mut client, list, json!({"projectId":id}));
+    assert_eq!(original["branches"], local["branches"]);
+    let plain = client.rpc(list, json!({"projectId":id,"repository":rig.remote.root()}));
+    assert_eq!(
+        plain["error"]["data"]["kind"], "repositoryUnavailable",
+        "{plain}"
+    );
+    for machine in ["machine:missing", "unknown-id"] {
+        let unknown = client.rpc(
+            list,
+            json!({"projectId":id,"machineId":machine,"repository":repo}),
+        );
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(unknown["error"]["message"], "Machine is not registered.");
+        assert!(unknown["error"]["data"]["kind"].is_null());
+    }
+    rig.disconnect_remote();
+    let offline = client.rpc(list, json!({"projectId":id}));
+    assert_eq!(
+        offline["error"]["data"]["kind"], "machineOffline",
+        "{offline}"
+    );
+    let alias_offline = client.rpc(list, json!({"projectId":id,"machineId":alias}));
+    assert_eq!(alias_offline["error"]["data"]["kind"], "machineOffline");
+    let board = ok(&mut client, "projectBoard.get", json!({"projectId":id}));
+    let saved = ok(
+        &mut client,
+        "project.updateIntegrationBranch",
+        json!({
+            "projectId":id,"expectedRevision":board["revision"],"integrationBranch":"manual/offline"
+        }),
+    );
+    assert_eq!(saved["integrationBranch"], "manual/offline");
+    let mut config = project["config"].clone();
+    config["integrationBranch"] = json!("draft/offline");
+    let saved = ok(
+        &mut client,
+        "project.update",
+        json!({"id":id,"config":config}),
+    );
+    assert_eq!(saved["config"]["integrationBranch"], "draft/offline");
+    drop(client);
+    drop(server);
+    rig.close();
+}
+
+#[test]
+fn project_branch_creation_and_push_retries_leave_the_checkout_and_config_intact() {
+    let rig = Rig::new();
+    install_trp(&rig);
+    let repo = rig.remote.root().join("repo");
+    git_repository(&rig.remote, &repo);
+    let git = |args: &[&str]| {
+        let out = rig
+            .remote
+            .command("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let server = rig.start();
+    let mut client = Client::connect(&rig.dir);
+    client.handshake("branch-create", None);
+    let worker = add_machine(&mut client);
+    let project = ok(
+        &mut client,
+        "project.create",
+        json!({
+            "name":"branches", "primaryMachineId":worker["id"], "integrationBranch":"main",
+            "repositories":[{"machineId":worker["id"],"path":repo}]
+        }),
+    );
+    let id = &project["id"];
+    let create = "project.createBranch";
+    let push = "project.pushBranch";
+    let input =
+        |name: &str, base: &str| json!({"projectId":id,"name":name,"baseRef":base,"push":true});
+    let local = ok(&mut client, create, input("local", "main"));
+    assert_eq!(local, json!({"createdLocally":true,"pushed":false}));
+    git(&["remote", "add", "origin", "../missing-origin.git"]);
+    let local_only = |name: &str| json!({"projectId":id,"name":name,"baseRef":"main","push":false});
+    assert_eq!(ok(&mut client, create, local_only("offline")), local);
+    assert_eq!(git(&["rev-parse", "offline"]), git(&["rev-parse", "HEAD"]));
+    git(&["update-ref", "refs/remotes/origin/cached", "HEAD"]);
+    for conflict in ["offline", "cached"] {
+        let reply = client.rpc(create, local_only(conflict));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already exists")
+        );
+    }
+    let denied = client.rpc(create, input("publish-offline", "main"));
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot verify")
+    );
+    assert!(git(&["branch", "--list", "publish-offline", "cached"]).is_empty());
+    git(&["remote", "remove", "origin"]);
+    git(&["init", "--bare", "../origin.git"]);
+    git(&["remote", "add", "origin", "../origin.git"]);
+    git(&["push", "origin", "main:refs/heads/release"]);
+    git(&["--git-dir=../origin.git", "branch", "uncached", "release"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "other",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(repo.join("draft"), "staged").unwrap();
+    git(&["add", "draft"]);
+    fs::write(repo.join("draft"), "unstaged").unwrap();
+    let status = git(&["status", "--porcelain"]);
+    for (name, from) in [
+        ("main", "main"),
+        ("release", "main"),
+        ("uncached", "main"),
+        ("bad..name", "main"),
+        ("-option", "main"),
+        ("new", "unknown"),
+        ("new", "main^"),
+        ("new", "--help"),
+    ] {
+        let reply = client.rpc(create, input(name, from));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert!(git(&["branch", "--list", "new"]).is_empty());
+    assert_eq!(
+        client.rpc(push, json!({"projectId":id,"name":"missing"}))["error"]["code"],
+        -32602
+    );
+    let result = ok(&mut client, create, input("from-origin", "origin/release"));
+    assert_eq!(result, json!({"createdLocally":true,"pushed":true}));
+    assert_eq!(git(&["rev-parse", "from-origin@{upstream}"]), base);
+    let hook = rig.remote.root().join("origin.git/hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let partial = ok(&mut client, create, input("integration/new", "main"));
+    assert_eq!(partial["createdLocally"], true);
+    assert_eq!(partial["pushed"], false);
+    assert!(!partial["pushError"].as_str().unwrap().is_empty());
+    assert_eq!(git(&["rev-parse", "integration/new"]), head);
+    let retry = json!({"projectId":id, "name":"integration/new"});
+    assert_eq!(ok(&mut client, push, retry.clone())["pushed"], false);
+    fs::remove_file(hook).unwrap();
+    for _ in 0..2 {
+        assert_eq!(ok(&mut client, push, retry.clone())["pushed"], true);
+        assert_eq!(git(&["rev-parse", "integration/new@{upstream}"]), head);
+    }
+    assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["status", "--porcelain"]), status);
+    assert_eq!(git(&["show", ":draft"]), "staged");
+    assert_eq!(fs::read_to_string(repo.join("draft")).unwrap(), "unstaged");
+    assert_eq!(
+        ok(&mut client, "project.get", json!({"id":id}))["config"]["integrationBranch"],
+        "main"
+    );
+    drop(client);
+    drop(server);
+    rig.close();
+}
+
+#[test]
 fn project_directories_use_the_selected_online_machine() {
     let rig = Rig::new();
     install_trp(&rig);

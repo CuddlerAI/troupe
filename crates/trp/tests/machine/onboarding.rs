@@ -70,7 +70,7 @@ esac
                 ),
             )
             .env("TROUPE_CONTROL_HOST", "server-only-alias")
-            .env("TROUPE_HC_SESSION", "tp-machine-login"),
+            .env("HC_SESSION", "tp-machine-login"),
     );
     let mut reader = Client::connect(dir.path());
     reader.handshake("reader", None);
@@ -99,13 +99,17 @@ fn start_machine_server(root: &Path) -> Process {
                 "PATH",
                 format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
             )
-            .env("TROUPE_HC_SESSION", "tp-machine-test"),
+            .env("HC_SESSION", "tp-machine-test"),
     )
 }
 
 #[test]
 fn control_machine_creation_is_idempotent_while_hc_is_offline() {
     let dir = TempDir::new().unwrap();
+    script(
+        &dir.path().join("herdr-core"),
+        "#!/bin/sh\necho \"$*\" >> \"$TROUPE_DATA_DIR/calls\"\nexit 1\n",
+    );
     let _server = start_machine_server(dir.path());
     let mut reader = Client::connect(dir.path());
     reader.handshake("reader", None);
@@ -114,9 +118,12 @@ fn control_machine_creation_is_idempotent_while_hc_is_offline() {
     let m = &first["result"];
     assert_eq!(m["connection"], "offline", "{first}");
     assert_eq!(m["setup"]["kind"], "failed", "{first}");
+    let cause = std::os::unix::net::UnixStream::connect(dir.path().join("no-hc.sock")).unwrap_err();
+    assert_eq!(m["setup"]["message"], format!("connect to hc: {cause}"));
     assert!(m["hcMachineId"].is_null());
     assert_eq!(reader.rpc("machine.create", input)["result"], *m);
     assert_eq!(reader.rpc("machine.list", json!({}))["result"], json!([m]));
+    assert!(!dir.path().join("calls").exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -1137,7 +1144,7 @@ else:
                 "PATH",
                 format!("{}:{}", home.display(), std::env::var("PATH").unwrap()),
             )
-            .env("TROUPE_HC_SESSION", "tp-machine-test"),
+            .env("HC_SESSION", "tp-machine-test"),
     );
     let mut client = Client::connect(home);
     client.handshake("test-model", None);
@@ -1270,7 +1277,7 @@ esac
                     std::env::var("PATH").unwrap()
                 ),
             )
-            .env("TROUPE_HC_SESSION", "tp-machine-rpc"),
+            .env("HC_SESSION", "tp-machine-rpc"),
     );
     let mut reader = Client::connect(dir.path());
     reader.handshake("rpc-client", None);

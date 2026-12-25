@@ -143,6 +143,27 @@ impl HcSession {
 
     #[track_caller]
     pub fn start_for(creator: &str) -> io::Result<Self> {
+        Self::start_inner(creator, None, |_| Ok(()))
+    }
+
+    #[track_caller]
+    pub fn start_via_control(
+        trp: &Path,
+        prepare: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            thread::current().name().unwrap_or("unnamed"),
+            Some(trp),
+            prepare,
+        )
+    }
+
+    #[track_caller]
+    fn start_inner(
+        creator: &str,
+        control: Option<&Path>,
+        prepare: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let parent = fixture_root()?;
         let root = tempfile::Builder::new()
             .prefix(fixture_prefix())
@@ -174,10 +195,17 @@ impl HcSession {
         let mut environment = session_env(root.path(), &name);
         environment.insert("TP_HC_FIXTURE_ROOT", parent.into_os_string());
         environment.insert("TP_HC_FIXTURE_CREATOR", creator.into());
+        prepare(root.path())?;
+        if control.is_some() {
+            let socket = root.path().join(format!("run/herdr-core/{name}.sock"));
+            SocketAddr::from_pathname(&socket)?;
+            environment.insert("HC_SOCKET", socket.into_os_string());
+        }
         let supervisor = isolated(root.path(), &environment, "python3.11")
             .process_group(0)
             .env("XDG_STATE_HOME", root.path().join("state"))
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("supervise.py"))
+            .args(control)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(fs::File::create(root.path().join("serve.log"))?)
@@ -196,6 +224,12 @@ impl HcSession {
                 return Err(io::Error::other(format!(
                     "fixture supervisor exited {status}"
                 )));
+            }
+            if control.is_some()
+                && session.pid == 0
+                && let Ok(peer) = core::Peer::connect(&session.socket())
+            {
+                fs::write(session.root().join("core.pid"), peer.pid.to_string())?;
             }
             if let Ok(id) = fs::read_to_string(session.root().join("core.pid")) {
                 session.pid = id.parse().map_err(io::Error::other)?;
@@ -228,7 +262,7 @@ impl HcSession {
         self.pid
     }
     pub fn socket(&self) -> PathBuf {
-        self.root().join("core.sock")
+        PathBuf::from(&self.environment["HC_SOCKET"])
     }
 
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {

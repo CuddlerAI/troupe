@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type
 import { flushSync } from "react-dom";
 import { gitBranchError, requiredPath, requiredText, useFormValidation } from "./form-validation";
 import { Icon } from "./icons";
+import { SettingsBranchPicker } from "./integration-branch-picker";
 import { TrackerUrlField } from "./tracker-url-field";
 import type { ControlClient } from "./control-client";
 import type { MachineCommands, Project, ProjectConfig, RepoLocation, Session, Snapshot, TeamConfig } from "./generated/contract";
@@ -257,6 +258,8 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
   }
 
   const primary = findMachine(machines, draft.primaryMachineId);
+  const repository = rows.find(row => row.machineId === draft.primaryMachineId ||
+    (primary && findMachine(machines, row.machineId) === primary))?.path ?? "";
   const commandMachineIds = new Set(machines.filter(machine => machine !== primary).map(machine => machine.id));
   if (controlId && !registeredControl) commandMachineIds.add(controlId);
   for (const id of Object.keys(draft.machineCommands ?? {})) commandMachineIds.add(id);
@@ -325,11 +328,15 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
         const Input = command ? "textarea" : "input";
         return <div className="field" key={field}>
           <label htmlFor={`edit-project-${field}`}>{projectFields[field]}</label>
-          <Input id={`edit-project-${field}`} className="input" name={field} value={draft[field] ?? ""}
-            {...(field === "integrationBranch" && validation.field(field))} onChange={event => {
+          {field === "integrationBranch" ? <SettingsBranchPicker key={JSON.stringify([project.id, draft.primaryMachineId, repository])}
+            client={client} projectId={project.id} value={draft.integrationBranch ?? ""}
+            settings={{ machineId: draft.primaryMachineId, repository, field: validation.field(field) }}
+            select={integrationBranch => setChanges(current => ({ ...current, integrationBranch }))} />
+          : <Input id={`edit-project-${field}`} className="input" name={field} value={draft[field] ?? ""}
+            onChange={event => {
             const value = event.currentTarget.value;
             setChanges({ ...changes, [field]: !value && command ? null : value });
-          }} />
+          }} />}
           {validation.error(field) && <span className="field-error" id={validation.errorId(field)}>{validation.error(field)}</span>}
         </div>;
       })}

@@ -39,6 +39,56 @@ fn expect_snapshots(client: &Client, project: &str, timeout: Duration) {
 }
 
 #[test]
+fn repairing_the_missing_integration_branch_refreshes_an_open_board() -> Result<()> {
+    for fetch in [false, true] {
+        let core = HcSession::start()?;
+        install(&core)?;
+        let repo = role_repo(&core, &[("app/main.rs", "fn main() {}")])?;
+        git(&repo, &["branch", "-m", "integration", "main"]);
+        if fetch {
+            git(&repo, &["init", "--bare", "../origin.git"]);
+            git(&repo, &["remote", "add", "origin", "../origin.git"]);
+            git(&repo, &["push", "origin", "HEAD:refs/heads/integration"]);
+            git(
+                &repo,
+                &["update-ref", "-d", "refs/remotes/origin/integration"],
+            );
+        }
+        let (_server, mut client) = control(&core);
+        let manager = setup(&mut client, &core, "", json!([]));
+        let project = manager["projectId"].as_str().unwrap();
+        let events = watch(&core.root().join("data"), "branch-repair");
+        let read = json!({"projectId": project});
+        call(&mut client, "projectBoard.get", read.clone());
+        expect_snapshots(&events, project, Duration::from_secs(10));
+        let missing = call(&mut client, "projectBoard.get", read.clone());
+        assert_eq!(missing["snapshots"][CHURN]["status"], "neutral");
+        if fetch {
+            call(
+                &mut client,
+                "project.listBranches",
+                json!({"projectId": project, "fetch":true}),
+            );
+        } else {
+            call(
+                &mut client,
+                "project.createBranch",
+                json!({
+                    "projectId": project, "name":"integration", "baseRef":"main", "push":false
+                }),
+            );
+        }
+        expect_snapshots(&events, project, Duration::from_secs(10));
+        let repaired = call(&mut client, "projectBoard.get", read);
+        assert_eq!(
+            repaired["snapshots"][CHURN]["table"]["rows"],
+            json!([["app/main.rs", "1"]])
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn project_board_returns_stale_cache_then_pushes_git_snapshots_to_both_clients_on_head_change()
 -> Result<()> {
     let local = HcSession::start()?;

@@ -1269,7 +1269,19 @@ esac
     }
     fs::write(
         core.root().join("claude.json"),
-        r#"{"steps":[{"state":"idle"},{"capture_input":"initial"},{"state":"working"},{"state":"idle"},{"capture_input":"same"},{"state":"working"},{"state":"idle"},{"capture_input":"fork"},{"state":"working"},{"wait_input":true}]}"#,
+        json!({"steps":[{"state":"idle"},{"capture_input":"initial"},{"state":"working"},{"state":"idle"},
+            {"capture_input":"same"},{"state":"working"},{"await_file":"dispatch-1"},
+            {"run":["sh","-ec",r#"while ! test -s "$HOME/dispatch-1"; do sleep .05; done
+id=$(cat "$HOME/dispatch-1")
+path=$(cd ../.. && pwd)/pr-1/review.md
+mkdir -p "$(dirname "$path")"
+echo wrong > "$path"
+if trp report Wrong --dispatch "$id" --verdict approved --pr 2 --file "$path"; then exit 1; fi
+if trp report Wrong --dispatch "$id" --verdict approved --head ffffffffffffffffffffffffffffffffffffffff; then exit 1; fi
+if trp report Wrong --dispatch "$id" --verdict approved --repo another/project; then exit 1; fi
+trp report Accepted --dispatch "$id" --verdict approved
+touch "$HOME/pending-review""#]},
+            {"state":"idle"},{"capture_input":"fork"},{"state":"working"},{"wait_input":true}]}).to_string(),
     )?;
     let (_server, mut c) = control(&core);
     fs::write(
@@ -1288,6 +1300,9 @@ for pr in 1 2; do
   while [ ! -f "$HOME/send-$pr" ]; do sleep .05; done
   trp agent prompt reviewer Review --item task --repo team/project --pr "$pr" > "$HOME/dispatch-$pr"
 done
+while [ ! -f "$HOME/pending-review" ]; do sleep .05; done
+if trp pane ok reviewer --dispatch "$(cat "$HOME/dispatch-1")" --pr 2 --verdict approved; then exit 1; fi
+trp pane fail reviewer --dispatch "$(cat "$HOME/dispatch-1")" --reason stale
 trp pane fail reviewer --dispatch "$(cat "$HOME/dispatch-2")" --reason check-failed
 "#,
     )?;
@@ -1402,6 +1417,25 @@ trp pane fail reviewer --dispatch "$(cat "$HOME/dispatch-2")" --reason check-fai
         &mut c,
         "board.read",
         json!({"sessionId":session["id"],"mode":"current"}),
+    );
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    let invalidated: String = db.query_row("SELECT reviewed_head_sha FROM dispatch_reviews WHERE pr_number=1 AND receipt_state='invalidated' AND verdict='approved'", [], |r|r.get(0))?;
+    assert_eq!(invalidated, sha);
+    let copied: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_artifact_files WHERE name='pr-1/review.md')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        !copied,
+        "A rejected verdict cannot publish a review artifact"
+    );
+    assert!(
+        !board["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "reviewApproved" || e["kind"] == "reportAccepted")
     );
     let links = &board["items"][0]["links"];
     assert_eq!(links.as_array().unwrap().len(), 2);
@@ -8317,6 +8351,8 @@ mod dispatch;
 mod on_demand;
 #[path = "session/repo_config.rs"]
 mod repo_config;
+#[path = "session/review_ledger.rs"]
+mod review_ledger;
 
 #[path = "session/project_metrics.rs"]
 mod project_metrics;

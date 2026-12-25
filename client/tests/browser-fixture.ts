@@ -1,4 +1,4 @@
-import type { BrowserApi, BrowserOpenOptions, BrowserShortcut, BrowserSnapshot, BrowserTabState } from "../src/browser-api";
+import type { BrowserFindShortcut, BrowserFindResult, BrowserApi, BrowserOpenOptions, BrowserShortcut, BrowserSnapshot, BrowserTabState } from "../src/browser-api";
 
 export function createBrowserFixture(options: { scope?: string; existingUrl?: string; openError?: string }) {
   const calls: unknown[][] = [];
@@ -6,6 +6,9 @@ export function createBrowserFixture(options: { scope?: string; existingUrl?: st
   let tabs: BrowserTabState[] = [];
   let activeTabId: string | null = null;
   let nextId = 1;
+  let requestId = 0;
+  let shortcut: ((event: BrowserFindShortcut) => void) | undefined;
+  let result: ((event: BrowserFindResult) => void) | undefined;
   let listener: ((snapshot: BrowserSnapshot) => void) | undefined;
   let focusListener: (() => void) | undefined;
   let sidebarListener: ((action: BrowserShortcut, source: "main" | "guest") => void) | undefined;
@@ -34,6 +37,12 @@ export function createBrowserFixture(options: { scope?: string; existingUrl?: st
   if (options.existingUrl) create(options.existingUrl);
 
   const bridge: BrowserApi = {
+    async beginFind(...args) { calls.push(["beginFind", ...args]); },
+    async focusTab(...args) { calls.push(["focusTab", ...args]); },
+    async find(...args) { calls.push(["find", ...args]); return ++requestId; },
+    async stopFind(...args) { calls.push(["stopFind", ...args]); },
+    onFindShortcut(fn) { shortcut = fn; return () => { shortcut = undefined; }; },
+    onFindResult(fn) { result = fn; return () => { result = undefined; }; },
     async getSnapshot(requestScope) {
       scope ??= requestScope;
       if (requestScope !== scope) throw Error("Use the active control scope when reading browser tabs.");
@@ -113,6 +122,10 @@ export function createBrowserFixture(options: { scope?: string; existingUrl?: st
     },
   };
   return { bridge, calls, snapshot, publish, focusAddress: () => focusListener?.(),
+    findShortcut: (action: BrowserFindShortcut["action"]) => shortcut?.({ scope: scope!, tabId: activeTabId!, action }),
+    findResult: (patch: Partial<BrowserFindResult>) => result?.({
+      scope: scope!, tabId: activeTabId!, requestId, finalUpdate: true, activeMatchOrdinal: 1, matches: 2, ...patch,
+    }),
     rightSidebarShortcut: (action: BrowserShortcut, source: "main" | "guest" = "guest") => sidebarListener?.(action, source),
     otherScope: () => listener?.({ scope: "other", tabs: [], activeTabId: null }) };
 }

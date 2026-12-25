@@ -128,7 +128,7 @@ fn render_unit(
         quoted(&paths.data)?,
         quoted(&paths.config)?
     );
-    for key in PROXY_ENV_VARS {
+    for key in PROXY_ENV_VARS.into_iter().chain(["TROUPE_HC_SESSION"]) {
         if let Some(value) = env_lookup(key)
             && !value.is_empty()
         {
@@ -174,6 +174,11 @@ fn stage_current(binary: &Path) -> Result<NamedTempFile> {
 
 pub fn install(paths: &Paths) -> Result<()> {
     let name = name()?;
+    let session = env::var("TROUPE_HC_SESSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| crate::hc::DEFAULT_SESSION.into());
+    let socket = crate::hc::session_socket_path(&session)?;
     private_dir(&paths.data)?;
     private_dir(&paths.config)?;
     private_dir(&paths.units)?;
@@ -182,7 +187,10 @@ pub fn install(paths: &Paths) -> Result<()> {
     let binary = paths.data.join("bin/trp");
     let staged = stage_current(&binary)?;
     let mut staged_unit = NamedTempFile::new_in(&paths.units)?;
-    let contents = render_unit(&binary, paths, |key| env::var(key).ok())?;
+    let contents = render_unit(&binary, paths, |key| match key {
+        "TROUPE_HC_SESSION" => Some(session.clone()),
+        _ => env::var(key).ok(),
+    })?;
     staged_unit.write_all(contents.as_bytes())?;
     staged_unit.as_file().sync_all()?;
     if installed {
@@ -191,8 +199,29 @@ pub fn install(paths: &Paths) -> Result<()> {
     staged.persist(binary)?;
     staged_unit.persist(unit)?;
     ctl(&["daemon-reload"])?;
+    let login_start = reserve_hc_start(&paths.data);
     ctl(&["enable", "--now", &name])?;
-    wait_ready(&name, &paths.data)
+    wait_ready(&name, &paths.data)?;
+    if let Err(error) = login_start.and_then(|_guard| start_install_hc(&session, &socket)) {
+        eprintln!(
+            "The control service is installed. {error:#} To troubleshoot, run: HC_SESSION={session} hc server start"
+        );
+    }
+    Ok(())
+}
+
+fn reserve_hc_start(data: &Path) -> Result<fs::File> {
+    let file = fs::File::open(data)?;
+    file.try_lock()
+        .context("reserving hc startup for the login shell")?;
+    Ok(file)
+}
+
+fn start_install_hc(session: &str, socket: &Path) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(crate::machine::start_control_hc(session, socket))
 }
 
 pub fn uninstall(paths: &Paths) -> Result<()> {
@@ -210,6 +239,133 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn install_starts_hc_after_readiness_with_the_login_environment() -> Result<()> {
+        const FIXTURE: &str = "TRP_TEST_INSTALL_HOME";
+        if let Some(home) = env::var_os(FIXTURE) {
+            let root = PathBuf::from(home);
+            assert_eq!(env::var_os("PATH").unwrap(), root.join("login-bin"));
+            assert_eq!(env::var_os("HOME").unwrap(), root);
+            return install(&Paths::resolve()?);
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let login = root.join("login-bin");
+        let data = root.join("data");
+        fs::create_dir(&login)?;
+        fs::create_dir(&data)?;
+        let _listener = std::os::unix::net::UnixListener::bind(data.join("control.sock"))?;
+        let write_script = |path: &Path, script: &str| -> Result<()> {
+            fs::write(path, format!("#!/bin/sh\nset -eu\n{script}\n"))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        };
+        write_script(
+            &login.join("systemctl"),
+            r#"if test "$2" = show; then echo ActiveState=active; echo ready > "$HOME/ready"; fi"#,
+        )?;
+        fs::create_dir_all(root.join(".config/herdr-core"))?;
+        fs::write(
+            root.join(".config/herdr-core/config.toml"),
+            format!("socket = {:?}\n", root.join("stale-config.sock")),
+        )?;
+        let unit_path = root.join(".config/systemd/user/troupe-control.service");
+        let run = |selected: Option<&str>| -> Result<std::process::Output> {
+            let mut command = Command::new(env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "service::tests::install_starts_hc_after_readiness_with_the_login_environment",
+                    "--nocapture",
+                ])
+                .current_dir(root)
+                .env_clear()
+                .env(FIXTURE, root)
+                .env("HOME", root)
+                .env("PATH", &login)
+                .env("TROUPE_DATA_DIR", &data)
+                .env("TROUPE_CONFIG_DIR", root.join("config"))
+                .env("XDG_RUNTIME_DIR", root.join("run"))
+                .env("HC_SESSION", "default")
+                .env("HC_SOCKET", root.join("default.sock"))
+                .env("HTTPS_PROXY", "http://proxy.test")
+                .env("CODEX_HOME", "fixture")
+                .env("TROUPE_AGENT", "fixture");
+            if let Some(name) = selected {
+                command.env("TROUPE_HC_SESSION", name);
+            }
+            Ok(command.output()?)
+        };
+        let installed = |selected: Option<&str>| -> Result<String> {
+            let output = run(selected)?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(root.join("ready").is_file());
+            let unit = fs::read_to_string(&unit_path)?;
+            assert!(
+                !unit.contains(r#""HC_SESSION="#) && !unit.contains("HC_SOCKET="),
+                "Persist only TROUPE_HC_SESSION in the unit, ignoring the terminal's hc settings.\n{unit}"
+            );
+            let session = selected.unwrap_or("troupe");
+            assert!(
+                unit.contains(&format!(r#"Environment="TROUPE_HC_SESSION={session}""#)),
+                "{unit}"
+            );
+            Ok(String::from_utf8(output.stderr)?)
+        };
+        let hc = login.join("herdr-core");
+        write_script(
+            &hc,
+            r#"
+test -f "$HOME/ready"
+test "$*" = "server start"
+test "$HTTPS_PROXY" = http://proxy.test
+test "$HC_SOCKET" = "$XDG_RUNTIME_DIR/herdr-core/$HC_SESSION.sock"
+test -z "${CODEX_HOME+x}${TROUPE_AGENT+x}"
+test "$(command -v systemctl)" = "$HOME/login-bin/systemctl"
+echo "$HC_SESSION" >> "$HOME/starts""#,
+        )?;
+        let stderr = installed(None)?;
+        let starts = root.join("starts");
+        assert_eq!(
+            fs::read_to_string(&starts).unwrap_or_default(),
+            "troupe\n",
+            "{stderr}"
+        );
+        let stderr = installed(Some("tp-install"))?;
+        assert_eq!(
+            fs::read_to_string(starts)?,
+            "troupe\ntp-install\n",
+            "{stderr}"
+        );
+        write_script(&hc, "echo 'user bus unavailable' >&2\nexit 1")?;
+        let failed = installed(Some("tp-install"))?;
+        assert!(failed.contains("user bus unavailable"), "{failed}");
+        assert!(
+            failed.contains("HC_SESSION=tp-install hc server start"),
+            "{failed}"
+        );
+        fs::remove_file(&hc)?;
+        let missing = installed(None)?;
+        assert!(
+            missing.contains("HC_SESSION=troupe hc server start"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("Install herdr-core 0.1.22 or newer"),
+            "{missing}"
+        );
+        let previous = fs::read_to_string(&unit_path)?;
+        fs::remove_file(root.join("ready"))?;
+        for bad in [".", "..", "other/session"] {
+            let output = run(Some(bad))?;
+            assert!(!output.status.success(), "accepted {bad:?}");
+            assert!(String::from_utf8(output.stderr)?.contains("invalid hc session"));
+            assert_eq!(fs::read_to_string(&unit_path)?, previous);
+            assert!(!root.join("ready").exists());
+        }
+        Ok(())
+    }
 
     fn sample_paths() -> Paths {
         Paths {

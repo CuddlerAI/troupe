@@ -145,12 +145,13 @@ pub fn is_git_repository(directory: &Path) -> Result<bool> {
 pub(super) fn invalid_branch_name(name: &str) -> bool {
     name.is_empty()
         || name == "HEAD"
+        || name == "@"
         || name.starts_with('-')
         || name.contains("..")
         || name.contains("@{")
         || name.ends_with('.')
         || name.ends_with(".lock")
-        || name.chars().any(char::is_control)
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
         || name.contains(['~', '^', ':', '?', '*', '[', '\\', ' '])
         || name.split('/').any(|part| {
             part.is_empty()
@@ -541,6 +542,54 @@ pub(crate) fn git_value(directory: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
+pub(crate) fn has_ref(repo: &Path, reference: &str) -> Result<bool> {
+    let output = repository_git(repo)
+        .args(["show-ref", "--verify", "--quiet", "--", reference])
+        .output()?;
+    ensure!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "Cannot inspect Git reference"
+    );
+    Ok(output.status.success())
+}
+
+pub(crate) fn has_origin(repo: &Path) -> Result<bool> {
+    Ok(git_value(repo, &["remote"])?
+        .lines()
+        .any(|name| name == "origin"))
+}
+
+pub(crate) fn integration_ref(repo: &Path, name: &str) -> Result<String> {
+    ensure!(!invalid_branch_name(name), "Invalid integration branch");
+    let local = format!("refs/heads/{name}");
+    if has_ref(repo, &local)? {
+        return Ok(local);
+    }
+    let remote = format!("refs/remotes/origin/{name}");
+    if !has_ref(repo, &remote)? && has_origin(repo)? {
+        let _ = crate::repository_git::fetch_with_timeout(
+            repository_git(repo)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file")
+                .args([
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--refmap=",
+                    "--",
+                    "origin",
+                    &format!("{local}:{remote}"),
+                ]),
+            std::time::Duration::from_secs(15),
+        );
+    }
+    ensure!(
+        has_ref(repo, &remote)?,
+        "Integration branch {name} not found locally or on origin"
+    );
+    Ok(remote)
+}
+
 pub fn project_worktree(repo: &Path, cwd: &Path) -> Result<bool> {
     let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     Ok(
@@ -589,6 +638,7 @@ fn run_in(input: &str, data_dir: &Path) -> Result<()> {
     file.try_lock().context("another preparation is running")?;
     let known = read_journal(&file)?;
     let mut cwd = p.repository.clone();
+    let mut start = p.baseline.clone();
     if !p.plain_directory {
         if !p.root.as_os_str().is_empty() {
             fs::create_dir_all(&p.root)?;
@@ -610,18 +660,21 @@ fn run_in(input: &str, data_dir: &Path) -> Result<()> {
                     !recorded("gitWorktree"),
                     "Created Git worktree missing: {location}"
                 );
+                if start.is_none() {
+                    start = Some(integration_ref(&p.repository, &p.integration)?);
+                }
                 record(&mut file, "creating", location)?;
                 let mut git = repository_git(&p.repository);
                 git.args(["worktree", "add"]);
                 if let Some(branch) = &branch {
-                    git.args(["-b", branch]);
+                    git.args(["--no-track", "-b", branch]);
                 } else {
                     git.arg("--detach");
                 }
                 let status = git
                     .arg("--")
                     .arg(&path)
-                    .arg(p.baseline.as_ref().unwrap_or(&p.integration))
+                    .arg(start.as_ref().unwrap())
                     .status()?;
                 ensure!(status.success(), "git worktree add failed for {location}");
             }
@@ -1084,6 +1137,74 @@ mod tests {
             git_value(&expected_tree, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
             "troupe/rd/fedcba9876543210fedcba9876543210-auto"
         );
+    }
+
+    #[test]
+    fn prepare_from_origin_without_a_local_integration_branch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        git_value(dir.path(), &["init", "--bare", "origin.git"])?;
+        git_value(dir.path(), &["init", "-b", "main", "repo"])?;
+        git_value(&repo, &["remote", "add", "origin", "../origin.git"])?;
+        let commit = |message| {
+            git_value(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.org",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    message,
+                ],
+            )
+        };
+        commit("base")?;
+        let base = git_value(&repo, &["rev-parse", "HEAD"])?;
+        git_value(&repo, &["push", "origin", "HEAD:refs/heads/integration/v1"])?;
+        commit("different HEAD")?;
+        let mut plan = Plan {
+            control_id: String::new(),
+            number: "fedcba9876543210fedcba9876543210".into(),
+            name: "cached".into(),
+            project_dir: "sample".into(),
+            core: "local".into(),
+            repository: repo.clone(),
+            root: dir.path().join("trees"),
+            integration: "integration/v1".into(),
+            baseline: None,
+            agents: vec!["rd".into()],
+            command: None,
+            cleanup: None,
+            plain_directory: false,
+        };
+        let run = |p: &Plan| -> Result<String> {
+            run_in(&serde_json::to_string(p)?, dir.path())?;
+            git_value(&p.agent_worktree("rd"), &["rev-parse", "HEAD"])
+        };
+        assert_eq!(run(&plan)?, base);
+        git_value(
+            &repo,
+            &["update-ref", "-d", "refs/remotes/origin/integration/v1"],
+        )?;
+        plan.name = "uncached".into();
+        assert_eq!(run(&plan)?, base);
+        assert!(
+            git_value(
+                &repo,
+                &["show-ref", "--verify", "refs/heads/integration/v1"]
+            )
+            .is_err()
+        );
+        git_value(&repo, &["branch", "integration/v1"])?;
+        plan.name = "local".into();
+        assert_eq!(run(&plan)?, git_value(&repo, &["rev-parse", "HEAD"])?);
+        plan.name = "baseline".into();
+        plan.baseline = Some(base.clone());
+        assert_eq!(run(&plan)?, base);
+        Ok(())
     }
 
     #[test]

@@ -30,6 +30,7 @@ async function stage(t: TestContext) {
 
 test("the integration branch editor validates on blur and submit and preserves server errors", async t => {
   const { view, control } = await stage(t);
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
   await press(view, "Edit integration branch");
   const form = view.querySelector<HTMLFormElement>(".home-branch-editor")!;
   const input = form.querySelector("input")!;

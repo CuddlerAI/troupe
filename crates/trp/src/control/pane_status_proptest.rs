@@ -1098,7 +1098,7 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                     .map(|(i, spec)| build_pane(i, *spec))
                     .collect();
 
-                let (activity, pane_done) =
+                let (activity, source) =
                     aggregate(&wt, &session, panes.iter(), asking, hosting_ready, branched)
                         .unwrap();
 
@@ -1147,7 +1147,14 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                     };
 
                 prop_assert_eq!(json!(&activity), json!(&expected_activity));
-                prop_assert_eq!(pane_done, expected_pane_done);
+                prop_assert_eq!(
+                    source,
+                    if expected_pane_done {
+                        ActivitySource::PaneDone
+                    } else {
+                        ActivitySource::Default
+                    }
+                );
 
                 let mut noisy_panes: Vec<Pane> = specs
                     .iter()
@@ -1170,7 +1177,7 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                         state: SimplePaneState::Known(SimpleActivity::BlockedPermission),
                     },
                 ));
-                let (noisy_activity, noisy_done) = aggregate(
+                let (noisy_activity, noisy_source) = aggregate(
                     &wt,
                     &session,
                     noisy_panes.iter(),
@@ -1180,7 +1187,7 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                 )
                 .unwrap();
                 prop_assert_eq!(json!(&noisy_activity), json!(&activity));
-                prop_assert_eq!(noisy_done, pane_done);
+                prop_assert_eq!(noisy_source, source);
 
                 let blocked_count = relevant_known
                     .iter()
@@ -1191,7 +1198,7 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                         .known()
                         .is_some_and(SimpleActivity::is_blocked)
                 {
-                    let (rev_activity, rev_done) = aggregate(
+                    let (rev_activity, rev_source) = aggregate(
                         &wt,
                         &session,
                         panes.iter().rev(),
@@ -1201,7 +1208,7 @@ fn proptest_worktree_aggregate_priority_filtering_and_permutation_invariants() {
                     )
                     .unwrap();
                     prop_assert_eq!(json!(&rev_activity), json!(&activity));
-                    prop_assert_eq!(rev_done, pane_done);
+                    prop_assert_eq!(rev_source, source);
                 }
                 Ok(())
             },

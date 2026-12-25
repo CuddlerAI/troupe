@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "machine/autostart.rs"]
+mod autostart;
 mod support;
 use serde_json::{Value, json};
 use std::{

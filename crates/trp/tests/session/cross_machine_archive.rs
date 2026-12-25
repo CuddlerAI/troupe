@@ -9,7 +9,7 @@ fn fake_gh(core: &HcSession) -> Result<()> {
 case "$*" in
  "auth status --hostname github.com --active") exit 0;;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefOid --limit 1") echo '[]';;
- "pr list -R github.com/team/project --state all --json number,url,state,headRefOid,isCrossRepository --head "*" --limit 50"|"pr list -R github.com/team/project --state all --json number,url,state,headRefOid --head "*" --limit 50")
+ "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository --head "*" --limit 50")
   branch=$(echo "$*" | sed 's|.*--head \([^ ]*\) .*|\1|')
   python3.11 -c 'import json, os, sys
 rows = json.loads(open(os.path.expanduser("~/prs.json")).read())
@@ -188,8 +188,8 @@ fn non_primary_write_machine_dirty_unpushed_and_offline_block_archive() -> Resul
     fs::write(
         primary.root().join("prs.json"),
         json!({
-            &branch1: [{"number": 11, "url": "https://github.com/team/project/pull/11", "state": "MERGED", "headRefOid": head1}],
-            &branch2: [{"number": 12, "url": "https://github.com/team/project/pull/12", "state": "MERGED", "headRefOid": head2}]
+            &branch1: [{"isCrossRepository":false,"number": 11, "url": "https://github.com/team/project/pull/11", "state": "MERGED", "headRefOid": head1}],
+            &branch2: [{"isCrossRepository":false,"number": 12, "url": "https://github.com/team/project/pull/12", "state": "MERGED", "headRefOid": head2}]
         })
         .to_string(),
     )?;

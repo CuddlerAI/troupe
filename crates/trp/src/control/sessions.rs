@@ -143,6 +143,9 @@ pub(super) fn handles(method: &str) -> bool {
         "machine.checkHosting"
             | "project.checkHosting"
             | "project.probeDirectory"
+            | "project.listBranches"
+            | "project.createBranch"
+            | "project.pushBranch"
             | "project.listDirectories"
             | "project.createDirectory"
             | "plugin.check"
@@ -2242,6 +2245,15 @@ pub(super) async fn request(state: &Shared, method: &str, input: Value) -> Resul
     if method == "project.checkHosting" {
         return delivery::check(state, decode::<ById<ProjectId>>(input)?.id).await;
     }
+    if method == "project.listBranches" {
+        return projects::list_branches(state, decode(input)?).await;
+    }
+    if method == "project.createBranch" {
+        return projects::create_branch(state, decode(input)?).await;
+    }
+    if method == "project.pushBranch" {
+        return projects::push_branch(state, decode(input)?).await;
+    }
     if method == "project.listDirectories" {
         return Ok(json!(
             projects::list_directories(state, decode(input)?).await?
@@ -2631,6 +2643,12 @@ pub(super) async fn manager_command(
                 },
             )
             .await;
+        }
+        if matches!(
+            entry.data["method"].as_str(),
+            Some("delivery.register" | "delivery.supersede")
+        ) {
+            return delivery::ledger::command(state, &session_id, entry).await;
         }
         if entry.data["method"] == "worktree.deliver" {
             return delivery::deliver(state, &session_id, &entry.data["input"]).await;

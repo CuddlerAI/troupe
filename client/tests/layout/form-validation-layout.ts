@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { creationScenario } from "../board-creation";
+import { FakeRpcError } from "../fake-control";
 import { checkUiBaseline, eachWindow } from "./browser";
 
 function stage() {
@@ -28,6 +29,7 @@ function stage() {
     snapshots: { [widgetId]: { status: "ok", kpi: { headline: "Passing", sub: "Latest build" } } },
   }));
   control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", branch: "main" }));
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
   control.handle("project.listDirectories", ({ query }) => {
     const home = "/home/developer";
     const path = home + "/projects/" + "deep-directory/".repeat(8) + "workspace";

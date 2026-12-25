@@ -2001,6 +2001,10 @@ mod tests {
     #[test]
     fn archived_relative_match_does_not_hijack_root_name_with_nested_session_file() {
         let record = ArchiveRecord {
+            outcome_verification: None,
+            integration_branch: None,
+            delivery_prs: None,
+            reviews: None,
             session_id: SessionId("session:archived".into()),
             archived_at: None,
             board_summary: None,

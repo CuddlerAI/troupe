@@ -8,7 +8,7 @@ import type { BoardHistoryEntry, Manager, Project, ProjectBoardState, Team } fro
 import { ProjectHome } from "../src/project-home";
 import type { Notify } from "../src/toast-stack";
 import { FakeControl, FakeRpcError } from "./fake-control";
-import { click, fill } from "./dom";
+import { button, click, fill } from "./dom";
 
 interface MountOptions {
   withRepo?: boolean;
@@ -127,7 +127,7 @@ async function mountHome(t: TestContext, options: MountOptions = {}) {
   client.start();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(client.store.getState().status, "connected");
-  await act(async () => root.render(
+  const render = async (project: Project) => act(async () => root.render(
     <ProjectHome
       client={client}
       project={project}
@@ -140,12 +140,19 @@ async function mountHome(t: TestContext, options: MountOptions = {}) {
       onNotify={onNotify}
     />,
   ));
+  await render(project);
   await act(async () => new Promise(resolve => setImmediate(resolve)));
   assert.ok(host.querySelector(".home-save-pill"));
   return {
     control,
     host,
     notices,
+    async switchProject(projectId: string) {
+      board = { ...board, projectId };
+      const next = { ...project, id: projectId };
+      await act(async () => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "project", value: next } } }));
+      await render(next);
+    },
     getBoard: () => board,
     setBoard(next: ProjectBoardState) {
       board = next;
@@ -226,8 +233,98 @@ test("ProjectHome copies the repository path with feedback and degrades cleanly 
   assert.match(second.host.querySelector(".home-path-empty")?.textContent ?? "", /No repository on primary machine/);
 });
 
+const branchList = {
+  hasOrigin: true, defaultBaseRef: "main", syncedAt: Date.now(),
+  branches: [
+    { name: "main", location: "both" as const, headSha: "abcdef1", committedAt: Date.now() },
+    { name: "release/v2", location: "origin" as const, headSha: "123ffff", committedAt: Date.now() },
+    { name: "topic", location: "local" as const, headSha: "deaf123", committedAt: Date.now() },
+  ],
+};
+
+test("ProjectHome filters Git branches, previews origin and saves the bare name on Enter", async t => {
+  const { control, host, getBoard } = await mountHome(t);
+  control.handle("project.listBranches", () => branchList);
+  await click(button(host, "Edit integration branch"));
+  const input = host.querySelector<HTMLInputElement>('[aria-label="Search branches"]');
+  assert.ok(input, "Opening the branch chip must show the branch search");
+  assert.match(host.textContent!, /local \+ origin/);
+  await dispatchKey(input, "ArrowDown");
+  assert.match(host.textContent!, /New Worktrees start from origin\/release\/v2 automatically/);
+  await dispatchKey(input, "ArrowUp");
+  await fill(input, "bad..ref");
+  assert.match(host.textContent!, /valid Git branch/);
+  await dispatchKey(input, "Enter");
+  assert.equal(getBoard().revision, 5);
+  await fill(input, "origin/release/v2");
+  assert.equal(host.querySelectorAll('[role="option"]').length, 1);
+  await dispatchKey(input, "Enter");
+  assert.equal(getBoard().integrationBranch, "release/v2");
+  assert.equal(getBoard().history?.[0].kind, "branch");
+});
+
+for (const query of ["integration/", "origin/", "-mvp", "v1.", "HEAD"]) {
+  test(`ProjectHome accepts branch filter ${query} and selects the highlighted match on Enter`, async t => {
+    const { control, host, getBoard } = await mountHome(t);
+    const name = "integration/v1.0-mvp-HEAD";
+    control.handle("project.listBranches", () => ({
+      ...branchList, branches: [{ ...branchList.branches[2], name: "main" }, { ...branchList.branches[1], name }],
+    }));
+    await click(button(host, "Edit integration branch"));
+    const input = host.querySelector<HTMLInputElement>('[aria-label="Search branches"]')!;
+    await fill(input, query);
+    assert.equal(host.querySelector(".branch-choice.active .branch-name")?.textContent, name);
+    assert.equal(input.getAttribute("aria-invalid"), "false");
+    assert.equal(host.querySelectorAll(".home-branch-popover .field-error").length, 0);
+    await dispatchKey(input, "Enter");
+    assert.equal(getBoard().integrationBranch, name);
+  });
+}
+
+test("ProjectHome preserves a missing branch warning when an in-flight reload is dismissed", async t => {
+  const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => ({ ...branchList, branches: branchList.branches.slice(1) }));
+  await click(button(host, "Edit integration branch"));
+  await click(button(host, "Close branch editor"));
+  assert.ok(host.querySelector(".home-branch-tag.problem"));
+  control.handle("project.listBranches", () => branchList);
+  const release = control.holdOnce("project.listBranches");
+  await click(button(host, "Edit integration branch"));
+  await dispatchKey(document, "Escape");
+  await act(async () => release());
+  assert.equal(host.querySelectorAll(".home-branch-popover").length, 0);
+  assert.ok(host.querySelector(".home-branch-tag.problem"));
+});
+
+test("ProjectHome labels repositories that have never fetched", async t => {
+  const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => ({ ...branchList, syncedAt: undefined }));
+  await click(button(host, "Edit integration branch"));
+  assert.match(host.querySelector(".branch-controls")!.textContent!, /Not fetched yet/);
+  control.handle("project.listBranches", () => branchList);
+  await click(button(host, "Fetch"));
+  assert.match(host.querySelector(".branch-controls")!.textContent!, /Last sync/);
+});
+
+test("ProjectHome ignores simultaneous branch form submissions", async t => {
+  const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => branchList);
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: true }));
+  await click(button(host, "Edit integration branch"));
+  await fill(host.querySelector('[aria-label="Search branches"]')!, "release/new");
+  await click(button(host, 'Create branch "release/new"…'));
+  const form = host.querySelector(".home-branch-popover form")!;
+  const release = control.holdOnce("project.createBranch");
+  await act(async () => {
+    for (let i = 0; i < 2; i++) form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await act(async () => release());
+  assert.equal(control.requests.filter(request => request.method === "project.createBranch").length, 1);
+});
+
 test("ProjectHome opens Branch in an anchored popover, closes on Escape and outside click, and restores focus", async t => {
   const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
   const branchBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Edit integration branch"]')!;
   assert.equal(branchBtn.getAttribute("aria-haspopup"), "dialog");
   assert.equal(branchBtn.getAttribute("aria-expanded"), "false");
@@ -532,6 +629,7 @@ test("ProjectHome History dual triggers toggle cleanly without reopening, guard 
 
 test("ProjectHome Branch popover validates invalid branch names on blur and submit without sending RPC", async t => {
   const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Not Git", -32602, { kind: "repositoryUnavailable" }); });
   const branchBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Edit integration branch"]')!;
   await click(branchBtn);
 
@@ -587,4 +685,123 @@ test("ProjectHome blocks Cmd/Ctrl+Z during active widget drag gestures and non-n
   await dispatchKey(document, "z", { metaKey: true });
   hiddenDialog.remove();
   await control.until(() => undoCalls().length === 1);
+});
+
+test("ProjectHome creates from an origin base and retries a rejected push without saving early or recreating", async t => {
+  const { control, host, getBoard } = await mountHome(t);
+  control.handle("project.listBranches", () => branchList);
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: false, pushError: "Origin rejected the push." }));
+  control.handle("project.pushBranch", () => ({ createdLocally: false, pushed: true }));
+  await click(button(host, "Edit integration branch"));
+  await fill(host.querySelector('[aria-label="Search branches"]')!, "integration/v3");
+  await click(button(host, 'Create branch "integration/v3"…'));
+  assert.equal(host.querySelector<HTMLInputElement>('[type="checkbox"]')?.checked, true);
+  assert.equal(button(host, "Base branch").getAttribute("aria-haspopup"), "dialog");
+  await click(button(host, "Base branch"));
+  const search = host.querySelector<HTMLInputElement>('[aria-label="Search base branches"]')!;
+  await fill(search, "origin/main");
+  await dispatchKey(search, "Enter");
+  await click(button(host, "Create & switch"));
+  const creates = () => control.requests.filter(req => req.method === "project.createBranch");
+  assert.deepEqual(creates()[0].params.input, { projectId: "project:troupe", name: "integration/v3", baseRef: "origin/main", push: true });
+  assert.match(host.textContent!, /Created locally. Push to origin failed./);
+  assert.match(host.textContent!, /Origin rejected the push/);
+  assert.equal(getBoard().revision, 5);
+  await click(button(host, "Retry push"));
+  assert.equal(creates().length, 1);
+  assert.deepEqual(control.requests.find(req => req.method === "project.pushBranch")?.params.input,
+    { projectId: "project:troupe", name: "integration/v3" });
+  assert.equal(getBoard().integrationBranch, "integration/v3");
+});
+
+test("ProjectHome repairs a missing branch and only switches to the local copy on explicit selection", async t => {
+  const { control, host, getBoard } = await mountHome(t);
+  control.handle("project.listBranches", () => ({ ...branchList, branches: branchList.branches.slice(1), defaultBaseRef: "origin/release/v2" }));
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: false, pushError: "Denied." }));
+  await click(button(host, "Edit integration branch"));
+  assert.ok(host.querySelector(".home-branch-tag.problem"));
+  assert.match(host.textContent!, /Missing: main/);
+  await click(button(host, "Create main and switch"));
+  assert.equal(button(host, "Base branch").textContent, "origin/release/v2");
+  await fill(host.querySelector('[aria-label="Branch name"]')!, "fixed");
+  await click(button(host, "Create & switch"));
+  assert.equal(getBoard().revision, 5);
+  await click(button(host, "Use local branch anyway"));
+  assert.equal(getBoard().integrationBranch, "fixed");
+  assert.equal(control.requests.some(req => req.method === "project.pushBranch"), false);
+});
+
+test("ProjectHome ignores a late Fetch and a late branch creation after closing and reopening", async t => {
+  const { control, host, getBoard } = await mountHome(t);
+  control.handle("project.listBranches", ({ fetch }) => fetch ? { ...branchList, branches: [] } : branchList);
+  const open = () => click(button(host, "Edit integration branch"));
+  await open();
+  const release = control.holdOnce("project.listBranches");
+  const fetch = button(host, "Fetch");
+  await click(fetch);
+  assert.equal(fetch.disabled, true);
+  await click(fetch);
+  assert.equal(control.requests.filter(req => req.method === "project.listBranches" && req.params.input.fetch).length, 1);
+  await dispatchKey(document, "Escape");
+  await open();
+  await act(async () => release());
+  assert.equal(host.querySelectorAll('[role="option"]').length, 3);
+  assert.equal(button(host, "Fetch").disabled, false);
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: true }));
+  const finish = control.holdOnce("project.createBranch");
+  const input = host.querySelector('[aria-label="Search branches"]')!;
+  await fill(input, "release/late");
+  await dispatchKey(input, "Enter");
+  await click(button(host, "Create & switch"));
+  await click(button(host, "Close branch editor"));
+  await open();
+  await act(async () => finish());
+  assert.equal(host.querySelector<HTMLInputElement>('[aria-label="Search branches"]')?.value, "");
+  assert.equal(getBoard().revision, 5);
+  assert.equal(control.requests.some(req => req.method === "project.updateIntegrationBranch"), false);
+});
+
+test("ProjectHome retries offline discovery and keeps business errors separate from manual entry", async t => {
+  const { control, host } = await mountHome(t);
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Offline", -32602, { kind: "machineOffline" }); });
+  await click(button(host, "Edit integration branch"));
+  assert.match(host.textContent!, /Primary machine is offline/);
+  await fill(host.querySelector(".home-branch-editor input")!, "draft/offline");
+  await click(button(host, "Retry"));
+  assert.equal(host.querySelector<HTMLInputElement>(".home-branch-editor input")?.value, "draft/offline");
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Machine is not registered.", -32602); });
+  await click(button(host, "Retry"));
+  assert.match(host.textContent!, /Machine is not registered/);
+  assert.equal(host.querySelectorAll(".home-branch-editor").length, 0);
+  control.handle("project.listBranches", () => branchList);
+  await click(button(host, "Retry"));
+  assert.equal(host.querySelectorAll('[role="option"]').length, 3);
+  control.handle("project.listBranches", () => { throw new FakeRpcError("Could not fetch origin.", -32602); });
+  await click(button(host, "Fetch"));
+  assert.match(host.textContent!, /Could not fetch origin/);
+  assert.equal(host.querySelectorAll('[role="option"]').length, 3);
+  assert.equal(host.querySelectorAll(".home-branch-editor").length, 0);
+  control.handle("project.listBranches", () => branchList);
+  await click(button(host, "Retry"));
+  assert.equal(control.requests.filter(req => req.method === "project.listBranches").at(-1)?.params.input.fetch, true);
+  assert.doesNotMatch(host.textContent!, /Could not fetch origin/);
+});
+
+test("ProjectHome discards a pending branch creation when switching Projects", async t => {
+  const { control, host, switchProject } = await mountHome(t);
+  control.handle("project.listBranches", () => branchList);
+  control.handle("project.createBranch", () => ({ createdLocally: true, pushed: true }));
+  const finish = control.holdOnce("project.createBranch");
+  await click(button(host, "Edit integration branch"));
+  const search = host.querySelector('[aria-label="Search branches"]')!;
+  await fill(search, "new/old-project");
+  await dispatchKey(search, "Enter");
+  await click(button(host, "Create & switch"));
+  await switchProject("project:other");
+  assert.equal(host.querySelectorAll(".home-branch-popover").length, 0);
+  await click(button(host, "Edit integration branch"));
+  await act(async () => finish());
+  assert.equal(host.querySelector<HTMLInputElement>('[aria-label="Search branches"]')?.value, "");
+  assert.equal(control.requests.some(req => req.method === "project.updateIntegrationBranch"), false);
+  assert.equal(control.requests.filter(req => req.method === "project.listBranches").at(-1)?.params.input.projectId, "project:other");
 });

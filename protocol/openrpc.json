@@ -388,7 +388,8 @@
         "enum": [
           "merged",
           "conclusionsOnly",
-          "abandoned"
+          "abandoned",
+          "unknown"
         ],
         "type": "string"
       },
@@ -510,11 +511,26 @@
               }
             ]
           },
+          "deliveryPrs": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryPr"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "files": {
             "items": {
               "$ref": "#/components/schemas/ArchiveFile"
             },
             "type": "array"
+          },
+          "integrationBranch": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "leftovers": {
             "items": {
@@ -531,6 +547,16 @@
           "outcome": {
             "$ref": "#/components/schemas/ArchiveOutcome"
           },
+          "outcomeVerification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ArchiveVerification"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending": {
             "items": {
               "$ref": "#/components/schemas/CleanupPending"
@@ -542,6 +568,15 @@
               "$ref": "#/components/schemas/DeliveryBranch"
             },
             "type": "array"
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/ArchivedReviewVerdict"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "screens": {
             "items": {
@@ -622,6 +657,70 @@
           "machineId",
           "pid",
           "started"
+        ],
+        "type": "object"
+      },
+      "ArchiveVerification": {
+        "enum": [
+          "verified",
+          "unverified",
+          "legacy"
+        ],
+        "type": "string"
+      },
+      "ArchivedReviewVerdict": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dispatchId": {
+            "$ref": "#/components/schemas/DispatchId"
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paneId": {
+            "$ref": "#/components/schemas/PaneId"
+          },
+          "prNumber": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recordedAt": {
+            "type": "string"
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewedHeadSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/ReviewVerdictKind"
+          }
+        },
+        "required": [
+          "dispatchId",
+          "paneId",
+          "recordedAt",
+          "verdict"
         ],
         "type": "object"
       },
@@ -923,6 +1022,9 @@
           "handoffFailed",
           "reported",
           "reviewAccepted",
+          "reportAccepted",
+          "reviewApproved",
+          "reviewChangesRequested",
           "reworkRequested",
           "prUpdated",
           "delivered",
@@ -1586,6 +1688,69 @@
         ],
         "type": "object"
       },
+      "BranchListResult": {
+        "additionalProperties": false,
+        "properties": {
+          "branches": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectBranch"
+            },
+            "type": "array"
+          },
+          "defaultBaseRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hasOrigin": {
+            "type": "boolean"
+          },
+          "syncedAt": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "branches",
+          "hasOrigin"
+        ],
+        "type": "object"
+      },
+      "BranchLocation": {
+        "enum": [
+          "local",
+          "origin",
+          "both"
+        ],
+        "type": "string"
+      },
+      "BranchWriteResult": {
+        "additionalProperties": false,
+        "properties": {
+          "createdLocally": {
+            "type": "boolean"
+          },
+          "pushError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pushed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "createdLocally",
+          "pushed"
+        ],
+        "type": "object"
+      },
       "BuiltInGuide": {
         "additionalProperties": false,
         "properties": {
@@ -1963,6 +2128,14 @@
         ],
         "type": "object"
       },
+      "CiStatus": {
+        "enum": [
+          "running",
+          "failed",
+          "passed"
+        ],
+        "type": "string"
+      },
       "CleanupPending": {
         "additionalProperties": false,
         "properties": {
@@ -2312,8 +2485,38 @@
           "dispatchId": {
             "$ref": "#/components/schemas/DispatchId"
           },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "paneId": {
             "$ref": "#/components/schemas/PaneId"
+          },
+          "pr": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -3375,6 +3578,46 @@
         ],
         "type": "object"
       },
+      "CreateBranchParams": {
+        "additionalProperties": false,
+        "properties": {
+          "baseRef": {
+            "type": "string"
+          },
+          "machineId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "push": {
+            "default": false,
+            "type": "boolean"
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "baseRef",
+          "name",
+          "projectId"
+        ],
+        "type": "object"
+      },
       "CreateDirectoryParams": {
         "additionalProperties": false,
         "properties": {
@@ -3606,6 +3849,16 @@
           "branch": {
             "type": "string"
           },
+          "ciStatus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CiStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "headSha": {
             "type": [
               "string",
@@ -3625,6 +3878,133 @@
           "state"
         ],
         "type": "object"
+      },
+      "DeliveryPr": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ciStatus": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CiStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "closedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "headSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "itemId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mergeCommitSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mergedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "number": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "prUrl": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeliveryPrState"
+          },
+          "supersededBy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryPrRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetBranch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "number",
+          "prUrl",
+          "repository",
+          "state"
+        ],
+        "type": "object"
+      },
+      "DeliveryPrRef": {
+        "additionalProperties": false,
+        "properties": {
+          "number": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "prUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "repository"
+        ],
+        "type": "object"
+      },
+      "DeliveryPrState": {
+        "enum": [
+          "open",
+          "merged",
+          "closed",
+          "unknown"
+        ],
+        "type": "string"
       },
       "DeliveryRejected": {
         "additionalProperties": false,
@@ -6463,6 +6843,38 @@
         ],
         "type": "string"
       },
+      "ListBranchesParams": {
+        "additionalProperties": false,
+        "properties": {
+          "fetch": {
+            "default": false,
+            "type": "boolean"
+          },
+          "machineId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "type": "object"
+      },
       "ListDirectoriesParams": {
         "additionalProperties": false,
         "properties": {
@@ -8191,6 +8603,31 @@
         ],
         "type": "object"
       },
+      "ProjectBranch": {
+        "additionalProperties": false,
+        "properties": {
+          "committedAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "location": {
+            "$ref": "#/components/schemas/BranchLocation"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "committedAt",
+          "headSha",
+          "location",
+          "name"
+        ],
+        "type": "object"
+      },
       "ProjectCommandApproval": {
         "additionalProperties": false,
         "properties": {
@@ -8584,6 +9021,38 @@
         ],
         "type": "string"
       },
+      "PushBranchParams": {
+        "additionalProperties": false,
+        "properties": {
+          "machineId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "projectId"
+        ],
+        "type": "object"
+      },
       "QueuedMessage": {
         "additionalProperties": false,
         "properties": {
@@ -8711,6 +9180,24 @@
         "required": [
           "projectId",
           "widgetId"
+        ],
+        "type": "object"
+      },
+      "RegisterDelivery": {
+        "additionalProperties": false,
+        "properties": {
+          "pr": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "worktreeId": {
+            "$ref": "#/components/schemas/WorktreeId"
+          }
+        },
+        "required": [
+          "pr",
+          "worktreeId"
         ],
         "type": "object"
       },
@@ -9038,11 +9525,49 @@
             },
             "type": "array"
           },
+          "head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "paneId": {
             "$ref": "#/components/schemas/PaneId"
           },
+          "pr": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "result": {
             "type": "string"
+          },
+          "supersedes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -9365,6 +9890,13 @@
           }
         ]
       },
+      "ReviewDecision": {
+        "enum": [
+          "approved",
+          "changesRequested"
+        ],
+        "type": "string"
+      },
       "ReviewTarget": {
         "additionalProperties": false,
         "properties": {
@@ -9382,6 +9914,14 @@
           "repository"
         ],
         "type": "object"
+      },
+      "ReviewVerdictKind": {
+        "enum": [
+          "approved",
+          "changesRequested",
+          "unknown"
+        ],
+        "type": "string"
       },
       "RevisionConflict": {
         "additionalProperties": false,
@@ -10723,6 +11263,30 @@
         ],
         "type": "object"
       },
+      "SupersedeDelivery": {
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "old": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "worktreeId": {
+            "$ref": "#/components/schemas/WorktreeId"
+          }
+        },
+        "required": [
+          "by",
+          "old",
+          "worktreeId"
+        ],
+        "type": "object"
+      },
       "SwitchProfile": {
         "additionalProperties": false,
         "properties": {
@@ -11791,7 +12355,7 @@
   },
   "info": {
     "title": "Troupe client contract",
-    "version": "sha256:069d11a66d66ffb3"
+    "version": "sha256:063fbbfa10a437aa"
   },
   "methods": [
     {
@@ -12511,6 +13075,66 @@
         }
       },
       "summary": "Probe directory existence, Git work tree status and current branch on a Machine."
+    },
+    {
+      "name": "project.listBranches",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ListBranchesParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BranchListResult"
+        }
+      },
+      "summary": "List local and origin branches on the primary Machine or a draft repository, optionally fetching origin first."
+    },
+    {
+      "name": "project.createBranch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/CreateBranchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BranchWriteResult"
+        }
+      },
+      "summary": "Create a branch without checking it out and optionally push it to origin. Does not save Project settings."
+    },
+    {
+      "name": "project.pushBranch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/PushBranchParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BranchWriteResult"
+        }
+      },
+      "summary": "Retry publishing an existing local branch to origin without creating or switching branches."
     },
     {
       "name": "project.listDirectories",
@@ -14876,7 +15500,47 @@
           "type": "null"
         }
       },
-      "summary": "Confirm the dispatch and clear its consecutive failures."
+      "summary": "Accept the report, confirm any review verdict and clear consecutive failures."
+    },
+    {
+      "name": "delivery.register",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RegisterDelivery"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Register a delivery PR for this Worktree as Manager."
+    },
+    {
+      "name": "delivery.supersede",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/SupersedeDelivery"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Record the replacement of an unmerged delivery PR as Manager."
     },
     {
       "name": "pane.fail",

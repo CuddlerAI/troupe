@@ -1,5 +1,7 @@
 #[path = "dispatch/capture.rs"]
 pub(super) mod capture;
+#[path = "dispatch/verdict.rs"]
+pub(super) mod verdict;
 use super::*;
 use crate::hc::Entry;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -21,8 +23,11 @@ pub(super) async fn report(
         result: String,
         file: Option<String>,
         dispatch: Option<DispatchId>,
+        supersedes: Option<u32>,
+        #[serde(flatten)]
+        review: verdict::Input,
     }
-    let input: Input = decode(entry.data["input"].clone())?;
+    let mut input: Input = decode(entry.data["input"].clone())?;
     let request = entry
         .request_id
         .as_deref()
@@ -38,7 +43,7 @@ pub(super) async fn report(
     };
     let (kind, owner) = route_owner(&state.borrow().store.db)?;
     if kind == "session" {
-        if input.dispatch.is_some() {
+        if input.dispatch.is_some() || input.review.supplied() || input.supersedes.is_some() {
             return Err(Fault::invalid(
                 "Dispatch ID does not belong to this Pane".into(),
             ));
@@ -82,6 +87,21 @@ pub(super) async fn report(
         return Ok(Value::Null);
     }
     let pane: Pane = store::get(&state.borrow().store.db, "pane", &id)?;
+    let reviewer = verdict::reviewer(&pane);
+    if !reviewer
+        && (input.review.verdict.is_some()
+            || input.review.head.is_some()
+            || input.review.repo.is_some())
+    {
+        return Err(Fault::invalid(
+            "Only a Reviewer can report a review verdict, repository or HEAD".into(),
+        ));
+    }
+    if input.supersedes.is_some() && (reviewer || input.review.pr.is_none()) {
+        return Err(Fault::invalid(
+            "A coding Role must specify --pr NEW with --supersedes OLD".into(),
+        ));
+    }
     let mut fact = BoardFact::new(BoardEventKind::Reported, &input.result);
     fact.from = Some(pane.id.0.clone());
     fact.to = Some(session.manager_id.0.clone());
@@ -94,14 +114,47 @@ pub(super) async fn report(
             &mut fact,
         )?;
     }
-    if let Some(file) = &input.file
+    let registration = if let Some(pr) = input.review.pr
+        && !reviewer
+    {
+        let wt: Worktree = store::get(&state.borrow().store.db, "worktree", &pane.worktree_id.0)?;
+        if !panes::working_team(&wt)?.roles.iter().any(|r| {
+            pane.role.as_ref().is_some_and(|role| role.role_id == r.id) && launch::in_worktree(r)
+        }) {
+            return Err(Fault::invalid(
+                "Only coding Roles can register delivery PRs".into(),
+            ));
+        }
+        Some(delivery::ledger::registration(state, &session, pr, input.supersedes).await?)
+    } else {
+        None
+    };
+    if !input.review.supplied()
+        && let Some(file) = &input.file
         && handoff::acknowledge(state, &pane, file, &input.result).await?
     {
         return Ok(Value::Null);
     }
+    let project = board_items::item_project(&state.borrow().accepted, &session.manager_id)?;
     let mut body = escape(&input.result);
     let relative = if let Some(file) = input.file {
-        let (destination, relative) = conclusion(state, &pane, &file).await?;
+        let (destination, relative) = conclusion(state, &pane, &file, |relative| {
+            if let Some(delivery) = &registration {
+                let s = state.borrow();
+                delivery.validate(&s.store.db, &s.accepted)?;
+            }
+            if reviewer && input.review.supplied() {
+                let db = &state.borrow().store.db;
+                if input.dispatch.is_none() {
+                    capture::reported_dispatch(db, &pane, None, Some(relative), &mut fact)?;
+                }
+                input
+                    .review
+                    .resolve(db, &pane, verdict::request_id(&fact)?, &project)?;
+            }
+            Ok(())
+        })
+        .await?;
         fact.outputs.push(capture::reference(
             BoardReferenceKind::ArtifactRef,
             "Conclusion",
@@ -114,6 +167,11 @@ pub(super) async fn report(
     } else {
         None
     };
+    let branch = if reviewer {
+        None
+    } else {
+        delivery::report_branch(state, &pane, &project).await
+    };
     let message = format!("<troupe from=\"{}\">{body}</troupe>", escape(&pane.name));
     let mut s = state.borrow_mut();
     let State {
@@ -123,7 +181,7 @@ pub(super) async fn report(
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     validate_owner(&tx)?;
-    if input.dispatch.is_none() {
+    if fact.dispatch_id.is_none() {
         capture::reported_dispatch(&tx, &pane, None, relative.as_deref(), &mut fact)?;
     }
     if let Some(dispatch) = &fact.dispatch_id
@@ -136,6 +194,16 @@ pub(super) async fn report(
         return Err(Fault::invalid(
             "Dispatch ID does not match a pending dispatch for this Pane".into(),
         ));
+    }
+    if let Some(registration) = registration {
+        registration.save(&tx, accepted, fact.item_id.as_deref())?;
+    }
+    if let Some(branch) = branch {
+        delivery::remember_report(&tx, &pane, &branch)?;
+    }
+    if reviewer && input.review.supplied() {
+        let project = board_items::item_project(accepted, &session.manager_id)?;
+        input.review.pending(&tx, &pane, &fact, &project)?;
     }
     let mut current: Pane = store::get(&tx, "pane", &id)?;
     if let Some(dispatch) = &mut current.dispatch
@@ -260,28 +328,35 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn conclusion(state: &Shared, pane: &Pane, file: &str) -> Result<(String, String)> {
+async fn conclusion(
+    state: &Shared,
+    pane: &Pane,
+    file: &str,
+    validate: impl FnOnce(&str) -> Result<(), Fault>,
+) -> Result<(String, String), Fault> {
     let mut peer = Peer::bounded(Duration::from_secs(10)).await?;
     let location = review::role_location(state, &mut peer, pane).await?;
     let path = Path::new(file);
     let relative = path
         .strip_prefix(&location.role_directory)
         .context("Result must be in the Role's Session directory")?;
-    ensure!(
-        !relative.as_os_str().is_empty()
-            && relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "Invalid result path"
-    );
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(Fault::invalid("Invalid result path".into()));
+    }
     let relative_text = relative.to_str().context("Result path must be UTF-8")?;
     let issued:bool=state.borrow().store.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM manager_dispatches WHERE pane=? AND status IN ('sent','uncertain') AND conclusion=?)",
         params![pane.id.0,relative_text],|r|r.get(0))?;
-    ensure!(
-        issued || relative == launch::initial_conclusion(&pane.name),
-        "Result file path does not match dispatch"
-    );
+    if !issued && relative != launch::initial_conclusion(&pane.name) {
+        return Err(Fault::invalid(
+            "Result file path does not match dispatch".into(),
+        ));
+    }
+    validate(relative_text)?;
     let dest = Path::new(&location.manager_directory).join(relative);
     exec(
         &mut peer,
@@ -298,7 +373,9 @@ async fn conclusion(state: &Shared, pane: &Pane, file: &str) -> Result<(String, 
     let read = peer
         .call("file.read", json!({"on":location.route,"path":path}))
         .await?;
-    ensure!(read["last"] == read["lines"], "Incomplete result file read");
+    if read["last"] != read["lines"] {
+        return Err(anyhow::anyhow!("Incomplete result file read").into());
+    }
     let bytes = read["text"].as_str().context("Missing result content")?;
     artifacts::write_authoritative(
         state,
@@ -342,6 +419,8 @@ pub(super) fn check(state: &Shared, session: &str, entry: &Entry) -> Result<Valu
         agent: String,
         dispatch: String,
         reason: Option<String>,
+        #[serde(flatten)]
+        review: verdict::Input,
     }
     let input: Input = decode(entry.data["input"].clone())?;
     let failed = entry.data["method"] == "pane.fail";
@@ -350,6 +429,11 @@ pub(super) fn check(state: &Shared, session: &str, entry: &Entry) -> Result<Valu
         .as_deref()
         .context("Missing verification request ID")?;
     let mut pane = review::role(state, session, &input.agent)?;
+    if input.review.supplied() && (failed || !verdict::reviewer(&pane)) {
+        return Err(Fault::invalid(
+            "Review options require pane ok for a Reviewer".into(),
+        ));
+    }
     let request = input
         .dispatch
         .strip_prefix("dispatch:")
@@ -358,8 +442,10 @@ pub(super) fn check(state: &Shared, session: &str, entry: &Entry) -> Result<Valu
         return Err(Fault::invalid("Missing failure reason".into()));
     }
     let mut s = state.borrow_mut();
-    let tx = s
-        .store
+    let State {
+        store, accepted, ..
+    } = &mut *s;
+    let tx = store
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
@@ -398,12 +484,12 @@ pub(super) fn check(state: &Shared, session: &str, entry: &Entry) -> Result<Valu
     let kind = if failed {
         BoardEventKind::ReworkRequested
     } else {
-        BoardEventKind::ReviewAccepted
+        BoardEventKind::ReportAccepted
     };
     let title = if failed {
         "Rework requested"
     } else {
-        "Review accepted"
+        "Report accepted"
     };
     let mut fact = capture::manager_fact(&tx, &pane, kind, title)?;
     fact.item_id = item;
@@ -422,8 +508,15 @@ pub(super) fn check(state: &Shared, session: &str, entry: &Entry) -> Result<Valu
         &tx,
         &pane.session_id,
         &format!("check:{}:{check_id}", pane.id.0),
-        |_| Ok(fact),
+        |_| Ok(fact.clone()),
     )?;
+    if failed {
+        tx.execute("UPDATE dispatch_reviews SET receipt_state='invalidated' WHERE pane=? AND request=? AND receipt_state='pending'",params![pane.id.0,request])?;
+    } else if verdict::reviewer(&pane) {
+        let session: Session = store::get(&tx, "session", session)?;
+        let project = board_items::item_project(accepted, &session.manager_id)?;
+        verdict::confirm(&tx, &pane, request, input.review, &project, &fact)?;
+    }
     if let Some(dispatch) = &mut pane.dispatch
         && dispatch.id.0 == input.dispatch
     {

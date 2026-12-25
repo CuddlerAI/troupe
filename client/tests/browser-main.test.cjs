@@ -43,7 +43,7 @@ function fixture(configureGuest = () => {}) {
     isDestroyed: () => false, mainFrame: {},
     focus() { f.focusEvents.push("focus"); },
     send(channel, ...args) {
-      if (channel === "browser:focusAddress" || channel === "browser:rightSidebarShortcut") f.focusEvents.push([channel, ...args]);
+      if (channel === "browser:findShortcut" || channel === "browser:findResult" || channel === "browser:focusAddress" || channel === "browser:rightSidebarShortcut") f.focusEvents.push([channel, ...args]);
       else {
         assert.equal(channel, "browser:state");
         f.states.push(structuredClone(args[0]));
@@ -950,4 +950,101 @@ test("delayed native creations must recheck the scope limit after their approval
   assert.equal(available.isDestroyed(), false, "Adopt a late popup from a live visible opener when the scope has a free slot.");
   assert.equal(typeof available.webContents.openWindow, "function", "Apply popup guards even when did-create-window arrives after the approval expired.");
   assert.equal(original.openWindow(details).action, "deny", popupLimit);
+});
+
+test("guest Find is limited to the visible tab, current request, control scope and main frame", async () => {
+  let sequence = 0;
+  const f = fixture(wc => {
+    wc.findInPage = (text, options) => { wc.calls.push(["find", text, options]); return ++sequence; };
+    wc.stopFindInPage = action => wc.calls.push(["stopFind", action]);
+  });
+  f.invoke("createTab", url);
+  const tab = (await f.active()).tabId;
+  const view = f.views[0];
+  const wc = view.webContents;
+  const options = { findNext: true, matchCase: false, forward: true };
+  const modifier = process.platform === "darwin" ? { meta: true } : { control: true };
+  assert.equal(pressGuest(view, { key: "f", ...modifier }), false);
+  f.invoke("setBounds", bounds);
+  f.invoke("setVisible", true);
+  for (const [action, input] of [
+    ["open", { ...modifier, key: "f" }], ["next", { ...modifier, key: "G" }],
+    ["previous", { ...modifier, key: "g", shift: true }], ["next", { key: "F3" }], ["previous", { key: "F3", shift: true }],
+  ]) {
+    assert.ok(pressGuest(view, input));
+    assert.deepEqual(f.focusEvents.splice(0), ["focus", ["browser:findShortcut", { scope: f.scope, tabId: tab, action }]]);
+  }
+  for (const input of [{ isComposing: true }, { shift: true }, { alt: true }, { control: true, meta: true }, { type: "keyUp" }]) {
+    assert.equal(pressGuest(view, { key: "f", ...modifier, ...input }), false);
+  }
+  for (const command of ["find", "stopFind"]) {
+    const handler = f.handlers.get("browser:" + command);
+    assert.throws(() => handler({ senderFrame: {} }, f.scope, tab, "word", options), /main frame/);
+    assert.throws(() => handler({ senderFrame: f.window.webContents.mainFrame }, "other", tab, "word", options), /scope/);
+    f.invoke(command, "other", "word", options);
+  }
+  assert.throws(() => f.invoke("find", tab, "", options), /find/i);
+  assert.throws(() => f.invoke("find", tab, "word", { ...options, forward: 1 }), /find/i);
+  assert.equal(sequence, 0);
+  const first = f.invoke("find", tab, "word", { ...options, ignored: 1 });
+  assert.deepEqual(wc.calls.at(-1), ["find", "word", options]);
+  const second = f.invoke("find", tab, "updated", options);
+  const result = { requestId: second, activeMatchOrdinal: 2, matches: 5, finalUpdate: true };
+  wc.emit("found-in-page", {}, { ...result, requestId: first });
+  wc.emit("found-in-page", {}, { ...result, selectionArea: {} });
+  assert.deepEqual(f.focusEvents.splice(0), [["browser:findResult", { scope: f.scope, tabId: tab, ...result }]]);
+  for (const stop of [
+    () => f.invoke("stopFind", tab),
+    () => wc.emit("did-start-navigation", { url: other, isMainFrame: true, isSameDocument: false }),
+    () => f.invoke("setVisible", false),
+    () => f.invoke("createTab", other),
+    () => f.invoke("closeTab", tab),
+  ]) {
+    f.invoke("setVisible", true);
+    f.invoke("activateTab", tab);
+    const requestId = f.invoke("find", tab, "again", options);
+    const before = wc.calls.length;
+    stop();
+    assert.deepEqual(wc.calls[before], ["stopFind", "clearSelection"]);
+    wc.emit("found-in-page", {}, { ...result, requestId });
+    assert.deepEqual(f.focusEvents, []);
+  }
+});
+
+test("Find returns focus and forwards Escape only for a live visible guest with an open bar", async () => {
+  const f = fixture(wc => { wc.focus = () => wc.calls.push("focus"); });
+  f.invoke("createTab", url);
+  const id = (await f.active()).tabId;
+  const view = f.views[0];
+  const calls = view.webContents.calls;
+  const escape = { key: "Escape" };
+  for (const name of ["beginFind", "focusTab"]) {
+    const handler = f.handlers.get("browser:" + name);
+    assert.ok(handler);
+    assert.throws(() => handler({ senderFrame: {} }, f.scope, id), /main frame/);
+    assert.throws(() => handler({ senderFrame: f.window.webContents.mainFrame }, "another", id), /scope/);
+    f.invoke(name, id);
+    f.invoke(name, "unknown");
+  }
+  assert.ok(!calls.includes("focus"));
+  f.invoke("setBounds", bounds);
+  f.invoke("setVisible", true);
+  assert.equal(pressGuest(view, escape), false);
+  f.invoke("beginFind", id);
+  assert.equal(pressGuest(view, { ...escape, isComposing: true }), false);
+  assert.equal(pressGuest(view, escape), true);
+  assert.deepEqual(f.focusEvents.splice(0), [["browser:findShortcut", { scope: f.scope, tabId: id, action: "close" }]]);
+  f.invoke("stopFind", id);
+  assert.equal(pressGuest(view, escape), false);
+  f.invoke("focusTab", id);
+  assert.equal(calls.at(-1), "focus");
+  f.invoke("createTab", other);
+  f.invoke("focusTab", id);
+  f.invoke("activateTab", id);
+  f.invoke("beginFind", id);
+  f.invoke("setVisible", false);
+  f.invoke("focusTab", id);
+  f.invoke("setVisible", true);
+  assert.equal(pressGuest(view, escape), false);
+  assert.equal(calls.filter(call => call === "focus").length, 1);
 });

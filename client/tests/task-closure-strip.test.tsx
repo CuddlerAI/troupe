@@ -47,6 +47,35 @@ test("The progress button opens Board before the summary arrives and returns to 
   assert.ok(button(row, "0 items"));
 });
 
+test("open PR CI stays visible without 0 running or Archive in the strip and details", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  scenario.update({ phase: "delivered" });
+  scenario.updateWorktree({ deliveryBranches: [
+    { ...merged, ciStatus: "failed" }, { ...open, ciStatus: "running" },
+  ] });
+  const { view } = await openWorkspace(t, scenario.control);
+  for (const tab of ["Chat", "Board"]) {
+    if (tab === "Board") await press(view.querySelector(".topbar")!, "Board");
+    const row = strip(view, "Running");
+    const pr = button(row, "PR #355 · CI running");
+    assert.equal(pr.textContent, "PR #355 · CI running");
+    assert.equal(pr.getAttribute("data-ci"), "running");
+    assert.doesNotMatch(row.textContent!, /0 running|Archive|CI failed/);
+    await press(row, "Task details");
+    const menu = document.querySelector('[role="menu"]')!;
+    assert.match(menu.textContent!, /PR #355 · CI running/);
+    assert.doesNotMatch(menu.textContent!, /0 running|CI failed/);
+    await press(row, "Task details");
+  }
+  for (const ciStatus of ["failed", "passed"] as const) {
+    await act(async () => { scenario.updateWorktree({ deliveryBranches: [{ ...open, ciStatus }] }); });
+    const row = strip(view, "Delivered");
+    assert.equal(button(row, "PR #355 · CI " + ciStatus).getAttribute("data-ci"), ciStatus);
+    assert.ok(button(row, "Archive"));
+  }
+});
+
 test("Delivered keeps one Archive in both Chat and Board, requires confirmation and yields to archive progress", async t => {
   const scenario = sessionScenario();
   scenario.start();

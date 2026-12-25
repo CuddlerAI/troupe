@@ -437,6 +437,8 @@ impl Route {
                                     | "pane.ok"
                                     | "pane.answer"
                                     | "agent.report"
+                                    | "delivery.register"
+                                    | "delivery.supersede"
                                     | "worktree.deliver"
                                     | "worktree.archive"
                                     | "worktree.abandon"

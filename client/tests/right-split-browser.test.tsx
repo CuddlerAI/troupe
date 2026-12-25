@@ -1,4 +1,4 @@
-import "./dom";
+import { fill } from "./dom";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createRoot } from "react-dom/client";
@@ -10,6 +10,29 @@ import { pane } from "./terminal-scenario";
 import { sessionScenario } from "./session-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
 import { act } from "react";
+
+test("open PR CI badges appear only for live checks in Delivery PRs", async t => {
+  const scenario = sessionScenario();
+  scenario.start();
+  const rd = { ...pane("pane:rd", "rd", "primary/rd"), role: { roleId: "role:rd", agent: "rd" } };
+  scenario.arrange([rd], { kind: "leaf", paneId: rd.id });
+  scenario.updateWorktree({ deliveryBranches: [
+    { branch: "rd/a", prUrl: "https://github.com/org/repo/pull/1", state: "open", ciStatus: "running" },
+    { branch: "rd/b", prUrl: "https://github.com/org/repo/pull/2", state: "open", ciStatus: "failed" },
+    { branch: "rd/c", prUrl: "https://github.com/org/repo/pull/3", state: "open", ciStatus: "passed" },
+    { branch: "rd/d", prUrl: "https://github.com/org/repo/pull/4", state: "merged", ciStatus: "running" },
+    { branch: "rd/e", prUrl: "https://github.com/org/repo/pull/5", state: "closed", ciStatus: "failed" },
+  ] });
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  await press(view, "Show right sidebar");
+  await press(view.querySelector('[aria-label="Inspector tabs"]')!, "Handoff");
+  const rows = view.querySelectorAll(".right-sidebar-panel .tier-row");
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].querySelector(".badge-blue")?.textContent, "CI running");
+  assert.equal(rows[1].querySelector(".badge-red")?.textContent, "CI failed");
+  assert.equal(rows[2].querySelector(".badge-green")?.textContent, "CI passed");
+  assert.doesNotMatch(rows[3].textContent! + rows[4].textContent, /CI/);
+});
 
 test("Roles restores its grid page and focus, and the sidebar restores the active Browser tab", async t => {
   const scenario = sessionScenario();
@@ -357,4 +380,112 @@ test("loading toggles Stop and Reload, and DevTools follows the loaded active ta
   assert.deepEqual(calls.filter(call => ["stop", "reload", "toggleDevTools"].includes(String(call[0]))), [
     ["toggleDevTools", scope, "tab-1"], ["toggleDevTools", scope, "tab-1"], ["stop", scope, "tab-1"], ["reload", scope, "tab-1"],
   ]);
+});
+
+async function workspaceBrowser(t: TestContext) {
+  const scenario = sessionScenario();
+  scenario.start();
+  const fake = createBrowserFixture({ existingUrl: url });
+  const previous = window.troupe;
+  Object.assign(window, { troupe: { browser: fake.bridge } });
+  t.after(() => { window.troupe = previous; });
+  const { view, client } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  await press(view, "Show right sidebar");
+  await press(view.querySelector(".right-sidebar-bar")!, "Browser");
+  const panel = view.querySelector(".browser-split")!;
+  const address = panel.querySelector<HTMLInputElement>(".browser-url-text")!;
+  panel.querySelector<HTMLElement>(".browser-viewport-host")!.getBoundingClientRect = () => new window.DOMRect(400, 112, 360, 420);
+  await act(async () => fake.bridge.openUrl(client.scope, url));
+  const input = () => panel.querySelector<HTMLInputElement>('[data-find-bar] [placeholder="Find in page"]');
+  return { fake, client, view, panel, address, input };
+}
+
+test("guest Find moves into a separate browser row, ignores stale results and stops on overlay and tab changes", async t => {
+  const { fake, client, view, panel, input } = await workspaceBrowser(t);
+  await act(async () => fake.findShortcut("open"));
+  assert.ok(input());
+  assert.equal(document.activeElement, input());
+  const row = panel.querySelector(".browser-toolbar")!.nextElementSibling!;
+  assert.ok(row.contains(input()));
+  assert.ok(row.nextElementSibling?.classList.contains("browser-viewport-host"));
+  await fill(input()!, "one");
+  await fill(input()!, "two");
+  assert.deepEqual(fake.calls.filter(call => call[0] === "find").at(-1), [
+    "find", client.scope, "tab-1", "two", { matchCase: false, forward: true, findNext: true },
+  ]);
+  await act(async () => {
+    fake.findResult({});
+    fake.findResult({ tabId: "other", matches: 10 });
+    fake.findResult({ scope: "other", matches: 20 });
+    fake.findResult({ requestId: 1, matches: 30 });
+  });
+  assert.equal(row.querySelector('[role="status"]')?.textContent, "1 of 2 matches");
+  await act(async () => fake.findShortcut("previous"));
+  assert.deepEqual(fake.calls.filter(call => call[0] === "find").at(-1)?.[4], { forward: false, matchCase: false, findNext: false });
+  await keydown(input()!, "/", { ctrlKey: true });
+  const trigger = input();
+  assert.ok(trigger?.isConnected);
+  const stops = () => fake.calls.filter(call => call[0] === "stopFind");
+  assert.deepEqual(stops(), [["stopFind", client.scope, "tab-1"]]);
+  await keydown(view.querySelector("dialog[open]")!, "Escape");
+  assert.equal(document.activeElement, trigger);
+  assert.equal(input()?.value, "two");
+  await act(async () => { await new Promise(resolve => window.requestAnimationFrame(resolve)); });
+  assert.equal(fake.calls.filter(call => call[0] === "find").at(-1)?.[3], "two");
+  await act(async () => fake.findResult({ matches: 4 }));
+  assert.equal(row.querySelector('[role="status"]')?.textContent, "1 of 4 matches");
+  await fill(input()!, "again");
+  await press(panel, "New tab");
+  assert.equal(input(), null);
+  assert.equal(stops().length, 2);
+});
+
+test("Find restores the guest, address or toolbar that opened it and respects guest Escape", async t => {
+  const { fake, client, panel, address, input } = await workspaceBrowser(t);
+  const focusCalls = () => fake.calls.filter(call => call[0] === "focusTab");
+  for (const close of ["Escape", "button"]) {
+    await act(async () => fake.findShortcut("open"));
+    assert.equal(document.activeElement, input());
+    if (close === "Escape") await keydown(input()!, "Escape");
+    else await press(panel, "Close find");
+    assert.equal(input(), null);
+    assert.notEqual(document.activeElement, address);
+    assert.deepEqual(focusCalls().at(-1), ["focusTab", client.scope, "tab-1"]);
+  }
+  for (const origin of [address, button(panel, "Toggle DevTools")]) {
+    await act(async () => origin.focus());
+    address.setSelectionRange(2, 4);
+    await keydown(origin, "f", { ctrlKey: true });
+    await keydown(input()!, "Escape");
+    assert.equal(document.activeElement, origin);
+    assert.deepEqual([address.selectionStart, address.selectionEnd], [2, 4]);
+  }
+  assert.equal(focusCalls().length, 2);
+  await act(async () => fake.findShortcut("open"));
+  await act(async () => fake.findShortcut("close"));
+  assert.equal(input(), null);
+  assert.equal(focusCalls().length, 2);
+});
+
+test("Find waits for the final guest result and distinguishes a failed request from no matches", async t => {
+  const { fake, panel, input } = await workspaceBrowser(t);
+  await act(async () => fake.findShortcut("open"));
+  const status = () => panel.querySelector('[data-find-bar] [role="status"]')?.textContent;
+  await fill(input()!, "later");
+  assert.equal(status(), "Searching…");
+  await act(async () => fake.findResult({ activeMatchOrdinal: 0, matches: 0, finalUpdate: false }));
+  assert.equal(status(), "Searching…");
+  await act(async () => fake.findResult({ activeMatchOrdinal: 2, matches: 4 }));
+  assert.equal(status(), "2 of 4 matches");
+  await fill(input()!, "none");
+  await act(async () => fake.findResult({ activeMatchOrdinal: 0, matches: 0 }));
+  assert.equal(status(), "No matches");
+  fake.bridge.find = async () => { throw new Error("Tab unavailable"); };
+  await fill(input()!, "failed");
+  assert.equal(status(), "Find failed");
+  fake.bridge.find = async () => undefined;
+  await fill(input()!, "hidden");
+  assert.equal(status(), "Find failed");
+  await fill(input()!, "");
+  assert.equal(status(), "");
 });

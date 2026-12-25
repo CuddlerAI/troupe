@@ -16,8 +16,10 @@ const turnaround = "custom:review-turnaround";
 const preview = JSON.stringify({ command: "/opt/metrics/collector", args: ["full coverage", "all:" + "x".repeat(90)], workingMode: "L2", envAllowlist: [] });
 const missingCredentials = "GitHub data is unavailable. Check gh credentials and repository access.";
 
+const longBranch = "integration/desktop-application-quality-and-release-coordination-for-all-supported-platforms";
+
 function stage() {
-  const { control, projectId, managerId, start } = sessionScenario(creationScenario());
+  const { control, projectId, managerId, start } = sessionScenario(creationScenario("dev-box-production-east-coordination-01"));
   const publish = (entity: Entity) => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });
   const path = "/workspace/troupe";
   const project: Project = { id: projectId, directoryKind: "git", hostingAccess: "ready",
@@ -304,7 +306,16 @@ function stage() {
     return board;
   }
   control.handle("projectBoard.get", () => board);
-  const integrationBranch = "integration/desktop-application-quality-and-release-coordination-for-all-supported-platforms";
+  const integrationBranch = longBranch;
+  control.handle("project.listBranches", () => ({
+    defaultBaseRef: "main", hasOrigin: true, syncedAt: Date.now() - 60_000,
+    branches: [
+      { name: "main", headSha: "c81d4b3", committedAt: Date.now() - 1_560_000, location: "both" },
+      { name: "release", headSha: "32fd1e8", committedAt: Date.now() - 3_600_000, location: "origin" },
+      { name: "feat/local-spike", headSha: "fd2eb10", committedAt: Date.now() - 86_400_000, location: "local" },
+      { name: longBranch, headSha: "b9c4007", committedAt: Date.now() - 345_600_000, location: "both" },
+    ],
+  }));
   const shared: Project = { ...project, commandApprovals: [], config: { ...project.config,
     name: "Troupe Desktop Application Quality and Release Coordination for All Supported Platforms", integrationBranch } };
   control.handle("project.reloadRepoConfig", () => {
@@ -987,6 +998,72 @@ async function checkApprovals(page: Page, home: Locator, size: string, out: stri
   console.log(`${size} passed approval toast expiry and alert priority inside the Widget library`);
 }
 
+async function checkBranchPicker(page: Page, size: string, out: string) {
+  const popup = page.getByRole("dialog", { name: "Edit integration branch", exact: true });
+  const search = popup.getByRole("combobox", { name: "Search branches", exact: true });
+  const trigger = page.getByRole("button", { name: "Edit integration branch", exact: true });
+  const sidebar = page.getByRole("separator", { name: "Resize sidebar", exact: true });
+  if (size === "800x600") {
+    await sidebar.press("Home");
+    assert.equal(await sidebar.getAttribute("aria-valuenow"), "200");
+  }
+  for (const theme of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await page.locator("html[data-theme=" + theme + "]").waitFor();
+    async function capture(view: string) {
+      const label = ["integration-branch", size, theme, view].join("-");
+      await fits(page, popup);
+      assert.ok((await bounds(popup)).y >= 44, label);
+      assert.ok(await popup.evaluate(el => el.scrollWidth <= el.clientWidth + 1), label + " overflows");
+      await checkUiBaseline(page, label);
+      await page.screenshot({ path: join(out, label + ".png"), scale: "css" });
+    }
+    await trigger.click();
+    await search.waitFor();
+    await popup.getByRole("option", { name: /^release/ }).hover();
+    await popup.getByText(/automatically/).waitFor();
+    assert.ok(await popup.getByText(longBranch, { exact: true }).evaluate(el =>
+      el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === "ellipsis"));
+    await capture("list");
+    await search.fill(longBranch + "-next");
+    await popup.getByRole("button", { name: /^Create branch/ }).click();
+    const base = popup.getByRole("button", { name: "Base branch" });
+    await fits(page, base, popup.getByRole("button", { name: "Create & switch" }));
+    await capture("create");
+    await base.click();
+    const bases = popup.getByRole("combobox", { name: "Search base branches" });
+    await bases.waitFor();
+    await fits(page, popup.locator(".branch-bases"));
+    await capture("bases");
+    await bases.press("Escape");
+    await bases.waitFor({ state: "hidden" });
+    await page.keyboard.press("Escape");
+    await search.waitFor();
+    await page.keyboard.press("Escape");
+    await popup.waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Project actions: Troupe" }).click();
+    await page.getByRole("menuitem", { name: "Edit project settings..." }).click();
+    const settings = page.getByRole("dialog", { name: "Edit project settings" });
+    const field = settings.getByRole("button", { name: "Integration branch", exact: true });
+    await field.click();
+    await popup.getByRole("option", { name: /desktop-application/ }).click();
+    assert.equal(await field.textContent(), longBranch);
+    await field.click();
+    await search.waitFor();
+    await search.hover();
+    await capture("settings");
+    await search.fill("integration/new");
+    await search.press("Enter");
+    await popup.getByRole("button", { name: "Create & select" }).hover();
+    await capture("settings-create");
+    await popup.getByRole("button", { name: "Close branch editor" }).click();
+    await settings.getByRole("button", { name: "Cancel", exact: true }).click();
+    await settings.waitFor({ state: "hidden" });
+  }
+  if (size === "800x600") await sidebar.press("Enter");
+  await page.emulateMedia({ colorScheme: null, reducedMotion: null });
+}
+
 async function check(page: Page, size: string, out: string) {
   const toggle = page.getByRole("button", { name: "Toggle Running tasks" });
   const home = page.locator("main[aria-label='Project home']");
@@ -1024,6 +1101,7 @@ async function check(page: Page, size: string, out: string) {
   await home.getByText("Branch differs", { exact: true }).waitFor();
   assert.equal(await home.locator(".home-undo").count(), 0);
   await savePill.filter({ hasText: /^All saved · rev 0$/ }).waitFor();
+  await checkBranchPicker(page, size, out);
   await fits(page, savePill, historyTrigger, pathBtn, editBranch, editTeam);
   await checkSidebarFooter(page);
   await checkUiBaseline(page, `${size} project home`);
@@ -1286,8 +1364,8 @@ async function check(page: Page, size: string, out: string) {
   await fits(page, branchPopover);
   await checkUiBaseline(page, `${size} branch popover`);
   await page.screenshot({ path: join(out, `project-home-branch-${size}.png`) });
-  await branchPopover.getByRole("textbox", { name: "Integration branch" }).fill("release");
-  await branchPopover.getByRole("button", { name: "Save branch" }).click();
+  await branchPopover.getByRole("combobox", { name: "Search branches" }).fill("release");
+  await branchPopover.getByRole("option", { name: /^release/ }).click();
   await branchPopover.waitFor({ state: "detached" });
   await editBranch.filter({ hasText: "release" }).waitFor();
   await home.locator(".home-save-pill.just-saved").filter({ hasText: "Saved · Changed branch to release" }).waitFor();

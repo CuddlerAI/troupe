@@ -1,16 +1,17 @@
 import { useEffect, useRef } from "react";
 import type { BoardGroup } from "./board-projection";
 import { boardEventMeta, eventBadgeClass } from "./chat-exec-card";
-import type { BoardEvent, BoardItemState, BoardLink, BoardReference } from "./generated/contract";
+import type { BoardEvent, BoardLink, BoardReference } from "./generated/contract";
 import type { BoardLinkTarget } from "./task-board-view";
 import { boardLinksToOptions } from "./workspace-sidebar";
 
-const itemStates: Record<BoardItemState, [string, string]> = {
+const itemStates: Record<NonNullable<BoardGroup["state"]>, [string, string]> = {
   planned: ["Planned", "badge"], inProgress: ["In progress", "badge badge-blue"],
   blocked: ["Blocked", "badge badge-amber"], done: ["Done", "badge badge-green"],
+  closed: ["Closed", "badge"], unknown: ["Unknown", "badge badge-amber"],
 };
 
-export function WorkItemState({ state }: { state: BoardItemState | null }) {
+export function WorkItemState({ state }: { state: BoardGroup["state"] }) {
   const [label, cls] = state ? itemStates[state] : ["Unassigned", "badge badge-amber"];
   return <span className={cls}>{label}</span>;
 }

@@ -5,6 +5,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+use troupe_contract::domain::CiStatus;
 
 pub fn remote(url: &str) -> Option<(String, String)> {
     let url = url.trim();
@@ -70,40 +71,105 @@ fn run(tool: Tool, args: &[String]) -> io::Result<std::process::Output> {
     .output()
 }
 
+fn list_json(tool: Tool, args: &[String]) -> io::Result<Result<Value>> {
+    let output = run(tool, args)?;
+    Ok(if output.status.success() {
+        serde_json::from_slice(&output.stdout).context("Cannot parse PR list from hosting provider")
+    } else {
+        Err(anyhow::anyhow!("Cannot list PRs"))
+    })
+}
+
+const FIELDS: &str = "number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository";
+
+fn github_rows(
+    fields: &str,
+    checks: bool,
+    query: impl Fn(&str) -> io::Result<Result<Value>>,
+) -> io::Result<Result<Value>> {
+    if checks
+        && let Ok(rows) = query(&format!("{fields},statusCheckRollup"))?
+        && rows.is_array()
+    {
+        return Ok(Ok(rows));
+    }
+    query(fields)
+}
+
+fn by_number(tool: Tool, host: &str, path: &str, number: &str) -> io::Result<Result<Value>> {
+    let query = |args: &[String]| {
+        Ok(list_json(tool, args)?.and_then(|row| {
+            ensure!(row.is_object(), "Cannot verify delivery PR #{number}");
+            Ok(json!([row]))
+        }))
+    };
+    match tool {
+        Tool::Gh => github_rows(FIELDS, true, |fields| {
+            query(&[
+                "pr".into(),
+                "view".into(),
+                number.into(),
+                "-R".into(),
+                format!("{host}/{path}"),
+                "--json".into(),
+                fields.into(),
+            ])
+        }),
+        Tool::Glab => query(&[
+            "api".into(),
+            "--hostname".into(),
+            host.into(),
+            format!("projects/{}/merge_requests/{number}", encode(path)),
+        ]),
+    }
+}
+
 fn list(
     tool: Tool,
     host: &str,
     path: &str,
     branch: Option<&str>,
     closing: bool,
+    limit: usize,
 ) -> io::Result<Result<Value>> {
-    let args: Vec<String> = match tool {
+    match tool {
         Tool::Gh => {
-            let mut args = vec![
-                "pr".into(),
-                "list".into(),
-                "-R".into(),
-                format!("{host}/{path}"),
-                "--state".into(),
-                "all".into(),
-                "--json".into(),
-                if closing {
-                    "number,url,state,headRefOid,isCrossRepository"
-                } else {
-                    "number,url,state,headRefOid"
+            let query = |fields: &str| {
+                let mut args = vec![
+                    "pr".into(),
+                    "list".into(),
+                    "-R".into(),
+                    format!("{host}/{path}"),
+                    "--state".into(),
+                    "all".into(),
+                    "--json".into(),
+                    fields.into(),
+                ];
+                match branch {
+                    Some(branch) => args.extend([
+                        "--head".into(),
+                        branch.into(),
+                        "--limit".into(),
+                        limit.to_string(),
+                    ]),
+                    None => args.extend(["--limit".into(), "1".into()]),
                 }
-                .into(),
-            ];
-            match branch {
-                Some(branch) => args.extend([
-                    "--head".into(),
-                    branch.into(),
-                    "--limit".into(),
-                    "50".into(),
-                ]),
-                None => args.extend(["--limit".into(), "1".into()]),
+                list_json(tool, &args)
+            };
+            let fields = if branch.is_some() {
+                FIELDS
+            } else {
+                "number,url,state,headRefOid"
+            };
+            let rows = github_rows(fields, !closing, query)?;
+            if branch.is_some()
+                && rows
+                    .as_ref()
+                    .is_ok_and(|r| r.as_array().is_some_and(|a| a.len() == limit))
+            {
+                return list(tool, host, path, branch, closing, limit * 2);
             }
-            args
+            Ok(rows)
         }
         Tool::Glab => {
             let mut query = format!(
@@ -114,26 +180,91 @@ fn list(
             if let Some(branch) = branch {
                 query.push_str(&format!("&source_branch={}", encode(branch)));
             }
-            vec!["api".into(), "--hostname".into(), host.into(), query]
+            let mut args = vec!["api".into(), "--hostname".into(), host.into(), query];
+            if branch.is_some() {
+                args.push("--paginate".into());
+            }
+            list_json(tool, &args)
         }
-    };
-    let output = run(tool, &args)?;
-    Ok(if output.status.success() {
-        serde_json::from_slice(&output.stdout).context("Cannot parse PR list from hosting provider")
-    } else {
-        Err(anyhow::anyhow!("Cannot list PRs"))
-    })
+    }
 }
 
-fn pull_request(tool: Tool, row: &Value) -> Option<(u64, Value)> {
+fn github_ci(checks: &Value) -> Option<CiStatus> {
+    let mut failed = false;
+    let mut passed = false;
+    let mut unknown = false;
+    for check in checks.as_array()? {
+        if let Some(state) = check["state"].as_str() {
+            match state.to_ascii_uppercase().as_str() {
+                "PENDING" | "EXPECTED" => return Some(CiStatus::Running),
+                "FAILURE" | "ERROR" => failed = true,
+                "SUCCESS" => passed = true,
+                _ => unknown = true,
+            }
+            continue;
+        }
+        let status = check["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let conclusion = check["conclusion"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if matches!(
+            status.as_str(),
+            "QUEUED" | "IN_PROGRESS" | "WAITING" | "PENDING" | "REQUESTED"
+        ) || (!status.is_empty() && status != "COMPLETED" && conclusion.is_empty())
+        {
+            return Some(CiStatus::Running);
+        }
+        match conclusion.as_str() {
+            "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "STALE" => {
+                failed = true
+            }
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" if status == "COMPLETED" => passed = true,
+            "CANCELLED" if status == "COMPLETED" => {}
+            _ => unknown = true,
+        }
+    }
+    if failed {
+        Some(CiStatus::Failed)
+    } else {
+        (passed && !unknown).then_some(CiStatus::Passed)
+    }
+}
+
+fn gitlab_ci(host: &str, path: &str, iid: u64) -> Option<CiStatus> {
+    let query = format!(
+        "projects/{}/merge_requests/{iid}/pipelines?per_page=1",
+        encode(path)
+    );
+    let pipelines = list_json(
+        Tool::Glab,
+        &["api".into(), "--hostname".into(), host.into(), query],
+    )
+    .ok()?
+    .ok()?;
+    match pipelines[0]["status"].as_str()? {
+        "created" | "waiting_for_resource" | "preparing" | "pending" | "running" | "scheduled" => {
+            Some(CiStatus::Running)
+        }
+        "failed" => Some(CiStatus::Failed),
+        "success" => Some(CiStatus::Passed),
+        _ => None,
+    }
+}
+
+fn pull_request(tool: Tool, row: &Value, branch: Option<&str>, path: &str) -> Option<(u64, Value)> {
     let (number, url, state, head) = match tool {
         Tool::Gh => (
             row["number"].as_u64()?,
             row["url"].as_str()?,
             match row["state"].as_str()? {
-                "MERGED" => "merged",
-                "CLOSED" => "closed",
-                _ => "open",
+                "MERGED" | "merged" => "merged",
+                "CLOSED" | "closed" => "closed",
+                "OPEN" | "open" => "open",
+                _ => return None,
             },
             row["headRefOid"].as_str(),
         ),
@@ -143,12 +274,72 @@ fn pull_request(tool: Tool, row: &Value) -> Option<(u64, Value)> {
             match row["state"].as_str()? {
                 "merged" => "merged",
                 "closed" => "closed",
-                _ => "open",
+                "opened" | "open" | "locked" => "open",
+                _ => return None,
             },
             row["sha"].as_str(),
         ),
     };
-    Some((number, json!({"prUrl":url,"state":state,"headSha":head})))
+    let (source, target, merged, closed, commit) = match tool {
+        Tool::Gh => (
+            &row["headRefName"],
+            &row["baseRefName"],
+            &row["mergedAt"],
+            &row["closedAt"],
+            &row["mergeCommit"]["oid"],
+        ),
+        Tool::Glab => (
+            &row["source_branch"],
+            &row["target_branch"],
+            &row["merged_at"],
+            &row["closed_at"],
+            &row["merge_commit_sha"],
+        ),
+    };
+    let source = source.as_str().or(branch)?;
+    if branch.is_some_and(|name| name != source) || number == 0 || number > i64::MAX as u64 {
+        return None;
+    }
+    let mut pr = json!({"repository":path.to_ascii_lowercase(),"number":number,"branch":source,"prUrl":url,"state":state,"headSha":head,
+        "baseRefName":target,"mergedAt":merged,"closedAt":closed,"mergeCommit":commit.as_str().map(|oid|json!({"oid":oid}))});
+    if tool == Tool::Gh
+        && state == "open"
+        && let Some(ci) = github_ci(&row["statusCheckRollup"])
+    {
+        pr["ciStatus"] = json!(ci);
+    }
+    Some((number, pr))
+}
+
+fn priority(pr: &Value) -> (u8, u64) {
+    let rank = match pr["state"].as_str() {
+        Some("open") => 2,
+        Some("merged") => 1,
+        _ => 0,
+    };
+    (rank, pr["number"].as_u64().unwrap_or_default())
+}
+
+pub(crate) fn branch_requests(rows: &[Value]) -> Value {
+    let mut selected = std::collections::BTreeMap::new();
+    for pr in rows {
+        let Some(branch) = pr["branch"].as_str() else {
+            continue;
+        };
+        let current = selected.entry(branch).or_insert(pr);
+        if priority(pr) > priority(current) {
+            *current = pr;
+        }
+    }
+    let mut prs = serde_json::Map::new();
+    for (branch, pr) in selected {
+        let mut entry = json!({"branch":branch,"prUrl":pr["prUrl"],"state":pr["state"],"headSha":pr["headSha"]});
+        if let Some(ci) = pr.get("ciStatus") {
+            entry["ciStatus"] = ci.clone();
+        }
+        prs.insert(branch.to_owned(), entry);
+    }
+    Value::Object(prs)
 }
 
 fn logged_out(tool: Tool, host: &str, gh_command: &Path) -> bool {
@@ -166,7 +357,18 @@ fn logged_out(tool: Tool, host: &str, gh_command: &Path) -> bool {
     status.is_ok_and(|status| status.code() == Some(1))
 }
 
-pub fn delivery(host: &str, path: &str, branches: &[&str], close: bool) -> Result<()> {
+pub fn delivery(host: &str, path: &str, branches: &[&str], action: &str) -> Result<()> {
+    let close = action == "close-delivery";
+    let numbers = action == "probe-delivery-prs";
+    if numbers {
+        ensure!(
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|n| n.parse::<u32>().is_ok_and(|n| n > 0)),
+            "Expected positive PR numbers"
+        );
+    }
     let address = format!("https://{host}/{path}");
     ensure!(
         remote(&address).is_some_and(|(h, p)| h == host && p == path),
@@ -181,7 +383,7 @@ pub fn delivery(host: &str, path: &str, branches: &[&str], close: bool) -> Resul
     let mut missing = 0;
     let mut installed = Vec::new();
     for tool in [Tool::Gh, Tool::Glab] {
-        match list(tool, host, path, None, false) {
+        match list(tool, host, path, None, close, 1) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => missing += 1,
             Err(_) | Ok(Err(_)) => installed.push(tool),
             Ok(Ok(_)) => {
@@ -189,44 +391,55 @@ pub fn delivery(host: &str, path: &str, branches: &[&str], close: bool) -> Resul
                     let jobs: Vec<_> = branches
                         .iter()
                         .map(|branch| {
-                            scope.spawn(move || list(tool, host, path, Some(branch), close))
+                            scope.spawn(move || {
+                                if numbers {
+                                    by_number(tool, host, path, branch)
+                                } else {
+                                    list(tool, host, path, Some(branch), close, 50)
+                                }
+                            })
                         })
                         .collect();
                     jobs.into_iter()
                         .map(|job| job.join().expect("PR query thread"))
                         .collect::<Vec<_>>()
                 });
-                let mut prs = serde_json::Map::new();
+                let mut all = Vec::new();
                 for (branch, rows) in branches.iter().zip(found) {
                     let Ok(Ok(rows)) = rows else {
                         println!("{}", json!({"access":"ready"}));
                         return Ok(());
-                    };
-                    let rank = |pr: &Value| match pr["state"].as_str() {
-                        Some("open") => 2,
-                        Some("merged") => 1,
-                        _ => 0,
                     };
                     let mut candidates = Vec::new();
                     for row in rows
                         .as_array()
                         .context("Hosting provider returned no PR list")?
                     {
-                        if close {
-                            let same_project = match tool {
-                                Tool::Gh => !row["isCrossRepository"]
-                                    .as_bool()
-                                    .context("Cannot verify PR source repository")?,
-                                Tool::Glab => row["source_project_id"].as_u64().is_some_and(|id| {
-                                    Some(id) == row["target_project_id"].as_u64()
-                                }),
-                            };
-                            if !same_project {
-                                continue;
+                        let same_project = match tool {
+                            Tool::Gh => !row["isCrossRepository"]
+                                .as_bool()
+                                .context("Cannot verify PR source repository")?,
+                            Tool::Glab => {
+                                row["source_project_id"]
+                                    .as_u64()
+                                    .context("Cannot verify MR source project")?
+                                    == row["target_project_id"]
+                                        .as_u64()
+                                        .context("Cannot verify MR target project")?
                             }
+                        };
+                        if !same_project {
+                            continue;
                         }
-                        let (number, mut pr) = pull_request(tool, row)
-                            .context("Incomplete delivery PR information")?;
+                        let (number, mut pr) =
+                            pull_request(tool, row, (!numbers).then_some(*branch), path)
+                                .context("Incomplete delivery PR information")?;
+                        if numbers {
+                            ensure!(
+                                number == branch.parse::<u64>()?,
+                                "Mismatched delivery PR number"
+                            );
+                        }
                         if close && pr["state"] == "open" {
                             let args = match tool {
                                 Tool::Gh => vec![
@@ -252,18 +465,26 @@ pub fn delivery(host: &str, path: &str, branches: &[&str], close: bool) -> Resul
                                 "Cannot close delivery PR"
                             );
                             pr["state"] = json!("closed");
+                            pr.as_object_mut().unwrap().remove("ciStatus");
                         }
                         candidates.push((number, pr));
                     }
-                    let decisive = candidates
-                        .into_iter()
-                        .max_by_key(|(number, pr)| (rank(pr), *number));
-                    if let Some((_, mut pr)) = decisive {
-                        pr["branch"] = json!(branch);
-                        prs.insert((*branch).into(), pr);
+                    if !close
+                        && tool == Tool::Glab
+                        && let Some((number, pr)) =
+                            candidates.iter_mut().max_by_key(|(_, pr)| priority(pr))
+                        && pr["state"] == "open"
+                        && let Some(ci) = gitlab_ci(host, path, *number)
+                    {
+                        pr["ciStatus"] = json!(ci);
                     }
+                    all.extend(candidates.into_iter().map(|(_, pr)| pr));
                 }
-                println!("{}", json!({"access":"ready","pullRequests":prs}));
+                let prs = branch_requests(&all);
+                println!(
+                    "{}",
+                    json!({"access":"ready","pullRequests":prs,"allPullRequests":all})
+                );
                 return Ok(());
             }
         }
@@ -304,8 +525,79 @@ pub fn files(paths: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tool, logged_out, remote};
+    use super::{Tool, logged_out, pull_request, remote};
+    use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    #[test]
+    fn github_delivery_ci_prioritizes_incomplete_checks_and_ignores_closed_prs() {
+        let pr = |state: &str, checks: Value| {
+            let row = json!({"number":7,"url":"https://github.com/team/project/pull/7",
+                "state":state,"statusCheckRollup":checks});
+            pull_request(Tool::Gh, &row, Some("rd/fix"), "team/project")
+                .unwrap()
+                .1
+        };
+        let run = |status: &str, conclusion: &str| json!({"__typename":"CheckRun","status":status,"conclusion":conclusion});
+        let context = |state: &str| json!({"__typename":"StatusContext","state":state});
+        let success = context("SUCCESS");
+        let failure = run("COMPLETED", "FAILURE");
+        for status in [
+            "QUEUED",
+            "in_progress",
+            "WAITING",
+            "PENDING",
+            "REQUESTED",
+            "OTHER",
+        ] {
+            let checks = json!([failure, run(status, ""), success]);
+            assert_eq!(pr("OPEN", checks)["ciStatus"], "running", "{status}");
+        }
+        for state in ["PENDING", "EXPECTED"] {
+            assert_eq!(
+                pr("OPEN", json!([context(state), failure]))["ciStatus"],
+                "running"
+            );
+        }
+        for conclusion in [
+            "FAILURE",
+            "TIMED_OUT",
+            "STARTUP_FAILURE",
+            "ACTION_REQUIRED",
+            "STALE",
+        ] {
+            let checks = json!([success, run("completed", conclusion)]);
+            assert_eq!(pr("OPEN", checks)["ciStatus"], "failed", "{conclusion}");
+        }
+        for state in ["FAILURE", "ERROR"] {
+            assert_eq!(
+                pr("OPEN", json!([context(state), success]))["ciStatus"],
+                "failed"
+            );
+        }
+        let cancelled = run("COMPLETED", "CANCELLED");
+        for conclusion in ["SUCCESS", "NEUTRAL", "SKIPPED"] {
+            let checks = json!([cancelled, run("COMPLETED", conclusion)]);
+            assert_eq!(pr("OPEN", checks)["ciStatus"], "passed", "{conclusion}");
+        }
+        assert_eq!(pr("OPEN", json!([success]))["ciStatus"], "passed");
+        for checks in [
+            Value::Null,
+            json!([]),
+            json!([cancelled]),
+            json!([{}]),
+            json!([success, run("COMPLETED", "")]),
+        ] {
+            assert!(pr("OPEN", checks).get("ciStatus").is_none());
+        }
+        for state in ["MERGED", "CLOSED"] {
+            assert!(
+                pr(state, json!([context("PENDING")]))
+                    .get("ciStatus")
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn delivery_uses_gh_fallback_for_old_gh() {
