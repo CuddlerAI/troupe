@@ -81,6 +81,18 @@ macOS 桌面应用通过 SSH stdio 连接至**控制面** `trp`，由控制面�
 
 ### 安装桌面端
 
+**通过终端一键安装（推荐）**
+
+如果 Troupe 正在运行，请先退出，然后运行 [scripts/install-mac.sh](scripts/install-mac.sh)：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CuddlerAI/troupe/main/scripts/install-mac.sh | sh
+```
+
+脚本会自动选择适用于 Apple Silicon 或 Intel 的最新版磁盘镜像，对照 `SHA256SUMS` 校验后安装到 `/Applications/Troupe.app`，且不带浏览器的 `com.apple.quarantine` 隔离标记。
+
+**通过浏览器下载**
+
 前往 [GitHub Releases](https://github.com/CuddlerAI/troupe/releases) 下载对应架构的安装包：Apple Silicon 选择 `Troupe-<version>-darwin-arm64.dmg`，Intel 选择 `Troupe-<version>-darwin-x64.dmg`。打开磁盘镜像，将 **Troupe.app** 拖入 **Applications** 后启动。
 
 > [!NOTE]

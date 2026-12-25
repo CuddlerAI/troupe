@@ -81,6 +81,18 @@ The macOS desktop app connects over SSH stdio to `trp`, the **control plane**, w
 
 ### Install the desktop
 
+**Install from Terminal (recommended)**
+
+Quit Troupe if it is running, then run [scripts/install-mac.sh](scripts/install-mac.sh):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CuddlerAI/troupe/main/scripts/install-mac.sh | sh
+```
+
+The script selects the latest disk image for Apple Silicon or Intel, verifies its checksum against `SHA256SUMS`, and installs `/Applications/Troupe.app` without the browser's `com.apple.quarantine` flag.
+
+**Download in a browser**
+
 Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<version>-darwin-x64.dmg` for Intel from [GitHub Releases](https://github.com/CuddlerAI/troupe/releases). Open the disk image, drag **Troupe.app** into **Applications**, and launch it.
 
 > [!NOTE]
