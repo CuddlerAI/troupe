@@ -1,6 +1,6 @@
 {
   "name": "@troupe/client",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "license": "Apache-2.0",
   "description": "Troupe desktop client for managing CLI coding agent teams across machines.",
