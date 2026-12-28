@@ -942,7 +942,7 @@ dialog.modal-card.home-team-dialog {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1 1 200px;
+  flex: 1 1 480px;
   min-width: 0;
 }
 .home-team-stage-meta-cli > span { flex: none; }

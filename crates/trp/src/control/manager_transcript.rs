@@ -1,5 +1,6 @@
 use super::launch::unix_ms;
 use super::*;
+use crate::hook::{CodexHeader, Rollout, rollout};
 use crate::transcript::{InterruptScope, Item, Source, ToolOutcome};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
@@ -53,6 +54,7 @@ pub(crate) struct Transcript {
 
 #[derive(Default)]
 pub(crate) struct Hooked {
+    pub ignored: bool,
     pub transcript: Option<Transcript>,
     pub permission: Option<String>,
     pub ends: bool,
@@ -62,6 +64,7 @@ pub(crate) struct Hooked {
 pub(crate) struct Cursor {
     pub offset: u64,
     pub skipping: bool,
+    verify_header: bool,
 }
 
 fn cli_name(cli: &Cli) -> Result<String> {
@@ -82,9 +85,9 @@ pub(super) fn remember_cli(
     flags: &[String],
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO manager_clis(session,cli,flags) VALUES(?,?,?)
-         ON CONFLICT(session) DO UPDATE SET cli=excluded.cli,flags=excluded.flags,transcript_path=NULL,transcript_stopped=0,failure_ms=0,rewind_resume_id=NULL",
-        params![session.0, cli_name(cli)?, serde_json::to_string(flags)?],
+        "INSERT INTO manager_clis(session,cli,flags,awaiting_agy_start) VALUES(?,?,?,?)
+         ON CONFLICT(session) DO UPDATE SET cli=excluded.cli,flags=excluded.flags,transcript_path=NULL,transcript_stopped=0,failure_ms=0,rewind_resume_id=NULL,awaiting_agy_start=excluded.awaiting_agy_start",
+        params![session.0, cli_name(cli)?, serde_json::to_string(flags)?, matches!(cli,Cli::Agy)],
     )?;
     Ok(())
 }
@@ -130,6 +133,7 @@ pub(super) fn forget(tx: &Transaction, session: &SessionId) -> Result<()> {
         "transcript_tools",
         "transcript_stale_runs",
         "codex_command_origins",
+        "codex_agent_paths",
         "transcript_dropped_completions",
         "manager_input_markers",
         "manager_subagents",
@@ -331,17 +335,229 @@ fn manager_session(db: &Connection, short: &str) -> Result<Option<(String, Cli)>
     Ok(manager_session_target(db, short)?.map(|(owner, cli, _)| (owner, cli)))
 }
 
+fn verified_owner<'a>(
+    path: &str,
+    claimed: Option<&'a str>,
+    header: &'a CodexHeader,
+) -> Option<&'a str> {
+    let claimed = claimed.filter(|id| !id.is_empty());
+    match header {
+        CodexHeader::Main(id)
+            if claimed.is_none_or(|c| c == id)
+                && matches!(rollout(path, Some(id)), Rollout::Main | Rollout::Other) =>
+        {
+            Some(id)
+        }
+        CodexHeader::Message if rollout(path, claimed) == Rollout::Main => claimed,
+        _ => None,
+    }
+}
+
+fn main_rollout(db: &Connection, session: &str, cli_session: &str) -> Result<Option<String>> {
+    let mut stmt = db.prepare(
+        "SELECT path FROM transcript_cursors WHERE session=? AND cli='codex'
+         AND cli_session_id=? ORDER BY rowid DESC",
+    )?;
+    for path in stmt.query_map(params![session, cli_session], |row| row.get::<_, String>(0))? {
+        let path = path?;
+        if rollout(&path, Some(cli_session)) == Rollout::Main {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn codex_rollout(db: &Connection, session: &str, body: &Value) -> Result<Rollout> {
+    if crate::hook::codex_subagent(body) {
+        return Ok(Rollout::Child);
+    }
+    let Some(path) = body["transcript_path"].as_str() else {
+        return Ok(Rollout::Other);
+    };
+    let owner = rollout(path, body["session_id"].as_str());
+    if matches!(owner, Rollout::Other | Rollout::Child) {
+        return Ok(owner);
+    }
+    let known = registered_codex_id(db, session, path)?;
+    if known.is_none()
+        && matches!(
+            crate::hook::event_name(body),
+            Some("SessionStart" | "UserPromptSubmit")
+        )
+    {
+        return Ok(owner);
+    }
+    Ok(rollout(path, known.as_deref()))
+}
+
+fn registered_codex_id(db: &Connection, session: &str, path: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT cli_session_id FROM transcript_cursors WHERE session=? AND cli='codex'
+             AND path=? AND cli_session_id IS NOT NULL",
+            params![session, path],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn message_owner(db: &Connection, session: &str, path: &str) -> Result<Option<String>> {
+    if let Some(id) = registered_codex_id(db, session, path)? {
+        return Ok(Some(id));
+    }
+    let current: Session = store::get(db, "session", session)?;
+    Ok(current
+        .cli_sessions
+        .last()
+        .filter(|cli| {
+            cli.cli == Cli::Codex && rollout(path, Some(&cli.session_id)) == Rollout::Main
+        })
+        .map(|cli| cli.session_id.clone()))
+}
+
+pub(crate) fn pending_message_owner(
+    db: &Connection,
+    short: &str,
+    token: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    let Some((session, Cli::Codex)) = manager_session(db, short)? else {
+        return Ok(None);
+    };
+    if let Some(id) = message_owner(db, &session, path)? {
+        return Ok(Some(id));
+    }
+    let mut stmt = db.prepare(
+        "SELECT json_extract(data,'$.session_id') FROM pending_codex_hooks
+         WHERE short=? AND token=? AND path=? AND json_type(data,'$.session_id')='text' ORDER BY seq")?;
+    for id in stmt.query_map(params![short, token, path], |r| r.get::<_, String>(0))? {
+        let id = id?;
+        if rollout(path, Some(&id)) == Rollout::Main {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn starts_unwritten_rollout(
+    db: &Connection,
+    short: &str,
+    token: &str,
+    transcript: &Transcript,
+    body: &Value,
+) -> Result<bool> {
+    let path = transcript.path.as_str();
+    if body["rollout_unwritten"] != true
+        || rollout(path, body["session_id"].as_str()) != Rollout::Main
+    {
+        return Ok(false);
+    }
+    let (active, previous): (Option<String>, Option<String>) = db.query_row(
+        "SELECT transcript_path,(SELECT data FROM doc_reports WHERE short=?2 AND kind='hook'
+         ORDER BY seq DESC LIMIT 1) FROM manager_clis WHERE session=?1",
+        params![transcript.session, short],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    match (crate::hook::event_name(body), active.as_deref(), previous) {
+        (Some("SessionStart"), None, None) if body["source"] == "startup" => Ok(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM transcript_cursors WHERE session=? AND path=?)
+             AND NOT EXISTS(SELECT 1 FROM pending_codex_hooks WHERE short=? AND token=?)",
+            params![transcript.session, path, short, token],
+            |r| r.get(0),
+        )?),
+        (Some("UserPromptSubmit"), Some(current), Some(previous)) if current == path => {
+            let start: Value = serde_json::from_str(&previous)?;
+            Ok(crate::hook::event_name(&start) == Some("SessionStart")
+                && start["rollout_unwritten"] == true
+                && start["transcript_path"] == path
+                && start["session_id"] == body["session_id"])
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn needs_codex_owner(
+    db: &Connection,
+    short: &str,
+    token: &str,
+    body: &Value,
+) -> Result<bool> {
+    let Some(path) = body["transcript_path"].as_str() else {
+        return Ok(false);
+    };
+    if crate::hook::codex_subagent(body)
+        || rollout(path, body["session_id"].as_str()) == Rollout::Child
+    {
+        return Ok(false);
+    }
+    let Some((session, Cli::Codex)) = manager_session(db, short)? else {
+        return Ok(false);
+    };
+    let t = Transcript {
+        session,
+        path: path.to_owned(),
+        cli: Cli::Codex,
+    };
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_codex_hooks WHERE short=? AND token=? AND path=?)",
+        params![short, token, path],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    Ok(cursor(db, &t)?.verify_header && !starts_unwritten_rollout(db, short, token, &t, body)?)
+}
+
+pub(crate) fn verify_rollout(
+    tx: &Transaction,
+    short: &str,
+    body: &mut Value,
+    header: &CodexHeader,
+) -> Result<bool> {
+    let Some((session, Cli::Codex)) = manager_session(tx, short)? else {
+        return Ok(false);
+    };
+    let Some(path) = body["transcript_path"].as_str() else {
+        return Ok(false);
+    };
+    let registered = registered_codex_id(tx, &session, path)?;
+    let claimed = body["session_id"].as_str().or(registered.as_deref());
+    let Some(owner) = verified_owner(path, claimed, header) else {
+        return Ok(false);
+    };
+    let updated = tx.execute(
+        "INSERT INTO transcript_cursors(session,path,cli,cli_session_id,codex_verified)
+         SELECT ?1,?2,'codex',?3,1 FROM manager_clis WHERE session=?1 AND transcript_stopped=0
+         ON CONFLICT(session,path) DO UPDATE SET cli_session_id=?3,codex_verified=1
+         WHERE cli='codex' AND (cli_session_id IS NULL OR cli_session_id=?3)",
+        params![session, path, owner],
+    )?;
+    body["session_id"] = json!(owner);
+    Ok(updated == 1)
+}
+
 pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked> {
     let Some((id, cli, flags)) = manager_session_target(tx, short)? else {
         return Ok(Hooked::default());
     };
-    let stopped: bool = tx.query_row(
-        "SELECT transcript_stopped FROM manager_clis WHERE session=?",
+    let (stopped, awaiting_agy_start): (bool, bool) = tx.query_row(
+        "SELECT transcript_stopped,awaiting_agy_start FROM manager_clis WHERE session=?",
         [&id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if stopped {
         return Ok(Hooked::default());
+    }
+    if matches!(cli, Cli::Codex)
+        && matches!(
+            codex_rollout(tx, &id, body)?,
+            Rollout::Child | Rollout::Unknown
+        )
+    {
+        return Ok(Hooked {
+            ignored: true,
+            ..Hooked::default()
+        });
     }
     let agy = matches!(cli, Cli::Agy);
     let field = |snake: &str, camel: &str| {
@@ -350,6 +566,67 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
             .filter(|value| !value.is_empty())
     };
     let event = field("hook_event_name", "hookEventName");
+    let mut session: Session = store::get(tx, "session", &id)?;
+    if agy && let Some(cli_session) = field("session_id", "conversationId") {
+        let typed = field("last_user_input", "lastUserInput").is_some_and(|s| !s.trim().is_empty());
+        let start = event == Some("SessionStart");
+        let known: Option<bool> = tx
+            .query_row(
+                "SELECT confirmed FROM manager_subagents WHERE session=? AND cli_session=?",
+                params![id, cli_session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known == Some(true) {
+            return Ok(Hooked {
+                ignored: true,
+                ..Hooked::default()
+            });
+        }
+        let resumed = start
+            && (matches!(body["source"].as_str(), Some("resume" | "clear"))
+                || session
+                    .cli_sessions
+                    .iter()
+                    .any(|prior| prior.cli == cli && prior.session_id == cli_session));
+        if typed || resumed || (start && awaiting_agy_start) {
+            tx.execute(
+                "DELETE FROM manager_subagents WHERE session=? AND cli_session=?",
+                params![id, cli_session],
+            )?;
+        } else {
+            let idle_fallback = start
+                && matches!(
+                    session.conversation_state,
+                    ConversationState::TerminalFallback { .. }
+                )
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM manager_turns WHERE session=?)",
+                    [&id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            let spawned = !idle_fallback
+                && session.cli_sessions.last().is_some_and(|last| {
+                    last.matches(&cli, &flags) && last.session_id != cli_session
+                });
+            if known.is_some() || spawned {
+                tx.execute(
+                    "INSERT OR IGNORE INTO manager_subagents(session,cli_session) VALUES(?,?)",
+                    params![id, cli_session],
+                )?;
+                return Ok(Hooked {
+                    ignored: true,
+                    ..Hooked::default()
+                });
+            }
+        }
+        if awaiting_agy_start && (start || typed) {
+            tx.execute(
+                "UPDATE manager_clis SET awaiting_agy_start=0 WHERE session=?",
+                [&id],
+            )?;
+        }
+    }
     let starts = if agy {
         "PreInvocation"
     } else {
@@ -361,10 +638,11 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
             [&id],
         )?;
         tx.execute("UPDATE manager_turn_notices SET awaiting_prompt=0 WHERE session=? AND awaiting_prompt=1", [&id])?;
-        finish_turn(tx, &id, false)?;
+        if finish_turn(tx, &id, false)? {
+            session = store::get(tx, "session", &id)?;
+        }
         mark_hook_running_background(tx, &id)?;
     }
-    let mut session: Session = store::get(tx, "session", &id)?;
     let finishing = matches!(
         event,
         Some("Stop" | "StopFailure" | "SessionEnd" | "Interrupt")
@@ -372,39 +650,6 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
     if finishing || event == Some(starts) || matches!(event, Some("PostToolUse" | "PostInvocation"))
     {
         permission_answered(tx, &id)?;
-    }
-    let typed = field("last_user_input", "lastUserInput").is_some();
-    if agy && let Some(cli_session) = field("session_id", "conversationId") {
-        let known = tx.execute(
-            "DELETE FROM manager_subagents WHERE session=? AND cli_session=? AND ?",
-            params![id, cli_session, typed],
-        )? == 0
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM manager_subagents WHERE session=? AND cli_session=?)",
-                params![id, cli_session],
-                |row| row.get(0),
-            )?;
-        let in_turn: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM manager_turns WHERE session=?)",
-            [&id],
-            |row| row.get(0),
-        )?;
-        let spawned = event == Some("SessionStart")
-            && in_turn
-            && session
-                .cli_sessions
-                .last()
-                .is_some_and(|last| last.session_id != cli_session)
-            && !typed;
-        if spawned {
-            tx.execute(
-                "INSERT OR IGNORE INTO manager_subagents(session,cli_session) VALUES(?,?)",
-                params![id, cli_session],
-            )?;
-        }
-        if known || spawned {
-            return Ok(Hooked::default());
-        }
     }
     let mut changed = false;
     let mut seam = None;
@@ -430,6 +675,9 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
             }
             last => {
                 if let Some(last) = last {
+                    if last.cli == Cli::Codex {
+                        forget_codex_agents(tx, &id)?;
+                    }
                     let resumed = body["source"] == "resume"
                         || session
                             .cli_sessions
@@ -539,6 +787,7 @@ pub(crate) fn hook(tx: &Transaction, short: &str, body: &Value) -> Result<Hooked
         None
     };
     Ok(Hooked {
+        ignored: false,
         transcript,
         permission,
         ends,
@@ -775,6 +1024,7 @@ pub(crate) fn finish_turn(tx: &Transaction, session: &str, read: bool) -> Result
             }
         }
         TurnEnd::SessionEnded => {
+            forget_codex_agents(tx, session)?;
             if read {
                 interrupt_turn(
                     tx,
@@ -872,22 +1122,65 @@ pub(crate) fn transcripts(db: &Connection, short: &str) -> Result<Vec<Transcript
 }
 
 pub(crate) fn cursor(db: &Connection, transcript: &Transcript) -> Result<Cursor> {
-    Ok(db
+    let (offset, skipping, verified): (u64, bool, bool) = db
         .query_row(
-            "SELECT offset,skipping FROM transcript_cursors WHERE session=? AND path=?",
+            "SELECT offset,skipping,codex_verified
+             FROM transcript_cursors WHERE session=? AND path=?",
             params![transcript.session, transcript.path],
-            |row| {
-                Ok(Cursor {
-                    offset: row.get(0)?,
-                    skipping: row.get(1)?,
-                })
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
-        .unwrap_or(Cursor {
-            offset: 0,
-            skipping: false,
-        }))
+        .unwrap_or_default();
+    let verify_header = matches!(transcript.cli, Cli::Codex)
+        && !verified
+        && (rollout(&transcript.path, None) != Rollout::Other || offset > 0);
+    Ok(Cursor {
+        offset: if verify_header { 0 } else { offset },
+        skipping: skipping && !verify_header,
+        verify_header,
+    })
+}
+
+pub(crate) fn remove_child_rollouts(tx: &Transaction) -> Result<()> {
+    let rollouts = tx
+        .prepare(
+            "SELECT session,path,cli_session_id FROM transcript_cursors
+         WHERE cli='codex' AND cli_session_id IS NOT NULL AND length(cli_session_id)=36",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (session, path, id) in rollouts {
+        if rollout(&path, Some(&id)) == Rollout::Child && main_rollout(tx, &session, &id)?.is_some()
+        {
+            retire_rollout(tx, &session, &path, Some(&id))?;
+        }
+    }
+    Ok(())
+}
+
+fn retire_rollout(tx: &Transaction, session: &str, path: &str, parent: Option<&str>) -> Result<()> {
+    let Some(id) = tx.query_row(
+        "DELETE FROM transcript_cursors WHERE session=? AND path=? AND cli='codex' RETURNING cli_session_id",
+        params![session, path], |row| row.get::<_, Option<String>>(0),
+    ).optional()? else {
+        return Ok(());
+    };
+    let main = parent
+        .or(id.as_deref())
+        .map(|id| main_rollout(tx, session, id))
+        .transpose()?
+        .flatten();
+    tx.execute(
+        "UPDATE manager_clis SET transcript_path=? WHERE session=? AND cli='codex' AND transcript_path=?",
+        params![main, session, path],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn store(
@@ -896,7 +1189,7 @@ pub(crate) fn store(
     from: &Cursor,
     bytes: &[u8],
     full: bool,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let consumed = store_chunk(&tx, transcript, from, bytes, full)?;
     tx.commit()?;
@@ -924,7 +1217,7 @@ pub(crate) fn store_from_route(
     }
     let consumed = store_chunk(&tx, transcript, from, bytes, full)?;
     tx.commit()?;
-    Ok(Some(consumed))
+    Ok(consumed)
 }
 
 fn store_chunk(
@@ -933,7 +1226,52 @@ fn store_chunk(
     from: &Cursor,
     bytes: &[u8],
     full: bool,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
+    if from.verify_header {
+        let header = crate::hook::codex_header(bytes);
+        let owner = match &header {
+            CodexHeader::Pending => return Ok((!full).then_some(0)),
+            CodexHeader::Child(parent) => {
+                retire_rollout(tx, &transcript.session, &transcript.path, parent.as_deref())?;
+                return Ok(None);
+            }
+            _ => {
+                let registered = if header == CodexHeader::Message {
+                    message_owner(tx, &transcript.session, &transcript.path)?
+                } else {
+                    registered_codex_id(tx, &transcript.session, &transcript.path)?
+                };
+                let Some(owner) = verified_owner(&transcript.path, registered.as_deref(), &header)
+                else {
+                    return Ok(None);
+                };
+                owner.to_owned()
+            }
+        };
+        let resume: Option<u64> = tx
+            .query_row(
+                "UPDATE transcript_cursors SET codex_verified=1,cli_session_id=?3
+             WHERE session=?1 AND path=?2 AND cli='codex' AND codex_verified=0
+             AND (cli_session_id IS NULL OR cli_session_id=?3) RETURNING offset",
+                params![transcript.session, transcript.path, owner],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if resume.is_some() {
+            tx.execute(
+                "UPDATE manager_clis SET transcript_path=?1 WHERE session=?2 AND cli='codex'
+                 AND transcript_path IS NULL AND transcript_stopped=0
+                 AND EXISTS(SELECT 1 FROM runtime_entities WHERE kind='session' AND id=?2
+                   AND json_extract(value,'$.cliSessions[#-1].sessionId')=?3)",
+                params![transcript.path, transcript.session, owner],
+            )?;
+        }
+        match resume {
+            Some(0) => (),
+            Some(_) => return Ok(Some(bytes.len() as u64)),
+            None => return Ok(None),
+        }
+    }
     let mut start = 0;
     let mut skipping = from.skipping;
     if skipping {
@@ -960,13 +1298,18 @@ fn store_chunk(
         None => start,
     };
     if consumed == 0 {
-        return Ok(0);
+        return Ok(Some(0));
     }
-    let (mut unreadable, mut task_turn): (u32, Option<String>) = tx.query_row(
-        "SELECT unreadable,codex_task_turn FROM transcript_cursors WHERE session=? AND path=?",
-        params![transcript.session, transcript.path],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let Some((mut unreadable, mut task_turn)) = tx
+        .query_row(
+            "SELECT unreadable,codex_task_turn FROM transcript_cursors WHERE session=? AND path=?",
+            params![transcript.session, transcript.path],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     let mut telemetry = context_usage::Batch::default();
     let mut hidden = 0;
     let mut broken = false;
@@ -985,6 +1328,15 @@ fn store_chunk(
         if matches!(transcript.cli, Cli::Codex)
             && let Ok(record) = &record
         {
+            if crate::hook::codex_child_meta(record) {
+                retire_rollout(
+                    tx,
+                    &transcript.session,
+                    &transcript.path,
+                    crate::hook::codex_parent_thread(record),
+                )?;
+                return Ok(None);
+            }
             crate::transcript::update_codex_task_turn(&mut task_turn, record);
         }
         let key = crate::transcript::key(record.as_ref().unwrap_or(&Value::Null), line);
@@ -1063,7 +1415,7 @@ fn store_chunk(
     }
     show_hidden(tx, &transcript.session, &mut hidden)?;
     tx.execute(
-        "UPDATE transcript_cursors SET offset=?,skipping=?,unreadable=?,codex_task_turn=? WHERE session=? AND path=?",
+        "UPDATE transcript_cursors SET offset=?,skipping=?,unreadable=?,codex_task_turn=?,codex_verified=(cli='codex') WHERE session=? AND path=?",
         params![
             from.offset + consumed as u64,
             skipping,
@@ -1077,7 +1429,7 @@ fn store_chunk(
         fall_back(tx, transcript, unreadable)?;
     }
     telemetry.save(tx, transcript)?;
-    Ok(consumed as u64)
+    Ok(Some(consumed as u64))
 }
 
 fn show_hidden(tx: &Transaction, session: &str, hidden: &mut u32) -> Result<()> {
@@ -1204,15 +1556,43 @@ fn prompt(
     )
 }
 
-fn subagent_result(step_id: String, output: &str) -> ConversationContent {
-    let kept = crate::transcript::command_output(output);
+fn subagent_result(step_id: String, head: String, duration_ms: Option<u64>) -> ConversationContent {
     ConversationContent::SubagentResult {
         step_id,
-        head: kept.head,
-        truncated: kept.tail.is_some(),
-        tail: kept.tail,
-        omitted_bytes: kept.omitted_bytes,
+        duration_ms,
+        head,
+        truncated: false,
+        tail: None,
+        omitted_bytes: 0,
     }
+}
+
+fn forget_codex_agents(tx: &Transaction, session: &str) -> Result<()> {
+    tx.execute("DELETE FROM codex_agent_paths WHERE session=?", [session])?;
+    tx.execute(
+        "DELETE FROM transcript_tools WHERE session=? AND codex_owner IS NOT NULL",
+        [session],
+    )?;
+    Ok(())
+}
+
+fn codex_owner(tx: &Transaction, t: &Transcript) -> Result<String> {
+    Ok(registered_codex_id(tx, &t.session, &t.path)?.unwrap_or_else(|| t.path.clone()))
+}
+
+fn remember_agent_path(
+    tx: &Transaction,
+    session: &str,
+    thread: Option<&str>,
+    path: &str,
+) -> Result<()> {
+    if let Some(thread) = thread.filter(|s| !s.is_empty()) {
+        tx.execute(
+            "INSERT OR REPLACE INTO codex_agent_paths(session,thread_id,path) VALUES(?,?,?)",
+            params![session, thread, path],
+        )?;
+    }
+    Ok(())
 }
 
 fn step_of(tool: String, step: String) -> String {
@@ -1299,6 +1679,13 @@ fn append_in(
 ) -> Result<()> {
     let id = SessionId(session.to_owned());
     let mut entry = super::conversation::entry(tx, &id, turn, content)?;
+    if matches!(entry.content, ConversationContent::Manager { .. }) {
+        entry.reply_duration_ms = tx.query_row(
+            "SELECT CAST(max(0,round((unixepoch(?2,'subsec')-unixepoch(json_extract(value,'$.replyStartedAt'),'subsec'))*1000)) AS INTEGER)
+             FROM runtime_entities WHERE kind='session' AND id=?1 AND json_extract(value,'$.conversationState.kind')='replying'",
+            params![session, entry.created_at], |row| row.get::<_, Option<u64>>(0),
+        ).optional()?.flatten();
+    }
     if let ConversationContent::Command {
         running: false,
         finished_at,
@@ -1322,7 +1709,8 @@ fn forget_finished(tx: &Transaction, session: &str) -> Result<()> {
     let rows: Vec<(i64, String, Option<String>)> = tx
         .prepare(
             "SELECT rowid,kind,result FROM transcript_tools
-             WHERE session=? AND kind IN ('finished','rejected','event_completed','subagent_result')",
+             WHERE session=? AND (kind IN ('finished','rejected','event_completed')
+               OR (kind='subagent_result' AND target IS NULL))",
         )?
         .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -1594,6 +1982,7 @@ fn append_item(
             | Item::Interrupted(_)
             | Item::ToolResult { .. }
             | Item::NextToolResult { .. }
+            | Item::SubagentActivity { .. }
             | Item::SubagentReport { .. }
             | Item::CommandResult { .. }
     ) {
@@ -1688,16 +2077,76 @@ fn append_item(
         Item::Compaction => ConversationContent::Divider {
             reason: Divider::Compaction,
         },
+        Item::Progress { text, block } => ConversationContent::Progress {
+            step_id: block.map_or_else(|| key.to_owned(), |n| format!("{key}/{n}")),
+            text,
+        },
         Item::Thought(text) => ConversationContent::Thought {
             step_id: key.to_owned(),
             text,
         },
-        Item::Subagent { id, text } => {
+        Item::Subagent { id, text, target } => {
+            let owner = (transcript.cli == Cli::Codex)
+                .then(|| codex_owner(tx, transcript))
+                .transpose()?;
+            let (target, text, thread) = if let Some(alias) = target {
+                let path: Option<String> = tx
+                    .query_row(
+                        "SELECT path FROM codex_agent_paths WHERE session=? AND thread_id=?",
+                        params![session, alias],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match path {
+                    Some(path) => (Some(path.clone()), path, Some(alias)),
+                    None => (Some(crate::transcript::agent_path(&alias)), text, None),
+                }
+            } else {
+                (None, text, None)
+            };
             tx.execute(
-                "INSERT OR REPLACE INTO transcript_tools(session,tool,turn,command,kind,step) VALUES(?,?,?,'','subagent',?)",
-                params![session, id, turn, id],
+                "INSERT OR REPLACE INTO transcript_tools(session,tool,turn,command,kind,step,target,codex_owner,agent_thread_id)
+                 VALUES(?,?,?,'','subagent',?,?,?,?)",
+                params![session, id, turn, id, target, owner, thread],
             )?;
             ConversationContent::Subagent { step_id: id, text }
+        }
+        Item::SubagentActivity {
+            interacted,
+            path,
+            thread_id,
+            started_ms,
+            completed_ms,
+        } => {
+            let owner = codex_owner(tx, transcript)?;
+            remember_agent_path(tx, session, thread_id.as_deref(), &path)?;
+            if interacted && tx.execute(
+                "DELETE FROM transcript_tools WHERE rowid=(
+                    SELECT rowid FROM transcript_tools WHERE session=?1 AND codex_owner=?2
+                      AND kind='subagent' AND subagent_started_ms IS NULL AND subagent_completed_ms IS NULL
+                      AND (target=?3 OR target='/root/'||?4) AND (?4 IS NULL OR agent_thread_id IS NULL OR agent_thread_id=?4)
+                      ORDER BY rowid LIMIT 1)
+                 AND EXISTS(SELECT 1 FROM transcript_tools WHERE session=?1 AND codex_owner=?2
+                      AND kind='subagent' AND target=?3 AND (?4 IS NULL OR agent_thread_id IS NULL OR agent_thread_id=?4)
+                      AND subagent_started_ms IS NOT NULL AND subagent_completed_ms IS NULL)",
+                params![session,owner,path,thread_id],
+            )? > 0 {
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE transcript_tools SET
+                   target=?2,subagent_completed_ms=?4,agent_thread_id=coalesce(?5,agent_thread_id),
+                   subagent_started_ms=coalesce(subagent_started_ms,?3),
+                   subagent_duration_ms=CASE WHEN ?4>coalesce(subagent_started_ms,?3)
+                     THEN ?4-coalesce(subagent_started_ms,?3) END
+                 WHERE rowid=(SELECT rowid FROM transcript_tools WHERE session=?1 AND kind='subagent'
+                   AND codex_owner=?6 AND (?5 IS NULL OR agent_thread_id IS NULL OR agent_thread_id=?5)
+                   AND (target=?2 OR tool=?2 OR target='/root/'||?5) AND subagent_completed_ms IS NULL
+                   AND (?4 IS NOT NULL OR subagent_started_ms IS NULL)
+                   ORDER BY subagent_started_ms IS NULL,rowid LIMIT 1)",
+                params![session, path, started_ms, completed_ms, thread_id, owner],
+            )?;
+            return Ok(());
         }
         Item::Awaiting { id, send_text } => {
             let kind = if send_text {
@@ -1712,31 +2161,23 @@ fn append_item(
             return Ok(());
         }
         Item::SubagentReport { sender, text } => {
-            let Some((tool_turn, step, _kind)) = tx
-                .query_row(
-                    "DELETE FROM transcript_tools WHERE session=? AND tool=?
-                     AND kind IN ('subagent','subagent_result')
-                     RETURNING turn,step,kind",
-                    params![session, sender],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()?
-            else {
+            let owner = codex_owner(tx, transcript)?;
+            let Some((tool_turn, step_id, duration_ms)) = tx.query_row(
+                "UPDATE transcript_tools SET kind='subagent_result',target=?2
+                 WHERE rowid=(SELECT rowid FROM transcript_tools
+                   WHERE session=?1 AND codex_owner=?3 AND kind IN ('subagent','subagent_result') AND (target=?2 OR tool=?2)
+                   ORDER BY kind='subagent' DESC,subagent_completed_ms IS NULL,subagent_completed_ms,rowid LIMIT 1)
+                 RETURNING turn,step,subagent_duration_ms",
+                params![session, sender,owner],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_,String>(1)?, row.get(2)?)),
+            ).optional()? else {
                 return Ok(());
             };
             turn = tool_turn;
             tx.execute(
-                "INSERT OR REPLACE INTO transcript_tools(session,tool,turn,command,kind,step,result)
-                 VALUES(?,?,?,'','subagent_result',?,?)",
-                params![session, sender, turn, step, text],
-            )?;
-            subagent_result(step, &text)
+                "DELETE FROM transcript_tools WHERE session=? AND kind='subagent_result' AND target=? AND step<>? AND codex_owner=?",
+                params![session,sender,step_id,owner])?;
+            subagent_result(step_id, text, duration_ms)
         }
         Item::CommandResult {
             command,
@@ -1828,7 +2269,12 @@ fn append_item(
                         && let Some(child) = agy_subagent_session(&output)
                     {
                         tx.execute(
-                            "UPDATE transcript_tools SET tool=? WHERE session=? AND tool=?",
+                            "INSERT INTO manager_subagents(session,cli_session,confirmed) VALUES(?,?,1)
+                             ON CONFLICT(session,cli_session) DO UPDATE SET confirmed=1",
+                            params![session,child],
+                        )?;
+                        tx.execute(
+                            "UPDATE transcript_tools SET tool=?,background=1 WHERE session=? AND tool=?",
                             params![child, session, id],
                         )?;
                         Ok(())
@@ -1860,11 +2306,40 @@ fn append_item(
             output,
             outcome,
         } => {
-            if outcome == ToolOutcome::Completed && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM transcript_tools WHERE session=? AND tool=? AND kind='async_question')",
-                params![session,id], |r|r.get::<_, bool>(0)
-            )? {
-                return Ok(());
+            if outcome == ToolOutcome::Completed {
+                let kind = tx
+                    .query_row(
+                        "SELECT kind FROM transcript_tools WHERE session=? AND tool=?",
+                        params![session, id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if kind.as_deref() == Some("async_question") {
+                    return Ok(());
+                }
+                if matches!(transcript.cli, Cli::Codex)
+                    && matches!(kind.as_deref(), Some("subagent" | "subagent_result"))
+                {
+                    if output.trim().is_empty() {
+                        return Ok(());
+                    }
+                    if let Ok(ack) = serde_json::from_str::<Value>(&output) {
+                        let task = ack["task_name"].as_str().filter(|s| !s.is_empty());
+                        let thread = ack["agent_id"].as_str().filter(|s| !s.is_empty());
+                        if task.is_some() || thread.is_some() {
+                            let path: Option<String> = tx.query_row(
+                                "UPDATE transcript_tools SET target=coalesce(?,target),agent_thread_id=coalesce(?,agent_thread_id)
+                                 WHERE session=? AND tool=? AND codex_owner=? RETURNING target",
+                                params![task.map(crate::transcript::agent_path),thread, session, id, codex_owner(tx,transcript)?],
+                                |row| row.get(0),
+                            ).optional()?.flatten();
+                            if let Some(path) = path {
+                                remember_agent_path(tx, session, thread, &path)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
             }
             let interrupted_output = if crate::transcript::codex_aborted_output(&output) {
                 ""
@@ -1961,23 +2436,12 @@ fn append_item(
                 }
                 "question" | "async_question" => return Ok(()),
                 "subagent" | "subagent_result" => {
-                    if kind == "subagent"
-                        && let Some(task) = serde_json::from_str::<Value>(&output)
-                            .ok()
-                            .and_then(|value| value["task_name"].as_str().map(str::to_owned))
-                    {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO transcript_tools(session,tool,turn,command,kind,step) VALUES(?,?,?,'','subagent',?)",
-                            params![session, task, turn, step],
-                        )?;
-                        return Ok(());
-                    }
                     tx.execute(
                         "INSERT OR REPLACE INTO transcript_tools(session,tool,turn,command,kind,step,result)
                          VALUES(?,?,?,'','subagent_result',?,?)",
                         params![session, id, turn, step, output],
                     )?;
-                    subagent_result(step, &output)
+                    subagent_result(step, output, None)
                 }
                 _ => {
                     let step_id = step_of(id.clone(), step);
@@ -2718,7 +3182,7 @@ mod tests {
             })
             .collect()
     }
-    fn state(db: &Connection) -> Value {
+    pub(super) fn state(db: &Connection) -> Value {
         json!(store::get::<Session>(db, "session", "session:s").unwrap())["conversationState"]
             .clone()
     }
@@ -2743,7 +3207,7 @@ mod tests {
     ) -> (u64, Cursor) {
         let before = cursor(&store.db, t).unwrap();
         let consumed = super::store(&mut store.db, t, &before, bytes.as_bytes(), full).unwrap();
-        (consumed, cursor(&store.db, t).unwrap())
+        (consumed.unwrap_or_default(), cursor(&store.db, t).unwrap())
     }
 
     #[test]
@@ -3399,7 +3863,7 @@ mod tests {
         assert_eq!(permission_entries(&store), 2);
     }
 
-    fn hook_body(tx: &Transaction, body: Value) -> Option<Transcript> {
+    pub(super) fn hook_body(tx: &Transaction, body: Value) -> Option<Transcript> {
         let hooked = hook(tx, "m1", &body).unwrap();
         if hooked.ends {
             finish_turn(tx, "session:s", true).unwrap();
@@ -3754,6 +4218,263 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(paths, ["/m.json", "/n.json"]);
+    }
+
+    #[test]
+    fn codex_child_hooks_cannot_change_the_main_rollout_or_end_a_turn() -> Result<()> {
+        let (_dir, mut store, _) = fixture_for(Cli::Codex);
+        let tx = store.db.transaction()?;
+        let main = "01a230bf-447f-7682-abef-094bae33617e";
+        let child = "01a230c0-d656-7971-be01-1903f267ca5f";
+        let path = |id| format!("/remote/rollout-2026-12-01T08-36-11-{id}.jsonl");
+        let event =
+            |name, id| json!({"hook_event_name":name,"session_id":main,"transcript_path":path(id)});
+        let mut marked = event("Stop", child);
+        marked["parent_thread_id"] = json!(main);
+        assert!(hook_body(&tx, marked).is_none());
+        assert!(hook_body(&tx, event("UserPromptSubmit", main)).is_some());
+        for name in ["Stop", "UserPromptSubmit", "PermissionRequest", "Interrupt"] {
+            let ignored = hook(&tx, "m1", &event(name, child))?;
+            assert!(ignored.transcript.is_none() && ignored.permission.is_none() && !ignored.ends);
+        }
+        assert_eq!(state(&tx)["kind"], "replying");
+        assert_eq!(replying_transcript(&tx, "m1")?.unwrap().path, path(main));
+        assert!(
+            !transcripts(&tx, "m1")?
+                .iter()
+                .any(|t| t.path == path(child))
+        );
+        assert!(!finish_turn(&tx, "session:s", true)?);
+        assert!(hook_body(&tx, event("Stop", main)).is_some());
+        assert_eq!(state(&tx)["kind"], "ready");
+        Ok(())
+    }
+
+    #[test]
+    fn codex_child_meta_retires_the_cursor_before_importing_private_items() -> Result<()> {
+        let (_dir, mut store, t) = fixture_for(Cli::Codex);
+        let tx = store.db.transaction()?;
+        let child = hook_body(&tx, json!({"hook_event_name":"SessionStart","session_id":"root","transcript_path":"child.jsonl"})).unwrap();
+        tx.commit()?;
+        let bytes = jsonl(&[
+            json!({"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}}}}),
+            json!({"type":"response_item","payload":{"type":"function_call","call_id":"private","name":"exec_command","arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Private"}]}}),
+        ]);
+        feed(&mut store, &child, &bytes, false);
+        assert!(entries(&store.db).is_empty());
+        assert_eq!(
+            transcripts(&store.db, "m1")?
+                .iter()
+                .map(|t| &t.path)
+                .collect::<Vec<_>>(),
+            [&t.path]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agy_child_hooks_are_ignored_even_without_session_start_or_an_active_turn() -> Result<()> {
+        let (_dir, mut store, _) = fixture_for(Cli::Agy);
+        let tx = store.db.transaction()?;
+        let event = |name, id: &str| json!({"hookEventName":name,"conversationId":id,"transcriptPath":format!("/{id}.json")});
+        hook_body(&tx, event("SessionStart", "main"));
+        for active in [false, true] {
+            if active {
+                hook_body(&tx, event("PreInvocation", "main"));
+            }
+            let before = state(&tx);
+            for name in [
+                "PreInvocation",
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+                "SessionStart",
+            ] {
+                let child = format!("child-{active}-{name}");
+                assert!(hook_body(&tx, event(name, &child)).is_none(), "{child}");
+                assert!(hook_body(&tx, event("SessionStart", &child)).is_none());
+                assert_eq!(state(&tx), before);
+            }
+            assert!(entries(&tx).is_empty());
+            assert_eq!(transcripts(&tx, "m1")?.len(), 2);
+        }
+        hook_body(&tx, event("Stop", "main"));
+        let mut new = event("PreInvocation", "child-false-Stop");
+        new["lastUserInput"] = json!("/new");
+        assert!(hook_body(&tx, new).is_some());
+        assert!(hook_body(&tx, event("SessionStart", "main")).is_some());
+        let mut resume = event("SessionStart", "resumed");
+        resume["source"] = json!("resume");
+        assert!(hook_body(&tx, resume).is_some());
+        assert_eq!(
+            entries(&tx)
+                .iter()
+                .map(|e| e["reason"].clone())
+                .collect::<Vec<_>>(),
+            [json!("newSession"), json!("reconnect"), json!("reconnect")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_followups_keep_reports_and_activity_with_their_own_dispatch() {
+        let (_dir, mut store, t) = fixture_for(Cli::Codex);
+        let activity = |kind, ms| {
+            json!({"type":"event_msg","payload":{"type":"item_completed",
+            "started_at_ms":ms,"completed_at_ms":ms,"item":{"type":"SubAgentActivity","kind":kind,
+            "agent_path":"/root/feedback","agent_thread_id":"child"}}})
+            .to_string()
+                + "\n"
+        };
+        let report = |message: &str| {
+            codex_item(
+                json!({"type":"agent_message","author":"/root/feedback","recipient":"/root",
+            "content":[{"type":"input_text","text":format!("Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/feedback\nPayload:\n{message}")}]}),
+            )
+        };
+        for (n, name, args, ack) in [
+            (
+                0,
+                "spawn_agent",
+                json!({"task_name":"feedback"}),
+                r#"{"task_name":"/root/feedback"}"#,
+            ),
+            (1, "followup_task", json!({"target":"feedback"}), ""),
+            (2, "followup_task", json!({"target":"/root/feedback"}), ""),
+        ] {
+            let id = format!("s{n}");
+            let start = 100_000 * (n + 1);
+            let output = if n == 2 {
+                format!("Report {n}\n{}\nEnd", "a".repeat(70_000))
+            } else {
+                format!("Report {n}")
+            };
+            let call = codex_item(
+                json!({"type":"function_call","name":name,"arguments":args.to_string(),"call_id":id}),
+            );
+            let ack = codex_item(json!({"type":"function_call_output","call_id":id,"output":ack}));
+            let begin = activity(if n == 0 { "started" } else { "interacted" }, start);
+            feed(
+                &mut store,
+                &t,
+                &(codex_user(&format!("Request {n}")) + &call + &begin + &ack),
+                false,
+            );
+            let end = activity("completed", start + 5000 + n);
+            feed(
+                &mut store,
+                &t,
+                &(end + &codex_user(&format!("Next {n}")) + &report(&output)),
+                false,
+            );
+            let got = entries_with_turns(&store.db);
+            let (turn, dispatch) = &got[got.len() - 3];
+            assert_eq!(dispatch["kind"], "subagent");
+            assert_eq!(dispatch["stepId"], id);
+            let (owner, result) = got.last().unwrap();
+            assert_eq!(turn, owner);
+            assert_eq!(result["kind"], "subagentResult");
+            assert_eq!(result["stepId"], id);
+            assert_eq!(result["head"], output);
+        }
+        let got = entries(&store.db);
+        assert_eq!(got.len(), 12);
+        for (n, result) in got
+            .iter()
+            .filter(|r| r["kind"] == "subagentResult")
+            .enumerate()
+        {
+            assert_eq!(result["durationMs"], 5000 + n);
+            assert_eq!(result["truncated"], false);
+        }
+    }
+
+    #[test]
+    fn progress_is_not_a_manager_reply_for_any_cli() -> Result<()> {
+        for (cli, input, progress, reply) in [
+            (
+                Cli::Codex,
+                codex_user("Check"),
+                codex_item(
+                    json!({"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking"}]}),
+                ),
+                codex_item(
+                    json!({"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Done"}]}),
+                ) + &codex_say("Waiting"),
+            ),
+            (
+                Cli::Agy,
+                jsonl(&[json!({"step_index":0,"type":"USER_INPUT","content":"Check"})]),
+                jsonl(&[
+                    json!({"step_index":1,"type":"PLANNER_RESPONSE","content":"Checking","tool_calls":[{"name":"run_command","args":{"CommandLine":"pwd"}}]}),
+                ]),
+                jsonl(&[
+                    json!({"step_index":2,"type":"PLANNER_RESPONSE","content":"Done","tool_calls":[]}),
+                    json!({"step_index":3,"type":"PLANNER_RESPONSE","content":"Waiting","tool_calls":null}),
+                ]),
+            ),
+            (
+                Cli::Claude,
+                jsonl(&[json!({"type":"user","message":{"content":"Check"}})]),
+                jsonl(&[
+                    json!({"type":"assistant","message":{"content":[{"type":"text","text":"Checking"},{"type":"tool_use","id":"t","name":"Read","input":{}}]}}),
+                ]),
+                jsonl(&[
+                    json!({"type":"assistant","message":{"content":[{"type":"text","text":"Done"}]}}),
+                ]) + &line("Waiting"),
+            ),
+        ] {
+            let (_dir, mut store, t) = fixture_for(cli);
+            feed(&mut store, &t, &(input + &progress), false);
+            let got = entries(&store.db);
+            assert_eq!(got[1]["kind"], "progress", "{:?}", t.cli);
+            assert!(got[1]["stepId"].is_string());
+            assert_eq!(got[1]["text"], "Checking");
+            assert!(!replied(&store.db, "m1", "Checking")?);
+            assert_eq!(
+                reply_turn(&store.db.transaction()?, &t.session, "Checking")?,
+                None
+            );
+            feed(&mut store, &t, &reply, false);
+            assert!(replied(&store.db, "m1", "Done")?);
+            assert!(replied(&store.db, "m1", "Waiting")?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_reply_preserves_elapsed_time_before_stop_clears_the_timer() -> Result<()> {
+        let (_dir, mut store, t) = fixture_for(Cli::Codex);
+        let tx = store.db.transaction()?;
+        hook_body(
+            &tx,
+            json!({"hook_event_name":"UserPromptSubmit","session_id":"main"}),
+        );
+        let mut session: Session = store::get(&tx, "session", &t.session)?;
+        session.reply_started_at = tx.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-59 seconds')",
+            [],
+            |row| row.get(0),
+        )?;
+        store::put(&tx, "session", &t.session, &session)?;
+        tx.commit()?;
+        feed(
+            &mut store,
+            &t,
+            &(codex_user("Check") + &codex_say("Done")),
+            false,
+        );
+        let tx = store.db.transaction()?;
+        hook_body(&tx, json!({"hook_event_name":"Stop","session_id":"main"}));
+        let duration: Option<u64> = tx.query_row(
+            "SELECT json_extract(entry,'$.replyDurationMs') FROM conversation_entries
+             WHERE json_extract(entry,'$.content.kind')='manager'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(duration.is_some_and(|ms| (59000..65000).contains(&ms)));
+        Ok(())
     }
 
     #[test]
@@ -7531,7 +8252,7 @@ mod tests {
         ]
     }
 
-    fn jsonl(records: &[Value]) -> String {
+    pub(super) fn jsonl(records: &[Value]) -> String {
         records.iter().map(|line| line.to_string() + "\n").collect()
     }
 
@@ -9675,6 +10396,10 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "transcript_isolation_tests.rs"]
+mod isolation;
 
 #[cfg(test)]
 #[path = "manager_transcript_proptest.rs"]

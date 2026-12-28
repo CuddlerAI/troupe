@@ -1,6 +1,6 @@
 import type { ControlClient } from "./control-client";
 import { LoginError } from "./login-error";
-import { buildControlSsh, resolveControlTarget, type ControlProfileInput } from "./control-profiles";
+import { buildControlSsh, isDirectLocal, resolveControlTarget, type ControlTarget } from "./control-profiles";
 import type { Cli, ControlInfo, LoginTerminal, Machine } from "./generated/contract";
 
 const targets = {
@@ -39,8 +39,9 @@ export function cliLoginCommand(machine: Machine | undefined, cli: Cli): string 
   return machine?.address.kind === "ssh" ? `ssh -t ${checkHost(machine.address.host)} ${cmd}` : cmd;
 }
 
-export function sshCommand(env: NodeJS.ProcessEnv, active?: ControlProfileInput, mode: "batch" | "interactive" = "batch") {
+export function sshCommand(env: NodeJS.ProcessEnv, active?: ControlTarget, mode: "batch" | "interactive" = "batch") {
   const { target } = resolveControlTarget(env, active);
+  if (target?.kind === "local") throw new LoginError("Direct local connections do not use SSH");
   if (!target) throw new LoginError("Custom control-plane connection (TROUPE_CONTROL_COMMAND) has no control SSH alias");
   return buildControlSsh(target, mode);
 }
@@ -49,11 +50,12 @@ export async function loginCommand(
   terminal: MachineLogin,
   localTrp: () => Promise<string>,
   env: NodeJS.ProcessEnv,
-  active?: ControlProfileInput,
+  active?: ControlTarget,
 ): Promise<string[]> {
   const host = checkHost(terminal.sshHost);
   switch (terminal.kind) {
     case "controlSsh":
+      if (isDirectLocal(env, active)) return [await localTrp(), "machine", "add", host];
       return [...sshCommand(env, active, "interactive"), "trp", "machine", "add", host];
     case "desktopLocal":
       return [await localTrp(), "machine", "add", host];

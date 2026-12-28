@@ -4,7 +4,7 @@ import { formatFlags, profileDisplayName, shortLabel } from "./cli-flags";
 import { Icon } from "./icons";
 import { useEscapeHandler } from "./escape-stack";
 import { useOverlayPresence } from "./overlay-guard";
-import type { Cli, CliProfile, Connection, Machine, Snapshot } from "./generated/contract";
+import type { Cli, CliProfile, Connection, DirectoryKind, Machine, Snapshot } from "./generated/contract";
 import { findMachine, machineLabel } from "./machine-label";
 
 export interface ModelVerification {
@@ -26,6 +26,8 @@ export interface ModelOption {
   tier: string | null;
   connection?: Connection | "unregistered";
   canSleep?: boolean;
+  lockReason?: string;
+  unavailableReason?: string;
 }
 
 export interface ProfileMachine {
@@ -167,13 +169,41 @@ export function buildCliOrder(
   return [primary, ...rest].slice(0, 5) as [string, ...string[]];
 }
 
+export function cliUnavailable(machine: Machine | undefined, cli: Cli) {
+  const status = machine?.cliHealth.find(health => health.cli === cli)?.versionStatus;
+  if (status === "missing") return "This CLI is not installed on the source Machine.";
+  if (status === "belowBaseline") return "Update this CLI on the source Machine before using it.";
+}
+
 export function buildModelOptions(
   snapshot: Pick<Snapshot, "cliProfiles" | "machines">,
   controlMachineId: string | null,
   fallbackMachineId?: string | null,
+  directoryKind?: DirectoryKind | null,
 ): ModelOption[] {
-  return snapshot.cliProfiles.map(profile =>
+  const options = snapshot.cliProfiles.map(profile =>
     profileToOption(profile, snapshot.machines, controlMachineId, fallbackMachineId));
+  if (directoryKind !== "plain" || !fallbackMachineId) return options;
+  const machine = findMachine(snapshot.machines, fallbackMachineId);
+  const primary = machine?.id ?? fallbackMachineId;
+  const source = machineLabel(snapshot.machines, controlMachineId, fallbackMachineId);
+  for (const option of options) {
+    if (option.machineId !== primary) option.lockReason = `Plain folder on ${source} cannot run on ${option.machineName}.`;
+    else option.unavailableReason = cliUnavailable(machine, option.cli);
+  }
+  return options.sort((a, b) => Number(!!a.lockReason) - Number(!!b.lockReason));
+}
+
+export function closestModel(options: ModelOption[], currentId?: string | null) {
+  const current = options.find(option => option.id === currentId);
+  const available = options.filter(option => !option.lockReason && !option.unavailableReason && option.connection === "online");
+  return available.find(option => option === current)
+    ?? available.find(option => option.model === current?.model && option.tier === current.tier && option.cli === current.cli
+      && option.flagsText === current.flagsText)
+    ?? available.find(option => option.model === current?.model && option.tier === current.tier && option.cli === current.cli)
+    ?? available.find(option => option.model === current?.model && option.tier === current.tier)
+    ?? available.find(option => option.model === current?.model)
+    ?? available[0];
 }
 
 export function FlagChip({ text }: { text?: string }) {
@@ -384,6 +414,7 @@ export function ModelCombobox({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [rejected, setRejected] = useState<string>();
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const popover = useRef<HTMLDivElement>(null);
@@ -443,8 +474,16 @@ export function ModelCombobox({
       type="button"
       role="option"
       aria-selected={item.id === value}
+      aria-disabled={item.lockReason ? true : undefined}
+      disabled={!!item.unavailableReason}
+      aria-description={item.lockReason ?? item.unavailableReason}
+      title={item.lockReason ?? item.unavailableReason}
       className={`combo-item${profile ? " combo-item-profile" : ""}${item.id === value ? " selected" : ""}`}
       onClick={() => {
+        if (item.lockReason) {
+          setRejected(item.lockReason);
+          return;
+        }
         onChange(item.id);
         setOpen(false);
         setQuery("");
@@ -459,7 +498,7 @@ export function ModelCombobox({
         <ModelMetadata option={item} context="group" />
       </span>}
       <span className="combo-item-meta">
-        {item.id === value && <Icon name="check" size={14} className="combo-selected-check" />}
+        {item.lockReason ? <Icon name="lock" size={14} /> : item.id === value && <Icon name="check" size={14} className="combo-selected-check" />}
       </span>
     </ComboButton>;
   }
@@ -482,7 +521,7 @@ export function ModelCombobox({
       value={query}
       placeholder="Search machine, model, tier or flags..."
       aria-label="Search models"
-      onChange={event => setQuery(event.currentTarget.value)}
+      onChange={event => { setRejected(undefined); setQuery(event.currentTarget.value); }}
     />
     <div className="combo-list" style={placement ? { maxHeight: `${placement.listMaxHeight}px` } : undefined}>
       {returnToAuto && <>
@@ -493,15 +532,19 @@ export function ModelCombobox({
         {filtered.length > 0 && <div className="combo-divider" aria-hidden="true" />}
       </>}
       {filtered.length === 0 && <div className="combo-empty">No matching models</div>}
-      {profile ? filtered.map(renderOption) : groupModels(filtered, preferredMachineId).map(group => {
-        const { machineId, machineName, connection } = group[0];
+      {profile && !options.some(option => option.lockReason) ? filtered.map(renderOption) : groupModels(filtered, preferredMachineId).map(group => {
+        const { machineId, machineName, connection, lockReason } = group[0];
         const source = machineId === preferredMachineId ? " (Source)" : "";
         return <div key={machineId ?? "any"} role="group" aria-label={machineName + source}>
           <div className="combo-group-label">
             <MachineDot connection={connection} />
             <span className="combo-model-caption" title={machineName}>{machineName}</span>
             {source && <span>{source}</span>}
+            {lockReason && <span className="combo-lock"><Icon name="lock" size={14} />Requires Git</span>}
           </div>
+          {lockReason && <div role="status" className="combo-lock-reason">
+            {lockReason}{rejected === lockReason && " Choose a model on the source Machine or use a Git repository."}
+          </div>}
           {group.map(renderOption)}
         </div>;
       })}
@@ -515,6 +558,7 @@ export function ModelCombobox({
       ref={triggerRef}
       className={`combo-trigger${compact ? " compact" : ""}${profile ? "" : " combo-model-trigger"}`}
       aria-label={ariaLabel}
+      aria-invalid={selected?.lockReason ? true : undefined}
       aria-haspopup="listbox"
       aria-expanded={open}
       disabled={disabled || (options.length === 0 && !returnToAuto)}
@@ -523,6 +567,7 @@ export function ModelCombobox({
           setOpen(false);
           setQuery("");
         } else {
+          setRejected(undefined);
           setOpen(true);
         }
       }}

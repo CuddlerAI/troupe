@@ -209,6 +209,11 @@ pub enum ConversationContent {
         text: String,
     },
     #[serde(rename_all = "camelCase")]
+    Progress {
+        step_id: String,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
     Subagent {
         step_id: String,
         text: String,
@@ -216,6 +221,8 @@ pub enum ConversationContent {
     #[serde(rename_all = "camelCase")]
     SubagentResult {
         step_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
         head: String,
         tail: Option<String>,
         truncated: bool,
@@ -272,6 +279,8 @@ pub struct ConversationEntry {
     pub session_id: SessionId,
     pub created_at: String,
     pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_duration_ms: Option<u64>,
     pub content: ConversationContent,
 }
 
@@ -279,6 +288,8 @@ pub struct ConversationEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationPage {
     pub entries: Vec<ConversationEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_entries: Option<u32>,
     #[serde(deserialize_with = "deserialize_required_nullable_string")]
     #[schemars(schema_with = "required_nullable_string")]
     pub next_cursor: Option<String>,

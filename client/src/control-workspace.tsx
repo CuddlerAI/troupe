@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import type { AppearanceApi } from "./appearance-api";
 import type { BrowserPreferenceApi } from "./browser-preference-api";
 import type { BrowserApi } from "./browser-api";
@@ -57,7 +58,9 @@ function WorkspaceBinding({ bridge, clientId, profiles, update }: WorkspaceProps
     }
     return { panes: terminals(), projectTerminals: terminals(), login: terminals(), manager: terminals() };
   });
-  const { status, detail, diagnostic, controlHostName, snapshot, snapshotVersion, conversations, importLinksProblem } = useStore(client.store);
+  const { status, detail, diagnostic, controlHostName, snapshot, snapshotVersion, importLinksProblem } = useStore(client.store,
+    useShallow(({ status, detail, diagnostic, controlHostName, snapshot, snapshotVersion, importLinksProblem }) =>
+      ({ status, detail, diagnostic, controlHostName, snapshot, snapshotVersion, importLinksProblem })));
   const unsent = useStore(unsentMessages);
   useEffect(() => {
     if (status !== "connected" || snapshotVersion === 0) return;
@@ -99,8 +102,8 @@ function WorkspaceBinding({ bridge, clientId, profiles, update }: WorkspaceProps
   return <ControlConnectionsContext.Provider value={profiles && { api: bridge.control, state: profiles, controlHostName,
     diagnostic, onRetry, onEditing, onChanged }}>
     <SessionWorkspace client={client} status={status} detail={detail} snapshot={snapshot}
-      conversations={conversations} unsentMessages={unsent} importLinksProblem={importLinksProblem}
-      initialSessionId={storage.getItem("troupe.selectedSession")} storage={storage}
+      unsentMessages={unsent} importLinksProblem={importLinksProblem}
+      savedSessionId={storage.getItem("troupe.selectedSession")} storage={storage}
       windowChrome={bridge.windowChrome} windowStorage={windowStorage} updater={bridge.updater}
       readTerminal={bridge.readPreparation} readManagerTerminal={bridge.readManagerTerminal}
       terminals={pools.panes} projectTerminals={pools.projectTerminals} managerTerminals={pools.manager}

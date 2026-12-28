@@ -22,6 +22,7 @@ import { FakeControl, FakeRpcError } from "./fake-control";
 import { click, fill } from "./dom";
 
 interface StageOptions {
+  plain?: boolean;
   multiManager?: boolean;
   projectRules?: string;
   skillPacks?: SkillPack[];
@@ -53,13 +54,14 @@ function stage(t: test.TestContext, options: StageOptions = {}) {
     { id: "p-qa", config: { ...base, name: "QA · max", flags: ["-p", "qa"] } },
     { id: "p-extra", config: { ...base, name: "Extra · max", flags: ["-p", "extra"] } },
   ];
+  if (options.plain) profiles[5].config.machineId = "machine:worker";
   const rd: Role = { id: "role:rd", config: { name: "RD", instructions: "Build features cleanly.\n\n## Prohibited actions\n- Deploy", writesCode: true } };
   const reviewer: Role = { id: "role:reviewer", config: { name: "Reviewer", instructions: "Inspect diffs independently.", writesCode: false } };
   const qa: Role = { id: "role:qa", config: { name: "QA", instructions: "Verify user journeys.", writesCode: true } };
   const rolesCatalog = [rd, reviewer, qa];
   const project: Project = {
     id: "project:troupe",
-    directoryKind: "git",
+    directoryKind: options.plain ? "plain" : "git",
     hostingAccess: "ready",
     config: {
       name: "Troupe",
@@ -1347,4 +1349,70 @@ test("ProjectHomeTeam disables Default CLI when callback omitted, blocks Role/Pr
   assert.equal(teamReqs[1].params.input.roles[0].overrides, "Team draft retried after recovery");
   assert.equal(flow.control.requests.filter(req => req.method === "project.update").at(-1)?.params.input.config.rules,
     "Rules-only edit while board missing");
+});
+
+test("Plain folder Team editor allows a remote Global role default but keeps the Project model locked", async t => {
+  const changes: Array<[string, string]> = [];
+  const { mount, control, role } = stage(t, {
+    plain: true,
+    onRoleDefaultModelChange: (roleId, profileId) => changes.push([roleId, profileId]),
+  });
+  const dialog = await mount();
+  const workerOption = () => {
+    const option = [...dialog.querySelectorAll<HTMLButtonElement>("[role='option']")].find(item => item.textContent?.includes("-p extra"));
+    assert.ok(option);
+    return option;
+  };
+  await click(dialog.querySelector<HTMLButtonElement>(".home-team-pipe-step")!);
+  await click(dialog.querySelector<HTMLButtonElement>("button[aria-label='Default model for RD']")!);
+  assert.notEqual(workerOption().getAttribute("aria-disabled"), "true");
+  await click(workerOption());
+  await click(findTab(dialog, "Models"));
+  await click(dialog.querySelector<HTMLButtonElement>("button[aria-label='RD model 1']")!);
+  assert.equal(workerOption().getAttribute("aria-disabled"), "true");
+  await escapeKey();
+  await click(findButton(dialog, "Save roles"));
+  assert.deepEqual(changes, [[role.id, "p-extra"]]);
+  assert.equal(control.requests.some(request => request.method === "project.updateTeam"), false);
+});
+
+test("Plain folder Project Home and Team editor flag a cross-Machine fallback until aligned", async t => {
+  const { view, mount, getBoard, control } = stage(t, { plain: true });
+  const original = getBoard().teams[0].config.roles[0];
+  const dialog = await mount([{ ...original, cliOrder: ["p-default", "p-extra"] }]);
+  assert.ok(view.querySelector(".project-home > [role='alert']"));
+  await click(findTab(dialog, "Models"));
+  await click(dialog.querySelector<HTMLButtonElement>("button[aria-label='RD model 2']")!);
+  const locked = dialog.querySelector<HTMLButtonElement>("[role='option'][aria-disabled='true']")!;
+  assert.ok(locked);
+  await click(locked);
+  await escapeKey();
+  await fill(dialog.querySelector("select[aria-label='RD startup']")!, "2");
+  assert.equal(findButton(dialog, "Save roles").disabled, true);
+  assert.ok(dialog.querySelector(".home-team-role-model.invalid"));
+  await click(findButton(dialog, "Align models to gpu-box-01"));
+  await click(findButton(dialog, "Save roles"));
+  await control.until(() => getBoard().revision === 2);
+  assert.deepEqual(getBoard().teams[0].config.roles, [{ ...original, count: 2 }]);
+});
+
+test("Plain folder Project Home aligns the saved Team and Manager without dropping valid fallback models", async t => {
+  const { view, mount, getBoard, control } = stage(t, { plain: true });
+  const original = getBoard().teams[0].config.roles[0];
+  const manager = getBoard().managers[0];
+  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "manager",
+    value: { ...manager, config: { ...manager.config, cliOrder: ["p-extra", "p-custom"] } } } } });
+  control.handle("manager.update", ({ config }) => {
+    const value = { ...manager, config };
+    control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "manager", value } } });
+    return value;
+  });
+  const dialog = await mount([{ ...original, cliOrder: ["p-extra", "p-work"] }]);
+  await click(findButton(dialog, "Close"));
+  const home = view.querySelector<HTMLElement>(".project-home")!;
+  await click(findButton(home, "Align models to gpu-box-01"));
+  await control.until(() => !home.querySelector(".alignment-alert"));
+  assert.deepEqual(getBoard().teams[0].config.roles, [{ ...original, cliOrder: ["p-default", "p-work"] }]);
+  assert.deepEqual(control.requests.find(req => req.method === "manager.update")?.params.input,
+    { id: manager.id, config: { ...manager.config, cliOrder: ["p-default", "p-custom"] } });
 });

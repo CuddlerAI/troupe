@@ -44,8 +44,23 @@ fn trp_guide_cli_works_offline_and_validates_arguments() {
             "worktree-lifecycle",
             "widget-dashboard",
             "handoff-and-recovery",
+            "troupe-config",
         ]
     );
+
+    let skill = run_trp(&["guide", "get", "troupe-config"]);
+    assert!(skill.status.success());
+    let instructions = String::from_utf8(skill.stdout).unwrap();
+    for required in [
+        "name: troupe-config",
+        "trp project export-config init",
+        "trp project export-config update",
+        "trp project check-config",
+        "trp guide get troupe-config --reference reconcile",
+        "Never merge",
+    ] {
+        assert!(instructions.contains(required), "{required}");
+    }
 
     let stub = run_trp(&["guide", "get", "worktree-lifecycle"]);
     assert!(stub.status.success());
@@ -131,7 +146,7 @@ fn control_plane_snapshot_exposes_complete_built_in_guides() {
     let guides = result["snapshot"]["builtInGuides"]
         .as_array()
         .expect("snapshot.builtInGuides array");
-    assert_eq!(guides.len(), 4);
+    assert_eq!(guides.len(), 5);
 
     let list_output = run_trp(&["guide", "list", "--json"]);
     assert!(list_output.status.success());

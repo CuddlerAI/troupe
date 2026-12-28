@@ -25,10 +25,22 @@ pub enum InterruptScope {
 pub enum Item {
     User(String),
     Manager(String),
+    Progress {
+        text: String,
+        block: Option<usize>,
+    },
     Thought(String),
     Subagent {
         id: String,
         text: String,
+        target: Option<String>,
+    },
+    SubagentActivity {
+        interacted: bool,
+        path: String,
+        thread_id: Option<String>,
+        started_ms: Option<i64>,
+        completed_ms: Option<i64>,
     },
     ToolUse {
         codex_turn: Option<String>,
@@ -139,10 +151,21 @@ pub fn claude(record: &Value) -> Parsed {
     let blocks = content
         .as_array()
         .ok_or_else(|| format!("Missing content in {role} message"))?;
+    let progress = role == "assistant" && blocks.iter().any(|block| block["type"] == "tool_use");
     let mut items = Vec::new();
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         match block["type"].as_str() {
-            Some("text") => items.extend(claude_text(role, block["text"].as_str().unwrap_or(""))),
+            Some("text") => {
+                let text = block["text"].as_str().unwrap_or("");
+                items.extend(if progress {
+                    (!text.trim().is_empty()).then(|| Item::Progress {
+                        text: text.to_owned(),
+                        block: Some(index),
+                    })
+                } else {
+                    claude_text(role, text)
+                });
+            }
             Some("thinking") => {
                 if let Some(text) = block["thinking"].as_str().filter(|t| !t.trim().is_empty()) {
                     items.push(Item::Thought(text.to_owned()));
@@ -162,7 +185,11 @@ pub fn claude(record: &Value) -> Parsed {
                             .find_map(|field| input[*field].as_str())
                             .unwrap_or(name)
                             .to_owned();
-                        items.push(Item::Subagent { id, text });
+                        items.push(Item::Subagent {
+                            id,
+                            text,
+                            target: None,
+                        });
                     }
                     "AskUserQuestion" => items.extend(questions(id, input, "question", false)),
                     _ => items.push(Item::ToolUse {
@@ -267,7 +294,9 @@ pub fn codex(record: &Value) -> Parsed {
                         text_item("user", &text).into_iter().collect()
                     })
                 }
-                Some("assistant") => Ok(text_item("assistant", &text).into_iter().collect()),
+                Some("assistant") => Ok(assistant_text(&text, payload["phase"] == "commentary")
+                    .into_iter()
+                    .collect()),
                 _ => Ok(Vec::new()),
             }
         }
@@ -295,13 +324,23 @@ pub fn codex(record: &Value) -> Parsed {
                 .and_then(|a| serde_json::from_str::<Value>(a).ok())
                 .unwrap_or(Value::Null);
             Ok(match name {
-                "spawn_agent" => {
-                    let text = ["task_name", "message"]
-                        .iter()
-                        .find_map(|field| args[*field].as_str())
+                "spawn_agent" | "followup_task" => {
+                    let target = args[if name == "spawn_agent" {
+                        "task_name"
+                    } else {
+                        "target"
+                    }]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                    let text = target
+                        .or_else(|| args["message"].as_str())
                         .unwrap_or(name)
                         .to_owned();
-                    vec![Item::Subagent { id, text }]
+                    vec![Item::Subagent {
+                        id,
+                        text,
+                        target: target.map(str::to_owned),
+                    }]
                 }
                 "request_user_input_async" => questions(id, &args, "title", true),
                 "request_user_input" => questions(id, &args, "question", false),
@@ -498,6 +537,30 @@ pub fn codex_aborted_output(output: &str) -> bool {
 
 fn codex_event(record: &Value) -> Parsed {
     match record["payload"]["type"].as_str() {
+        Some("item_completed") if record["payload"]["item"]["type"] == "SubAgentActivity" => {
+            let payload = &record["payload"];
+            let item = &payload["item"];
+            let Some(path) = item["agent_path"].as_str().filter(|s| !s.is_empty()) else {
+                return Ok(Vec::new());
+            };
+            let started = payload["started_at_ms"].as_i64();
+            let completed = payload["completed_at_ms"].as_i64();
+            let (started_ms, completed_ms) = match item["kind"].as_str() {
+                Some("started" | "interacted") => (started.or(completed), None),
+                Some("completed") => (started, completed),
+                _ => return Ok(Vec::new()),
+            };
+            Ok(vec![Item::SubagentActivity {
+                interacted: item["kind"] == "interacted",
+                path: agent_path(path),
+                thread_id: item["agent_thread_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                started_ms,
+                completed_ms,
+            }])
+        }
         Some("item_completed") if record["payload"]["item"]["type"] == "CommandExecution" => {
             let item = &record["payload"]["item"];
             let command =
@@ -559,6 +622,14 @@ fn codex_completed_command(item: &Value) -> Option<String> {
         .filter(|command| !command.is_empty())
 }
 
+pub fn agent_path(target: &str) -> String {
+    if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        format!("/root/{target}")
+    }
+}
+
 fn codex_report(payload: &Value) -> Option<Item> {
     let sender = payload["author"].as_str()?;
     let text = payload["content"]
@@ -570,7 +641,7 @@ fn codex_report(payload: &Value) -> Option<Item> {
     let rest = text.strip_prefix("Message Type: FINAL_ANSWER\n")?;
     let (_, result) = rest.split_once("Payload:\n")?;
     Some(Item::SubagentReport {
-        sender: sender.to_owned(),
+        sender: agent_path(sender),
         text: result.trim().to_owned(),
     })
 }
@@ -720,12 +791,15 @@ pub fn agy(record: &Value, key: &str) -> Parsed {
             if let Some(thinking) = text("thinking")?.filter(|t| !t.trim().is_empty()) {
                 items.push(Item::Thought(thinking.to_owned()));
             }
-            items.extend(text_item("assistant", text("content")?.unwrap_or_default()));
             let calls = match &record["tool_calls"] {
                 Value::Null => &[][..],
                 Value::Array(calls) => calls.as_slice(),
                 _ => return Err("tool_calls must be an array".into()),
             };
+            items.extend(assistant_text(
+                text("content")?.unwrap_or_default(),
+                !calls.is_empty(),
+            ));
             for (index, call) in calls.iter().enumerate() {
                 let name = call["name"].as_str().ok_or("Missing name in tool call")?;
                 let args = &call["args"];
@@ -734,6 +808,7 @@ pub fn agy(record: &Value, key: &str) -> Parsed {
                     "invoke_subagent" => {
                         items.push(Item::Subagent {
                             id,
+                            target: None,
                             text: ["Prompt", "TypeName"]
                                 .iter()
                                 .find_map(|field| args[*field].as_str())
@@ -913,6 +988,17 @@ fn claude_text(role: &str, text: &str) -> Option<Item> {
         return Some(Item::Interrupted(InterruptScope::IncludeFinished));
     }
     text_item(role, text)
+}
+
+fn assistant_text(text: &str, progress: bool) -> Option<Item> {
+    if progress {
+        (!text.trim().is_empty()).then(|| Item::Progress {
+            text: text.to_owned(),
+            block: None,
+        })
+    } else {
+        text_item("assistant", text)
+    }
 }
 
 fn text_item(role: &str, text: &str) -> Option<Item> {
@@ -1179,9 +1265,13 @@ mod tests {
                 },
                 Item::Subagent {
                     id: "t3".into(),
+                    target: None,
                     text: "Research".into()
                 },
-                Item::Manager("done".into()),
+                Item::Progress {
+                    text: "done".into(),
+                    block: Some(5)
+                },
             ]
         );
         assert_eq!(
@@ -1505,6 +1595,7 @@ mod tests {
             codex(&spawn).unwrap(),
             vec![Item::Subagent {
                 id: "call_2".into(),
+                target: Some("Research".into()),
                 text: "Research".into()
             }]
         );
@@ -1955,6 +2046,7 @@ mod tests {
                 },
                 Item::Subagent {
                     id: "k3/2".into(),
+                    target: None,
                     text: "Research".into()
                 },
                 Item::Question {

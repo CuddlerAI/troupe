@@ -1,9 +1,9 @@
 import { LoginError } from "./login-error";
 import { spawn } from "node:child_process";
-import { buildControlSsh, canSignInInteractively, validateProfileInput, type ControlDiagnosticKind, type ControlProfileInput } from "./control-profiles";
+import { buildControlSsh, canSignInInteractively, validateProfileInput, type ControlDiagnosticKind, type ControlTarget } from "./control-profiles";
 
-export function controlLoginCommand(input: unknown, active: ControlProfileInput | null, diagnostic?: ControlDiagnosticKind) {
-  if (!active || !canSignInInteractively(diagnostic))
+export function controlLoginCommand(input: unknown, active: ControlTarget | null, diagnostic?: ControlDiagnosticKind) {
+  if (!active || active.kind === "local" || !canSignInInteractively(diagnostic))
     throw new LoginError("Interactive sign-in is unavailable for this connection");
   const requested = buildControlSsh(validateProfileInput(input), "interactive");
   const current = buildControlSsh(active, "interactive");

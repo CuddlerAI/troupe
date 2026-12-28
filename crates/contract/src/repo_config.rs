@@ -76,6 +76,24 @@ pub struct RepoConfigTarget {
     pub project_id: ProjectId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoConfigState {
+    Missing,
+    Available,
+    Same,
+    Changed,
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepoConfigStatus {
+    pub state: RepoConfigState,
+    pub changed_files: u32,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InitRepoConfig {

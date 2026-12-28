@@ -5,24 +5,26 @@ import { Icon } from "./icons";
 import { SettingsBranchPicker } from "./integration-branch-picker";
 import { TrackerUrlField } from "./tracker-url-field";
 import type { ControlClient } from "./control-client";
-import type { MachineCommands, Project, ProjectConfig, RepoLocation, Session, Snapshot, TeamConfig } from "./generated/contract";
+import type { MachineCommands, ManagerConfig, Project, ProjectConfig, RepoLocation, Session, Snapshot, TeamConfig } from "./generated/contract";
 import type { DesktopFiles } from "./import-wizard";
 import { findMachine, machineLabel, useControlMachineId } from "./machine-label";
 import { MachineSleepWarning } from "./machine-sleep-warning";
 import { ModalDialog } from "./modal-dialog";
-import { buildCliOrder } from "./model-spec";
+import { buildCliOrder, buildModelOptions, ModelCombobox } from "./model-spec";
+import { alignedOrder, alignedRoles, AlignmentAlert, modelConflicts } from "./plain-folder-models";
 import type { ProjectAction } from "./project-actions";
 import { ProjectTeamFields, resolveTeamRoles } from "./project-team-fields";
 import type { RepoConfigEdit } from "./repo-config";
 import { RpcError } from "./rpc";
 import type { Notify } from "./toast-stack";
 
-function EditDialog({ title, submitLabel, initialFocus, className = "", locked = false, validate, onSave, onClose, children }: {
+function EditDialog({ title, submitLabel, initialFocus, className = "", locked = false, saveBlocked = false, validate, onSave, onClose, children }: {
   title: string;
   submitLabel: string;
   initialFocus?: string;
   className?: string;
   locked?: boolean;
+  saveBlocked?: boolean;
   validate(form: HTMLFormElement): boolean;
   onSave(): Promise<unknown>;
   onClose(): void;
@@ -41,7 +43,7 @@ function EditDialog({ title, submitLabel, initialFocus, className = "", locked =
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving.current || locked) return;
+    if (saving.current || locked || saveBlocked) return;
     setError("");
     if (!validate(event.currentTarget)) return;
     saving.current = true;
@@ -78,7 +80,7 @@ function EditDialog({ title, submitLabel, initialFocus, className = "", locked =
     <div className="modal-foot">
       {error && <p className="inline-alert" role="alert">{error}</p>}
       <button type="button" className="btn" disabled={busy} onClick={dismiss}>Cancel</button>
-      <button type="submit" form={formId} className="btn btn-primary" disabled={busy}>{submitting ? "Saving..." : submitLabel}</button>
+      <button type="submit" form={formId} className="btn btn-primary" disabled={busy || saveBlocked}>{submitting ? "Saving..." : submitLabel}</button>
     </div>
   </ModalDialog>;
 }
@@ -146,14 +148,17 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
   const target = teamEdits?.target ?? projectTeamSettings(snapshot, project, profileIds, roleDefaultModels);
   const teamDraft = teamEdits?.draft ?? target.config;
   const source = repoEdit?.setting.kind;
-  const manager = source === "manager" ? snapshot.managers.find(item => item.id === target.managerId) : undefined;
-  const [managerChanges, setManagerChanges] = useState<{ handbook?: string; scope?: string }>({});
-  const managerChanged = manager && (managerChanges.handbook !== undefined && managerChanges.handbook !== manager.config.handbook ||
+  const manager = source === "manager" || project.directoryKind === "plain" ? snapshot.managers.find(item => item.id === target.managerId) : undefined;
+  const [managerChanges, setManagerChanges] = useState<Partial<Pick<ManagerConfig, "cliOrder" | "handbook" | "scope">>>({});
+  const order = managerChanges.cliOrder ?? manager?.config.cliOrder;
+  const managerChanged = manager && (managerChanges.cliOrder !== undefined || managerChanges.handbook !== undefined && managerChanges.handbook !== manager.config.handbook ||
     managerChanges.scope !== undefined && managerChanges.scope !== manager.config.scope);
   const [pendingDefaultTeamId, setPendingDefaultTeamId] = useState<string>();
   const [savedGeneral, setSavedGeneral] = useState<ProjectConfig>();
   const [changes, setChanges] = useState<Partial<ProjectConfig>>({});
   const draft = { ...project.config, ...changes };
+  const models = buildModelOptions(snapshot, controlId, draft.primaryMachineId, project.directoryKind);
+  const { managerLocked, teamLocked, subject } = modelConflicts(models, order, teamDraft.roles);
   const registeredRows = useMemo(() => project.config.repositories.map((location, index) => ({ ...location, key: -(index + 1) })),
     [project.config.repositories]);
   const [editedRows, setRows] = useState<typeof registeredRows>();
@@ -281,7 +286,12 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
     <label className="field">Project rules
       <textarea className="input" name="rules" value={draft.rules ?? ""} onChange={event => setChanges({ ...changes, rules: event.currentTarget.value })} />
     </label>
-    {manager && <>
+    {project.directoryKind === "plain" && manager && order && <div className="field combo-stacked">
+      <div className="field-label">Manager model<span className="field-label-aux">Default for new Sessions</span></div>
+      <ModelCombobox compact ariaLabel="Manager model" value={order[0]} options={models} preferredMachineId={primary?.id ?? draft.primaryMachineId}
+        onChange={id => setManagerChanges({ ...managerChanges, cliOrder: buildCliOrder(id, order.slice(1), profileIds) })} />
+    </div>}
+    {manager && source === "manager" && <>
       <label className="field">Manager handbook
         <textarea className="input" name="handbook" value={managerChanges.handbook ?? manager.config.handbook}
           onChange={event => setManagerChanges({ ...managerChanges, handbook: event.currentTarget.value })} />
@@ -384,8 +394,8 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
   </div>;
 
   return <EditDialog title="Edit project settings" submitLabel="Save changes" className="project-settings-modal" onSave={save} onClose={onClose}
-    initialFocus={source === "rules" ? '[name="rules"]' : source === "commands" ? '[name="prepareCommand"]' : manager ? '[name="handbook"]' : undefined}
-    locked={projectBusy}
+    initialFocus={source === "rules" ? '[name="rules"]' : source === "commands" ? '[name="prepareCommand"]' : source === "manager" ? '[name="handbook"]' : undefined}
+    locked={projectBusy} saveBlocked={managerLocked || teamLocked}
     validate={form => {
       const firstError = Object.keys(fieldErrors).find(field => fieldErrors[field]);
       if (firstError) {
@@ -398,9 +408,17 @@ export function EditProjectModal({ client, project, repoEdit, snapshot, roleDefa
       {(["General", "Team & roles"] as const).map(item => <button key={item} type="button" role="tab" aria-selected={tab === item}
         className={tab === item ? "seg-tab active" : "seg-tab"} onClick={() => setTab(item)}>{item}</button>)}
     </div>
+    {(managerLocked || teamLocked) && <AlignmentAlert options={models}
+      subject={subject}
+      machineName={machineLabel(machines, controlId, draft.primaryMachineId)}
+      onAlign={() => {
+        if (managerLocked && order) setManagerChanges({ ...managerChanges, cliOrder: alignedOrder(models, order) });
+        if (teamLocked) setTeamEdits({ target, draft: { ...teamDraft, roles: alignedRoles(models, teamDraft.roles) } });
+      }} />}
     {tab === "General" ? generalFields : <div role="tabpanel" aria-label={tab} className="form-stack">
       {target.managerId || target.teamId ? <ProjectTeamFields validation={validation} snapshot={snapshot} config={teamDraft} onChange={nextTeam => setTeamEdits({ target, draft: nextTeam })}
-        controlId={controlId} primaryMachineId={draft.primaryMachineId} roleDefaultModels={roleDefaultModels} profileIds={profileIds} />
+        options={models} primaryMachineId={project.directoryKind === "plain" ? primary?.id ?? draft.primaryMachineId : undefined}
+        roleDefaultModels={roleDefaultModels} profileIds={profileIds} />
         : <p className="dim-copy">This Project has no Manager or team to edit.</p>}
     </div>}
   </EditDialog>;

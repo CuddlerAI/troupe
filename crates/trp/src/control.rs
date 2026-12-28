@@ -8,6 +8,7 @@ pub(crate) mod project_board_recovery;
 mod repo_config;
 pub(crate) use project_board::migrated_board;
 pub(crate) use project_board_recovery::commit_config;
+pub(crate) use repo_config::status::cli as repo_config_status_cli;
 mod project_collect;
 mod project_metrics;
 mod relay;
@@ -1412,8 +1413,10 @@ impl Client {
         let plan = self.histories.write_plan();
         let prepared =
             task::spawn_blocking(move || -> std::result::Result<PreparedHistory, Fault> {
-                let db = crate::db::open_readonly(&db_path)?;
-                let raw = sessions::read_history_from(&db, input)?;
+                let mut db = crate::db::open_readonly(&db_path)?;
+                let tx = db.transaction()?;
+                let raw = sessions::read_history_from(&tx, input)?;
+                tx.commit()?;
                 let history = raw.serialize()?;
                 if let Some(framed) = frame_reply(&req_id, &history.bytes)? {
                     return Ok(PreparedHistory::Inline(framed));
@@ -1471,6 +1474,9 @@ impl Client {
             }
             "project.decideCommandApproval" => repo_config::decide(&self.state, params(req)?).await,
             "project.reloadRepoConfig" => repo_config::reload(&self.state, params(req)?).await,
+            "project.repoConfigStatus" => {
+                repo_config::status::request(&self.state, params(req)?).await
+            }
             "project.attachRepoConfig" => {
                 repo_config::attach_existing(&self.state, params(req)?).await
             }
@@ -1601,6 +1607,7 @@ impl Client {
                 } else {
                     state.accepted.clone()
                 };
+                sessions::check_profile_edit(&state, &catalog, kind, op, &args)?;
                 let mut result = catalog.run(kind, op, &args)?;
                 if kind == Kind::Plugin
                     && matches!(op, "create" | "update")

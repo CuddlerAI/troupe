@@ -1,15 +1,15 @@
 import { useCallback, useContext, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import type { ControlClient } from "./control-client";
+import { useConfirmDialog } from "./confirm-dialog";
+import { LocalPairingNote, serviceTitle, switchProfile, useLocalStatus } from "./local-control";
 import { ControlConnectionsContext } from "./connection-status";
 import { encodePairingCode } from "./control-profiles";
-import { ProfileEditor, ProfileNotice, sshAddress } from "./control-profile-editor";
+import { ManageConnections, ProfileNotice, sshAddress, switchChoices } from "./control-profile-editor";
 import type { DesktopUpdaterApi } from "./desktop-updater-api";
 import { DesktopUpdatesPanel } from "./desktop-updates";
 import type { Snapshot } from "./generated/contract";
 import { Icon } from "./icons";
-import { ModalDialog } from "./modal-dialog";
 import { ProgressRing, setupProgress } from "./onboarding";
 import type { Notify } from "./toast-stack";
 
@@ -35,6 +35,27 @@ export function SettingsSystem({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const local = control?.state.target?.kind === "local";
+  const { status: service, reload } = useLocalStatus(local ? control?.api : undefined);
+  const { confirm, dialog } = useConfirmDialog();
+  function manageService(uninstall: boolean) {
+    if (!control || !local) return;
+    confirm(uninstall ? {
+      title: "Uninstall background service?",
+      message: "This will stop the local control plane and remove its background service. All Project and Session data will be kept on this machine.",
+      danger: true, confirmLabel: "Uninstall",
+    } : {
+      title: "Restart background service?",
+      message: "This will briefly disconnect clients from the local control plane. Troupe will reconnect automatically.",
+      confirmLabel: "Restart",
+    }, async () => {
+      const result = uninstall ? await control.api.uninstallLocalControl() : await control.api.restartLocalControl();
+      reload();
+      if (!result.ok) throw Error(result.message);
+      if (!uninstall) control.onRetry();
+    });
+  }
+
   const progress = setupProgress(snapshot);
   const openProjects = snapshot.projects.filter(project => !project.closed);
   const onEditing = control?.onEditing;
@@ -47,6 +68,7 @@ export function SettingsSystem({
 
   function closeManage() {
     setManageOpen(false);
+    if (local) reload();
   }
 
   async function copyPairingCode() {
@@ -73,7 +95,7 @@ export function SettingsSystem({
     setBusy(true);
     setError("");
     try {
-      control.onChanged(await control.api.selectProfile(id));
+      if (!(await switchProfile(control, id))) setManageOpen(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not switch control planes.");
     } finally {
@@ -83,11 +105,11 @@ export function SettingsSystem({
 
   const target = control?.state.target ?? null;
   const override = control?.state.override ?? null;
-  const profiles = control?.state.profiles ?? [];
   const activeProfileId = control?.state.activeProfileId ?? null;
   const displayName = target?.name ?? controlHostName ?? "Control plane";
 
   return <div className="settings-system">
+    {dialog}
     <section className="settings-surface-card" aria-label="Control Plane Connection">
       <div className="settings-card-head">
         <div className="settings-card-head-left">
@@ -96,7 +118,7 @@ export function SettingsSystem({
           <span className={override ? "badge badge-amber" : "badge badge-green"}>{override ? "Override" : "Connected"}</span>
         </div>
         {control && <div className="settings-card-head-right">
-          {override !== "TROUPE_CONTROL_COMMAND" && <button type="button" className="btn btn-sm" onClick={() => void copyPairingCode()}>
+          {!local && override !== "TROUPE_CONTROL_COMMAND" && <button type="button" className="btn btn-sm" onClick={() => void copyPairingCode()}>
             <Icon name="copy" size={14} /> Copy pairing code
           </button>}
           <button type="button" className="btn btn-sm" onClick={() => setManageOpen(true)}>
@@ -113,12 +135,19 @@ export function SettingsSystem({
               <dd>{displayName}</dd>
             </div>
             <div>
-              <dt>SSH endpoint</dt>
-              <dd className="mono">{target ? sshAddress(target) : "Custom command"}</dd>
+              <dt>{local ? "Connection" : "SSH endpoint"}</dt>
+              <dd className={local ? undefined : "mono"}>{local ? "Direct local" : target ? sshAddress(target) : "Custom command"}</dd>
             </div>
-            {(control.controlHostName || controlHostName) && <div>
+            {(local || control.controlHostName || controlHostName) && <div>
               <dt>Control plane machine</dt>
-              <dd className="mono">{control.controlHostName || controlHostName}</dd>
+              <dd className="mono">{control.controlHostName || controlHostName || target?.host}</dd>
+            </div>}
+            {local && <div>
+              <dt>Background service</dt>
+              <dd>{service ? <>
+                <span className={service.running ? "dot dot-green" : "dot dot-amber"} aria-hidden="true" />{" "}
+                {!service.installed ? "Not set up" : service.running ? "Running" : "Stopped"} · {serviceTitle(service.serviceManager)}
+              </> : service === null ? "Unavailable" : "Checking…"}</dd>
             </div>}
             {target?.proxyJump && <div>
               <dt>Jump host</dt>
@@ -126,15 +155,31 @@ export function SettingsSystem({
             </div>}
           </dl>
           <ProfileNotice state={control.state} />
-          {override === "TROUPE_CONTROL_COMMAND"
+          {local ? <>
+            <div className="local-service-actions">
+              <span><Icon name="package" size={14} /><code>trp {controlVersion ?? service?.trpVersion ?? "…"}</code>
+                · herdr-core {service ? (service.hcRunning ? service.hcVersion ?? "running" : "unavailable") : "…"}</span>
+              <button className="btn btn-sm" disabled={!service?.installed || busy} onClick={() => manageService(false)}>
+                <Icon name="refresh" size={14} />Restart
+              </button>
+              <button className="btn btn-sm btn-danger-ghost" disabled={!service?.installed || busy} onClick={() => manageService(true)}>
+                <Icon name="trash" size={14} />Uninstall
+              </button>
+            </div>
+            <div className="info-strip machine-sleep-warning">
+              <span className="dot dot-amber" aria-hidden="true" />
+              <span><strong>This machine can sleep.</strong> Closing the lid or shutting down pauses coding Roles. Choose an always-on control plane to keep work running.</span>
+            </div>
+            <LocalPairingNote />
+          </> : override === "TROUPE_CONTROL_COMMAND"
             ? <div className="settings-xs-copy">Custom control commands have no shareable SSH pairing code.</div>
             : <div className="settings-xs-copy">Pairing codes include host details only — never SSH keys or tokens.</div>}
 
-          {profiles.length > 0 && <div className="settings-cp-list">
+          <div className="settings-cp-list">
             <div className="settings-xs-copy">Switch Control Plane profile</div>
-            {profiles.map(profile => {
+            {switchChoices(control.state).map(profile => {
               const current = !override && profile.id === activeProfileId;
-              const addr = sshAddress(profile);
+              const addr = profile.address;
               return <div key={profile.id} className={current ? "settings-cp-row active" : "settings-cp-row"}>
                 <div className="settings-cp-row-copy">
                   <strong>{profile.name}</strong>
@@ -142,11 +187,11 @@ export function SettingsSystem({
                 </div>
                 {current
                   ? <span className="badge badge-green"><Icon name="check" size={14} /> Active</span>
-                  : <button type="button" className="btn btn-xs" disabled={Boolean(override) || busy}
+                  : <button type="button" className="btn btn-xs" aria-label={`Switch to ${profile.name}`} disabled={Boolean(override) || busy}
                       onClick={() => void selectProfile(profile.id)}>Switch</button>}
               </div>;
             })}
-          </div>}
+          </div>
           {error && <p role="alert" className="settings-inline-alert">{error}</p>}
         </> : <>
           <dl className="settings-meta-grid">
@@ -205,18 +250,6 @@ export function SettingsSystem({
       </div>
     </section>
 
-    {manageOpen && control && createPortal(
-      <ModalDialog className="sm" aria-label="Manage connections" onDismiss={closeManage}>
-        <header className="modal-head">
-          <strong>Manage connections</strong>
-          <button type="button" className="btn-secondary btn-sm" onClick={closeManage}>Close</button>
-        </header>
-        <div className="modal-body">
-          <ProfileNotice state={control.state} />
-          <ProfileEditor control={control} onConnect={closeManage} />
-        </div>
-      </ModalDialog>,
-      document.body,
-    )}
+    {manageOpen && control && <ManageConnections control={control} close={closeManage} />}
   </div>;
 }

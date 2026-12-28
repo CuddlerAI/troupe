@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { checkFields, checkProxyJump, checkSshHost, checkSshPort, checkSshUser, resolveControlTarget,
-  validateProfileInput, type ControlProfile, type ControlState, type LocalSshHost } from "./control-profiles";
+  validateProfileInput, type ControlProfile, type ControlState, type ControlTarget, type LocalSshHost } from "./control-profiles";
 
 interface ProfileFile {
   version: 1;
@@ -32,7 +32,15 @@ function parseFile(text: string): ProfileFile {
         new Date(lastConnectedAt).toISOString() !== lastConnectedAt)) throw Error("Invalid connection time");
     return { ...profile, id: profile.id, ...(lastConnectedAt !== undefined && { lastConnectedAt }) };
   });
-  if (activeProfileId !== null && (typeof activeProfileId !== "string" || !ids.has(activeProfileId))) throw Error("Invalid active control profile");
+  const legacy = saved.find(profile => profile.id === "local");
+  if (legacy) {
+    let id = "ssh-local";
+    let suffix = 0;
+    while (ids.has(id)) id = "ssh-local-" + ++suffix;
+    legacy.id = id;
+    if (activeProfileId === "local") return { version: 1, profiles: saved, activeProfileId: id };
+  }
+  if (activeProfileId !== "local" && activeProfileId !== null && (typeof activeProfileId !== "string" || !ids.has(activeProfileId))) throw Error("Invalid active control profile");
   return { version: 1, profiles: saved, activeProfileId };
 }
 
@@ -52,7 +60,9 @@ export class ControlProfiles {
 
   getState(): ControlState {
     const { profiles, activeProfileId } = this.file;
-    const active = profiles.find(profile => profile.id === activeProfileId);
+    const active: ControlTarget | undefined = activeProfileId === "local"
+      ? { kind: "local", id: "local", name: "This machine", host: hostname() }
+      : profiles.find(profile => profile.id === activeProfileId);
     let connection: ReturnType<typeof resolveControlTarget>;
     let warning = this.warning;
     try {
@@ -62,7 +72,7 @@ export class ControlProfiles {
       warning = "TROUPE_CONTROL_HOST is invalid. Correct the SSH destination and restart Troupe.";
     }
     const { target, override } = connection;
-    const scope = createHash("sha256").update(JSON.stringify([override, this.env.TROUPE_CONTROL_COMMAND,
+    const scope = createHash("sha256").update(target?.kind === "local" ? "local" : JSON.stringify([override, this.env.TROUPE_CONTROL_COMMAND,
       target?.id, target?.host, target?.user, target?.port, target?.proxyJump])).digest("hex");
     return { profiles, activeProfileId, target, override, scope, warning };
   }
@@ -80,7 +90,7 @@ export class ControlProfiles {
     this.warning = undefined;
   }
 
-  private requireWritable(): void {
+  requireWritable(): void {
     if (this.env.TROUPE_CONTROL_COMMAND || this.env.TROUPE_CONTROL_HOST) throw Error("An environment variable controls this connection.");
   }
 
@@ -104,6 +114,12 @@ export class ControlProfiles {
     return this.getState();
   }
 
+  selectLocal(): ControlState {
+    this.requireWritable();
+    this.write({ ...this.file, activeProfileId: "local" });
+    return this.getState();
+  }
+
   selectProfile(id: unknown): ControlState {
     this.requireWritable();
     const { id: activeProfileId } = this.getProfile(id);
@@ -120,7 +136,7 @@ export class ControlProfiles {
   }
 
   markConnected(): void {
-    if (!this.file.activeProfileId || this.env.TROUPE_CONTROL_HOST || this.env.TROUPE_CONTROL_COMMAND) return;
+    if (!this.file.activeProfileId || this.file.activeProfileId === "local" || this.env.TROUPE_CONTROL_HOST || this.env.TROUPE_CONTROL_COMMAND) return;
     const profiles = this.file.profiles.map(profile => profile.id === this.file.activeProfileId
       ? { ...profile, lastConnectedAt: new Date().toISOString() } : profile);
     try {

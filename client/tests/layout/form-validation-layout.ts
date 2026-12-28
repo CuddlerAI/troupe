@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
+import type { Entity } from "../../src/generated/contract";
 import { creationScenario } from "../board-creation";
 import { FakeRpcError } from "../fake-control";
+import { sessionScenario } from "../session-scenario";
 import { checkUiBaseline, eachWindow } from "./browser";
 
 function stage() {
@@ -342,4 +344,119 @@ async function check(page: Page, size: string, out: string) {
     + ", role selection and validation passed");
 }
 
-eachWindow(stage, check, setup, undefined, 2).catch(error => { console.error(error); process.exitCode = 1; });
+function plainStage() {
+  const control = creationScenario("dev-workstation-01-long-machine-name");
+  const task = sessionScenario(control);
+  const publish = (entity: Entity) => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });
+  const model = "gpt-5.4-codex-2026-03-05-extra-long-context";
+  for (const id of ["worker", "empty"]) {
+    publish({ resource: "machine", value: {
+      id: "machine:" + id, hcMachineId: id, address: { kind: "ssh", host: id },
+      config: { name: id + "-remote-long-machine-name", canSleep: false },
+      connection: "online", setup: { kind: "ready" }, hcVersion: "0.1.22", hcVersionStatus: "supported", cliHealth: [], toolHealth: [],
+    } });
+  }
+  for (const [id, machineId] of [["cli-profile:p1", "machine:m1"], ["cli-profile:dev", "machine:worker"]]) {
+    publish({ resource: "cliProfile", value: { id, config: { name: model, cli: "codex", model, reasoning: "high", flags: [], machineId } } });
+  }
+  publish({ resource: "project", value: { id: task.projectId, directoryKind: "plain", hostingAccess: "unsupported",
+    config: { name: "Troupe", primaryMachineId: "machine:m1", repository: "/workspace/notes", repositories: [] } } });
+  task.update({ managerTerminal: null, currentProfileId: "cli-profile:dev", managerMachineId: "machine:worker",
+    conversationState: { kind: "stopped" }, managerState: { kind: "known", activity: { kind: "blocked", reason: "error",
+      message: "Cross-Machine execution requires a Git repository", actions: ["relaunch"] } } });
+  control.handle("project.probeDirectory", () => ({ exists: true, kind: "plain", hasDotTroupe: false }));
+  return control;
+}
+
+async function checkPlain(page: Page, size: string, out: string) {
+  const card = page.getByRole("region", { name: "Recover Manager" });
+  await card.waitFor();
+  if (size === "800x600") {
+    await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
+    assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);
+  }
+  async function capture(scene: string, panel: Locator) {
+    for (const theme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.locator('html[data-theme="' + theme + '"]').waitFor();
+      const label = `plain-${size}-${theme}-${scene}`;
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), label + " must fit horizontally");
+      for (const control of await panel.locator(".combo-model-trigger, [role='listbox']").all()) {
+        assert.ok(await control.evaluate(el => el.scrollHeight <= el.clientHeight + 1
+          && Array.from(el.querySelectorAll(".model-id, .combo-model-caption")).every(label =>
+            label.scrollWidth <= label.clientWidth + 1 && label.scrollHeight <= label.clientHeight + 1)),
+        label + " must keep model and Machine names inside their controls");
+      }
+      await checkUiBaseline(page, label);
+      await page.screenshot({ path: join(out, label + ".png"), animations: "disabled" });
+      console.log(label);
+    }
+  }
+  await capture("chat", card);
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  const create = page.getByRole("dialog", { name: "Create Project & Team" });
+  await create.locator("#project-folder-input").fill("/workspace/notes");
+  await create.getByText(/Plain folder mode/).waitFor();
+  await capture("source", create.locator(".modal-body"));
+  const role = create.getByRole("button", { name: "RD", exact: true });
+  if (await role.getAttribute("aria-pressed") !== "true") await role.click();
+  await create.locator(".role-match-note").scrollIntoViewIfNeeded();
+  await capture("alignment", create.locator(".modal-body"));
+  const dismiss = create.locator("button[aria-label='Dismiss alignment notice']");
+  const noticeHeight = () => create.locator(".alignment-notice").evaluate(el => el.getBoundingClientRect().height);
+  const height = await noticeHeight();
+  await dismiss.click();
+  assert.ok(await dismiss.isDisabled());
+  assert.equal(await noticeHeight(), height);
+  assert.equal(await dismiss.evaluate(el => { el.focus(); return document.activeElement === el; }), false);
+  const manager = create.getByRole("button", { name: "Manager model", exact: true });
+  await manager.click();
+  const list = create.getByRole("listbox", { name: "Manager model" });
+  const locked = list.locator('[role="option"][aria-disabled="true"]');
+  await locked.click({ force: true });
+  await list.getByText(/Choose a model on the source Machine/).waitFor();
+  await locked.scrollIntoViewIfNeeded();
+  await capture("locked", list);
+  await manager.click();
+  await create.locator("#run-machine-select").selectOption("machine:empty");
+  await create.getByText(/No models enabled on/).scrollIntoViewIfNeeded();
+  assert.ok(await create.getByRole("button", { name: "Create & Start Chat" }).isDisabled());
+  await capture("empty", create.locator(".modal-body"));
+  await create.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.locator(".tree-project-row").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Edit project settings...", exact: true }).click();
+  const alert = page.locator("dialog .alignment-alert");
+  await alert.waitFor();
+  await capture("settings", page.locator("dialog .modal-body"));
+  await alert.getByRole("button", { name: /Align models/ }).click();
+  await alert.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.locator(".tree-project-row").click();
+  const home = page.getByRole("main", { name: "Project home" });
+  await home.locator(".alignment-alert").waitFor();
+  await capture("home", home.locator(".alignment-alert"));
+  await home.getByRole("button", { name: "Edit roles" }).click();
+  await alert.waitFor();
+  await capture("team", alert);
+  const dialog = page.locator("dialog.home-team-dialog");
+  await alert.getByRole("button", { name: /Align models/ }).click();
+  await dialog.getByRole("tab", { name: /Global role/ }).click();
+  await dialog.getByRole("button", { name: "Default model for RD" }).click();
+  const worker = dialog.getByRole("group", { name: "worker-remote-long-machine-name" }).getByRole("option");
+  await worker.scrollIntoViewIfNeeded();
+  assert.ok(await worker.isEnabled());
+  await capture("global", dialog);
+  await worker.click();
+  await dialog.getByRole("tab", { name: /Models/ }).click();
+  await dialog.getByRole("button", { name: "RD model 1" }).click();
+  await worker.scrollIntoViewIfNeeded();
+  assert.equal(await worker.getAttribute("aria-disabled"), "true");
+  await capture("project", dialog);
+}
+
+eachWindow(stage, check, setup, undefined, 2)
+  .then(() => eachWindow(plainStage, checkPlain, async page => {
+    await setup(page);
+    await page.addInitScript(() => localStorage.setItem("troupe.roleDefaultModels", JSON.stringify({ "role:rd": "cli-profile:dev" })));
+  }))
+  .catch(error => { console.error(error); process.exitCode = 1; });

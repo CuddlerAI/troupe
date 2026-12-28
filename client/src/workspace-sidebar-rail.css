@@ -53,6 +53,8 @@
   font-size: var(--text-xs);
   font-weight: 700;
 }
+.project-tile[data-empty] { color: var(--dim-foreground); }
+.project-tile[data-has-wait] { color: var(--foreground); }
 .project-tile:is(:hover, [aria-current], [data-context-active]) {
   background: var(--sidebar-accent);
   color: var(--foreground);
@@ -127,11 +129,10 @@
   border: 0;
 }
 
-.progress-blocked { color: var(--amber); }
+.progress-wait, .progress-blocked, .progress-idle { color: var(--amber); }
 .progress-working { color: var(--blue); }
 .progress-done { color: var(--green); }
-.progress-idle { color: var(--dim-foreground); }
-.progress-wait-calm { color: var(--muted-foreground); }
+.progress-zero { color: var(--dim-foreground); }
 .progress-all { color: var(--foreground); }
 .task-status.progress-working .running-halo {
   transform-origin: 12px 12px;
@@ -228,7 +229,6 @@
   overflow: hidden;
 }
 .sidebar-progress-bar > span { background: currentColor; border-radius: inherit; }
-.sidebar-progress-bar .progress-idle { color: color-mix(in srgb, var(--dim-foreground) 48%, var(--secondary)); }
 .progress-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
 .progress-filters button {
   background: var(--card-elevated);
@@ -242,20 +242,7 @@
   line-height: 15px;
   white-space: nowrap;
 }
-.progress-filters strong {
-  font-size: var(--text-base);
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-.wait-alert-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--amber);
-  display: inline-block;
-  flex: none;
-}
+.progress-filters strong { font-size: var(--text-base); }
 .progress-filters button:hover, .progress-filters button[aria-pressed="true"] {
   background: var(--secondary);
   color: var(--foreground);
@@ -294,20 +281,6 @@
   font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
-}
-.lane-sub-badge {
-  margin-left: auto;
-  flex: none;
-  white-space: nowrap;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  text-transform: none;
-  letter-spacing: 0;
-  color: var(--amber-foreground);
-  background: var(--amber-soft);
-  padding: 0 5px;
-  border-radius: 999px;
-  line-height: 16px;
 }
 .sidebar-task { --task-caret-width: 20px; }
 .project-focus-pane .btn.tree-caret-btn, .project-focus-pane .tree-caret-spacer {
@@ -364,7 +337,7 @@
 }
 .task-pr.merged { color: var(--green-foreground); background: var(--green-soft); }
 .task-pr[data-ci="running"] { color: var(--blue-foreground); background: var(--blue-soft); }
-.task-pr[data-ci="failed"] { font-weight: 600; box-shadow: inset 0 -2px var(--red); }
+.task-pr[data-ci="failed"] { font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 38%, transparent); }
 .mini-role-dots { gap: 3px; min-height: 13px; background: var(--secondary); }
 .mini-role-dots .dot { width: 5px; height: 5px; border: none; animation: none; }
 .mini-role-dots .dot-ring { border: 1px solid var(--dim-foreground); }
@@ -388,7 +361,7 @@
 .sidebar-task[data-status="blocked"]::before { background: var(--amber); }
 .sidebar-task[data-status="working"]::before { background: var(--blue); }
 .sidebar-task[data-status="done"]::before { background: var(--green); }
-.sidebar-task[data-status="idle"]::before { background: var(--dim-foreground); }
+.sidebar-task[data-status="idle"]::before { background: var(--amber); }
 .sidebar-task.expanded:is(:hover, :focus-within, :has(.active, [aria-current]))::before { opacity: 0.95; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar-task.expanded::before { transition: none; }
@@ -436,7 +409,6 @@
 }
 .overview-project:hover { border-color: var(--border-strong); }
 .overview-project-heading strong { font-size: var(--text-sm); }
-.overview-wait-chip { display: inline-flex; align-items: center; gap: 3px; }
 
 .project-focus-pane :is(.archived-sessions, .closed-projects, .tree-unrecognized) > summary {
   list-style: none;
@@ -523,9 +495,8 @@
   .sidebar-progress-heading { gap: 1px; }
   .progress-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .progress-filters button { flex-direction: row; gap: 4px; padding: 2px 0; }
-  .progress-filters strong { font-size: var(--text-sm); gap: 2px; }
-  .wait-alert-dot { width: 4px; height: 4px; }
-  .lane-sub-badge, .task-reason-chip { display: none; }
+  .progress-filters strong { font-size: var(--text-sm); }
+  .task-reason-chip { display: none; }
   .task-indicators:has(> .task-reason-chip:only-child) { display: none; }
   .task-grouping button { width: 19px; }
   .project-focus-pane .tree-task-row { gap: 3px; }

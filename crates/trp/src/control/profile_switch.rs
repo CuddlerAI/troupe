@@ -18,6 +18,7 @@ pub(super) async fn select(state: &Shared, input: SwitchProfile) -> Result<Value
             let profile = state.borrow().accepted.profile(&input.profile_id.0)?;
             let manager = state.borrow().accepted.manager(&session.manager_id.0)?;
             let project = state.borrow().accepted.project(&manager.project_id.0)?;
+            check_manager_target(&state.borrow(), &project, &profile)?;
             check_target(state, &project.config.primary_machine_id, &profile)?;
             if handoff::asking(&state.borrow().store.db, &session_id.0)?
                 || matches!(session.manager_state, PaneState::Switching { .. })
@@ -42,6 +43,22 @@ pub(super) async fn select(state: &Shared, input: SwitchProfile) -> Result<Value
         }
     }
     Ok(Value::Null)
+}
+
+fn check_manager_target(
+    state: &State,
+    project: &Project,
+    profile: &CliProfile,
+) -> Result<(), Fault> {
+    if projects::plain_folder(state, project)? {
+        let primary = &project.config.primary_machine_id;
+        projects::check_plain_target(
+            state,
+            primary,
+            resolve_profile_machine(&profile.config, primary),
+        )?;
+    }
+    Ok(())
 }
 
 fn check_target(state: &Shared, primary: &MachineId, profile: &CliProfile) -> Result<(), Fault> {
@@ -114,6 +131,13 @@ pub(super) fn pin(tx: &rusqlite::Transaction, pane: &mut Pane, profile: &CliProf
     Ok(())
 }
 
+fn plain_pane_primary(state: &State, wt: &Worktree) -> Result<Option<MachineId>, Fault> {
+    let session: Session = store::get(&state.store.db, "session", &wt.session_id.0)?;
+    let manager = state.accepted.manager(&session.manager_id.0)?;
+    let project = state.accepted.project(&manager.project_id.0)?;
+    Ok(projects::plain_folder(state, &project)?.then_some(project.config.primary_machine_id))
+}
+
 async fn select_pane(
     state: &Shared,
     id: PaneId,
@@ -121,11 +145,13 @@ async fn select_pane(
     restart: Option<&str>,
 ) -> Result<Value, Fault> {
     let pane: Pane = store::get(&state.borrow().store.db, "pane", &id.0)?;
-    refuse_pane_while_archiving(state, &pane)?;
+    let wt = refuse_pane_while_archiving(state, &pane)?;
     launch::ensure_not_stopping(&state.borrow().store.db, &id)?;
-    let retry = pane.transfer_progress.as_ref().is_some_and(|p| {
-        p.pause_reason.is_some() && p.target_profile_id.as_ref() == Some(target_id)
-    });
+    let progress = pane
+        .transfer_progress
+        .as_ref()
+        .filter(|p| p.pause_reason.is_some() && p.target_profile_id.as_ref() == Some(target_id));
+    let retry = progress.is_some();
     if pane.role.is_none()
         || matches!(pane.state, PaneState::Closed)
         || (!retry
@@ -139,12 +165,12 @@ async fn select_pane(
             "This Pane cannot switch CLI Profile right now".into(),
         ));
     }
-    if retry
-        && pane
-            .transfer_progress
-            .as_ref()
-            .is_some_and(|p| matches!(p.stage, TransferStage::CleanupSource))
-    {
+    let plain_primary = plain_pane_primary(&state.borrow(), &wt)?;
+    let primary = plain_primary.as_ref().unwrap_or(&wt.primary_machine_id);
+    if let (Some(primary), Some(target)) = (&plain_primary, progress) {
+        projects::check_plain_target(&state.borrow(), primary, &target.target_machine_id)?;
+    }
+    if progress.is_some_and(|p| matches!(p.stage, TransferStage::CleanupSource)) {
         writer_handoff::cleanup(state, &id).await?;
         return Ok(json!(store::get::<Pane>(
             &state.borrow().store.db,
@@ -152,6 +178,18 @@ async fn select_pane(
             &id.0
         )?));
     }
+    let mut team = panes::working_team(&wt)?;
+    let profile = match team.cli_profiles.iter().position(|p| p.id == *target_id) {
+        Some(index) => team.cli_profiles.remove(index),
+        None => state.borrow().accepted.profile(&target_id.0)?,
+    };
+    let bound = resolve_profile_machine(&profile.config, primary);
+    let machine = if let Some(primary) = &plain_primary {
+        projects::check_plain_target(&state.borrow(), primary, bound)?;
+        primary.clone()
+    } else {
+        progress.map_or(bound, |p| &p.target_machine_id).clone()
+    };
     let pending_writer = writer_handoff::in_flight(&state.borrow().store.db, &id)?;
     if retry
         && !pending_writer
@@ -168,23 +206,7 @@ async fn select_pane(
         }
         return launch::relaunch(state, id).await;
     }
-    let wt: Worktree = store::get(&state.borrow().store.db, "worktree", &pane.worktree_id.0)?;
-    let mut team = panes::working_team(&wt)?;
-    let profile = match team.cli_profiles.iter().position(|p| p.id == *target_id) {
-        Some(index) => team.cli_profiles.remove(index),
-        None => state.borrow().accepted.profile(&target_id.0)?,
-    };
-    let primary = &wt.primary_machine_id;
     check_target(state, primary, &profile)?;
-    let machine = if retry {
-        pane.transfer_progress
-            .as_ref()
-            .unwrap()
-            .target_machine_id
-            .clone()
-    } else {
-        resolve_profile_machine(&profile.config, primary).clone()
-    };
     if let Some(old) = restart
         && (pending_writer
             || pane.machine_id == machine
@@ -318,6 +340,7 @@ pub(super) async fn resume_manager(state: &Shared, id: SessionId) -> Result<Valu
         0,
     )?;
     let (_, target) = choice.selected.context("No available CLI Profile")?;
+    check_manager_target(&state.borrow(), &project, target)?;
     if session.current_profile_id.as_ref() == Some(&target.id) && session.manager_terminal.is_some()
     {
         session.manual_profile_id = None;
@@ -336,7 +359,7 @@ pub(super) async fn resume_manager(state: &Shared, id: SessionId) -> Result<Valu
 
 pub(super) async fn resume_pane(state: &Shared, id: PaneId) -> Result<Value, Fault> {
     let pane: Pane = store::get(&state.borrow().store.db, "pane", &id.0)?;
-    refuse_pane_while_archiving(state, &pane)?;
+    let wt = refuse_pane_while_archiving(state, &pane)?;
     launch::ensure_not_stopping(&state.borrow().store.db, &id)?;
     if matches!(pane.state, PaneState::Closed | PaneState::Switching { .. })
         || pane
@@ -349,19 +372,22 @@ pub(super) async fn resume_pane(state: &Shared, id: PaneId) -> Result<Value, Fau
             "This Pane cannot resume automatic selection during a Handoff".into(),
         ));
     }
-    let wt: Worktree = store::get(&state.borrow().store.db, "worktree", &pane.worktree_id.0)?;
+    let plain_primary = plain_pane_primary(&state.borrow(), &wt)?;
+    let primary = plain_primary.as_ref().unwrap_or(&wt.primary_machine_id);
     let team = panes::working_team(&wt)?;
     let order = hot_switch::role_order(&team, &pane).context("Missing Role order")?;
-    let choice = profile_order::select(
-        &state.borrow(),
-        &wt.primary_machine_id,
-        &team.cli_profiles,
-        order,
-        0,
-    )?;
+    let choice = profile_order::select(&state.borrow(), primary, &team.cli_profiles, order, 0)?;
     let (index, target) = choice.selected.context("No available CLI Profile")?;
-    let target_machine = resolve_profile_machine(&target.config, &wt.primary_machine_id);
-    let same_machine = target_machine == &pane.machine_id;
+    let bound = resolve_profile_machine(&target.config, primary);
+    let (target_machine, same_machine) = if let Some(primary) = &plain_primary {
+        projects::check_plain_target(&state.borrow(), primary, bound)?;
+        (
+            primary,
+            projects::on_primary(&state.borrow(), primary, &pane.machine_id)?,
+        )
+    } else {
+        (bound, bound == &pane.machine_id)
+    };
     let previous_progress = json!(pane.transfer_progress);
     if !same_machine {
         panes::move_to_profile(

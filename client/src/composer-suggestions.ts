@@ -83,11 +83,13 @@ function ranked(group: Suggestion[], query: string) {
 
 export function orderedSuggestionGroups(
   trigger: Extract<ComposerTrigger, { kind: "slash" | "skill" }>, suggestions: ConversationSuggestions,
+  configAction?: "init" | "update",
 ): { label: "Commands" | "Skills"; rows: Suggestion[] }[] {
   const commands: Suggestion[] = trigger.kind === "slash" && trigger.atPromptStart
     ? suggestions.commands.map(command => ({ ...command, kind: "command", source: "builtIn" }))
     : [];
-  const skills: Suggestion[] = suggestions.skills.map(skill => {
+  const offerConfig = trigger.atPromptStart && configAction;
+  const skills: Suggestion[] = suggestions.skills.filter(skill => !offerConfig || skill.name !== "troupe-config").map(skill => {
     const packName = skill.source === "pack" ? skill.packName?.trim() : undefined;
     return {
       kind: "skill",
@@ -97,6 +99,12 @@ export function orderedSuggestionGroups(
       ...(packName ? { packName } : {}),
     };
   });
+  if (offerConfig) {
+    skills.push({
+      kind: "skill", source: "builtIn", name: `troupe-config ${configAction}`,
+      description: configAction === "init" ? "Prepare an initial .troupe/ pull request." : "Prepare a pull request for .troupe/ changes.",
+    });
+  }
   const query = trigger.query.toLowerCase();
   const groups = [
     { label: "Commands" as const, rows: ranked(commands, query) },

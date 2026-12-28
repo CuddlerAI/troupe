@@ -81,3 +81,15 @@ test("both terminal readers use the selected profile for every SSH call", async 
   assert.equal(await readPreparation("primary/t1", "wt:demo", { PATH: env.PATH }, profile), "build\nexit 19\n");
   assert.equal(await readManagerTerminal("primary/m1", "session:demo", { PATH: env.PATH }, profile), "● Reading login page\n");
 });
+
+test("local control reads both terminal types without SSH, checks labels and honors cancellation", async t => {
+  const { PATH } = await controlHost(t);
+  await rm(join(PATH, "ssh"));
+  const env = { HOME: PATH, PATH, TROUPE_HC_SESSION: "tp-read", HC_SESSION: "unrelated", HC_SOCKET: "wrong", EXPECTED_SESSION: "tp-read" };
+  const target = { name: "This machine", id: "local", kind: "local", host: "dev" } as const;
+  assert.equal(await readPreparation("primary/t1", "wt:demo", env, target), "build\nexit 19\n");
+  assert.match(await readManagerTerminal("primary/m1", "session:demo", env, target), /Reading login page/);
+  await assert.rejects(readPreparation("primary/t1", "wt:other", env, target), /does not match/);
+  await assert.rejects(readManagerTerminal("primary/m1", "session:other", env, target), /does not match/);
+  await assert.rejects(readManagerTerminal("primary/m1", "session:demo", env, target, AbortSignal.abort()));
+});

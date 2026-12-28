@@ -12,15 +12,17 @@ import { Icon } from "./icons";
 import { findMachine, machineLabel, useControlMachineId } from "./machine-label";
 import { getTopModalDialog, subscribeModalDialogs } from "./modal-dialog";
 import { buildModelOptions } from "./model-spec";
+import { alignedRoles, AlignmentAlert, alignManagerModels, modelConflicts } from "./plain-folder-models";
 import { formatRelativeTime } from "./relative-time";
 import { ProjectBoardStore } from "./project-board-store";
 import { ProjectHomeTeam, type TeamDraft } from "./project-home-team";
-import type { RepoConfigEdit } from "./repo-config";
+import { openRepoConfigTask, type RepoConfigEdit } from "./repo-config";
 import { RepoCommandApprovals, RepoConfigMigration, RepoConfigStatus } from "./repo-config-ui";
 import type { Notify } from "./toast-stack";
 import { useRequest } from "./use-request";
 import { WidgetCanvas } from "./widget-canvas";
 import { WidgetLibrary } from "./widget-library";
+import { isGitProject } from "./workspace-sidebar";
 
 type Editor = { kind: "branch"; target: string; revision: number } | ({ kind: "team" } & TeamDraft);
 
@@ -165,6 +167,7 @@ export function ProjectHome({
   const { board, optimisticLayout, error, loading, saving, lastSaved } = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const creation = useRequest();
+  const alignment = useRequest();
   const [initializing, setInitializing] = useState<Project | null>(null);
   const [repoProject, setRepoProjectState] = useState<{ from: Project; value: Project } | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -224,6 +227,26 @@ export function ProjectHome({
   const entries = board ? boardHistory(board) : [];
 
   const taskManager = board?.managers.find(item => item.id === managerId) ?? board?.managers[0];
+  const configManager = migrationProject.repoConfigMode === "repo" ? manager : board?.managers[0];
+  const configManagerId = configManager && teams.has(configManager.config.defaultTeamId) ? configManager.id : undefined;
+  const creatingConfigTask = useRef(false);
+  const configTask = isGitProject(migrationProject) ? {
+    key: JSON.stringify([branchTarget, branch, board?.revision, migrationProject.repoConfigFingerprint, configManagerId]),
+    branch: branch || "the integration branch",
+    ready: !!board || !loading,
+    busy: saving || creation.busy || !board,
+    missingManager: !!board && !configManagerId,
+    start(action: "init" | "update", button: HTMLButtonElement) {
+      if (!configManagerId || saving || creation.busy || creatingConfigTask.current) return;
+      creatingConfigTask.current = true;
+      void creation.run(async () => {
+        const name = action === "init" ? "Initialize .troupe/" : "Update .troupe/";
+        const session = await client.createSession({ managerId: configManagerId, name });
+        if (button.isConnected) openRepoConfigTask(client, session.id, action, openSession);
+      }).finally(() => { creatingConfigTask.current = false; });
+    },
+  } : undefined;
+
   function startWidgetTask(guardElement: Element | null) {
     if (!taskManager || creation.busy) return;
     void creation.run(async () => {
@@ -451,6 +474,7 @@ export function ProjectHome({
     ] : []),
   ];
 
+  const profiles = buildModelOptions(snapshot, controlId, primaryMachineId, project.directoryKind);
   const teamManagers = board?.managers ?? snapshot.managers.filter(item => item.projectId === project.id);
   const teamMap = board ? teams : new Map(snapshot.teams.map(item => [item.id, item]));
   if (editor?.kind === "team" && !teamMap.has(editor.team.id)) teamMap.set(editor.team.id, editor.team);
@@ -570,10 +594,24 @@ export function ProjectHome({
           </div>
         </div>
       </div>
-      {migrationProject.repoConfigMode === "repo" && <RepoConfigStatus client={client} project={currentProject} board={board ?? undefined} onProject={updated => { void applyRepoProject(updated, true); }} />}
+      {migrationProject.repoConfigMode === "repo" && <RepoConfigStatus client={client} project={currentProject} board={board ?? undefined}
+        task={configTask} onProject={updated => { void applyRepoProject(updated, true); }} />}
     </header>
     {notices}
-    <RepoConfigMigration client={client} project={migrationProject} roles={snapshot.roles} onEdit={editRepoSetting} onPending={setInitializing}
+    {project.directoryKind === "plain" && teamManagers.map(item => {
+      const current = snapshot.managers.find(entry => entry.id === item.id) ?? item;
+      const roles = teamMap.get(current.config.defaultTeamId)?.config.roles ?? [];
+      const { managerLocked, teamLocked, subject } = modelConflicts(profiles, current.config.cliOrder, roles);
+      return subject && <AlignmentAlert key={current.id} subject={current.config.name + " · " + subject}
+        options={profiles} machineName={machineName} busy={alignment.busy || saving || !board}
+        onAlign={() => void alignment.run(async () => {
+          if (!board) return;
+          if (teamLocked && !await store.updateTeam(current.id, alignedRoles(profiles, roles), board.revision)) return;
+          if (managerLocked) await alignManagerModels(client, current.id, profiles);
+        })} />;
+    })}
+    {alignment.error && <div className="home-feedback" role="alert">{alignment.error}</div>}
+    <RepoConfigMigration client={client} project={migrationProject} task={configTask} roles={snapshot.roles} onEdit={editRepoSetting} onPending={setInitializing}
       onProject={updated => { void applyRepoProject(updated, true); }} />
     {migrationProject.repoConfigMode === "repo" && <RepoCommandApprovals client={client} project={currentProject} onProject={updated => { void applyRepoProject(updated, false); }} compact />}
     {creation.error && !library && <div className="home-feedback" role="alert">{creation.error}</div>}
@@ -609,7 +647,7 @@ export function ProjectHome({
       roleDefaultModels={roleDefaultModels}
       onRoleDefaultModelChange={onRoleDefaultModelChange}
       catalog={snapshot.roles}
-      profiles={buildModelOptions(snapshot, controlId, primaryMachineId)}
+      profiles={profiles}
       preferredMachineId={machine?.id ?? primaryMachineId}
       boardReady={Boolean(board)}
       retrying={loading}

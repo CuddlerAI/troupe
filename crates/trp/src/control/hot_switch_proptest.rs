@@ -39,6 +39,7 @@ fn valid_session() -> Session {
         context_usage: None,
         quota_limit: None,
         reply_started_at: None,
+        last_activity_at: None,
         manager_state: PaneState::Known {
             activity: Activity::Idle,
         },

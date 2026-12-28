@@ -1,10 +1,39 @@
-import type { ArchiveRecord, Entity, Layout, Pane, Session, Team, Worktree } from "../src/generated/contract";
+import type { ArchiveRecord, ConversationEntry, Entity, Layout, Pane, Session, Team, Worktree } from "../src/generated/contract";
 import { FakeControl, type TranscriptRecord } from "./fake-control";
 
 export const startingManager: Pick<Session, "managerTerminal" | "conversationState" | "managerState" | "managerMachineId" | "currentProfileId"> = {
   managerTerminal: null, conversationState: { kind: "stopped" }, managerState: { kind: "unknown", reason: "startup", lastLines: [] },
   managerMachineId: "machine:primary", currentProfileId: "cli-profile:dev",
 };
+
+export function replyingHistory() {
+  const task = sessionScenario();
+  const replyStartedAt = "2026-12-22T07:00:00Z";
+  const { id: sessionId } = task.update({ conversationState: { kind: "replying" }, replyStartedAt,
+    currentProfileId: "cli-profile:dev", managerMachineId: "machine:primary" });
+  const entry = (id: string, turnId: string, content: ConversationEntry["content"], createdAt = replyStartedAt): ConversationEntry =>
+    ({ id, sessionId, turnId, content, createdAt });
+  const before = "2026-12-22T06:59:00Z";
+  const older = [
+    entry("older", "old", { kind: "user", text: "Check the logs." }, before),
+    entry("delegate", "old", { kind: "subagent", stepId: "logs", text: "Read logs" }, before),
+  ];
+  const latest = Array.from({ length: 100 }, (_, i) =>
+    entry("relay:" + i, "current", { kind: "manager", text: "Relay " + i + " is online.", options: [] }));
+  latest[0] = entry("request", "current", { kind: "user", text: "Run the checks." });
+  latest[50] = entry("late", "old", { kind: "subagentResult", stepId: "logs", head: "Logs read", truncated: false, omittedBytes: 0 });
+  latest[99] = entry("running", "current", { kind: "command", stepId: "checks", command: "cargo test", running: true,
+    head: "", truncated: false, omittedBytes: 0 });
+  let release: (() => void) | undefined;
+  task.control.handle("conversation.read", ({ cursor }) => {
+    if (cursor) release = task.control.holdOnce("conversation.read");
+    return { entries: cursor ? older : latest, totalEntries: latest.length + older.length, nextCursor: cursor ? null : "older" };
+  });
+  return { ...task, latest, older, replyStartedAt, async prepend() {
+    await task.control.until(() => !!release);
+    release!();
+  } };
+}
 
 export function sessionScenario(control = new FakeControl()) {
   const publish = (entity: Entity) => control.emit({ kind: "domainChanged", change: { operation: "upsert", entity } });

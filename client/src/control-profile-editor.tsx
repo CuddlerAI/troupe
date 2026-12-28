@@ -1,4 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
+import { ModalDialog } from "./modal-dialog";
+import { LocalPanel } from "./local-control";
+import { Icon } from "./icons";
 import { useConfirmDialog } from "./confirm-dialog";
 import { decodePairingCode, tailscaleUnavailable, validateProfileInput, type ControlProfileInput, type ControlState,
   type LocalSshHost, type TailscaleDiscovery } from "./control-profiles";
@@ -6,6 +10,14 @@ import type { ControlConnections } from "./connection-status";
 
 export function sshAddress(target: Pick<ControlProfileInput, "host" | "user" | "port">) {
   return [target.user && target.user + "@", target.host, target.port && " · port " + target.port].filter(Boolean).join("");
+}
+
+export function switchChoices(state: ControlState) {
+  const local = state.target?.kind === "local";
+  return [
+    { id: "local", name: "This machine", address: local ? "Direct local · Connected" : "Direct local" },
+    ...state.profiles.map(profile => ({ id: profile.id, name: profile.name, address: sshAddress(profile) })),
+  ];
 }
 
 export function ProfileNotice({ state }: { state: ControlState }) {
@@ -133,8 +145,22 @@ function TailscaleDevices({ discovery, refresh, save, edit }: {
   </div>;
 }
 
-export function ProfileEditor({ control, disabled = false, onConnect, onEditing }: {
-  control: ControlConnections; disabled?: boolean; onConnect?(): void; onEditing?(editing: boolean): void;
+export function ManageConnections({ control, close }: { control: ControlConnections; close(): void }) {
+  const [busy, setBusy] = useState(false);
+  return createPortal(<ModalDialog className="sm" aria-label="Manage connections" onDismiss={close} busy={busy}>
+    <header className="modal-head">
+      <strong>Manage connections</strong>
+      <button type="button" className="btn-secondary btn-sm" disabled={busy} onClick={close}>Close</button>
+    </header>
+    <div className="modal-body">
+      <ProfileNotice state={control.state} />
+      <ProfileEditor control={control} onConnect={close} onBusy={setBusy} />
+    </div>
+  </ModalDialog>, document.body);
+}
+
+export function ProfileEditor({ control, disabled = false, onConnect, onEditing, onBusy }: {
+  control: ControlConnections; disabled?: boolean; onConnect?(): void; onEditing?(editing: boolean): void; onBusy?(busy: boolean): void;
 }) {
   const { confirm, dialog } = useConfirmDialog();
   const [tab, setTab] = useState<Tab>("Saved");
@@ -183,11 +209,18 @@ export function ProfileEditor({ control, disabled = false, onConnect, onEditing 
     <div className="control-tabs" role="tablist" aria-label="Connection source">{tabs.map(item =>
       <button key={item} role="tab" aria-selected={tab === item} aria-controls={id} onClick={() => changeTab(item)}>{item}</button>)}</div>
     <div id={id} role="tabpanel" aria-label={tab}>
-      {tab === "Saved" && (control.state.profiles.length ? <div className="control-rows">
+      {tab === "Saved" && <>
+        <LocalPanel key={control.state.scope} control={control} connected={!!onConnect}
+          onBusy={value => { setBusy(value); onBusy?.(value); onEditing?.(value); }}
+          onSelected={next => { control.onChanged(next); onConnect?.(); }} />
+        <h3 className="remote-heading">Saved remote connections <span>{control.state.profiles.length}</span></h3>
+        {control.state.profiles.length ? <div className="control-rows">
         {control.state.profiles.map(profile => <div className="control-row" key={profile.id}>
           <div><strong>{profile.name}</strong><small>{sshAddress(profile)}</small></div>
           <span className="control-actions">
-            <button className="btn-secondary btn-sm" aria-label={`Connect to ${profile.name}`} onClick={() => void connect(() => control.api.selectProfile(profile.id))}>Connect</button>
+            {onConnect && !control.state.override && profile.id === control.state.activeProfileId
+              ? <span className="badge badge-green"><Icon name="check" size={14} />Active</span>
+              : <button className="btn-secondary btn-sm" aria-label={`Connect to ${profile.name}`} onClick={() => void connect(() => control.api.selectProfile(profile.id))}>Connect</button>}
             <button className="btn-ghost btn-sm" aria-label={`Edit ${profile.name}`} onClick={() => changeTab("Manual", profile)}>Edit</button>
             <button className="btn-ghost btn-sm" aria-label={`Delete ${profile.name}`} onClick={() => confirm({
               title: "Delete saved connection", message: `Delete the saved control connection "${profile.name}" (${sshAddress(profile)})?`,
@@ -197,7 +230,8 @@ export function ProfileEditor({ control, disabled = false, onConnect, onEditing 
               changeTab("Saved");
             })}>Delete</button>
           </span>
-        </div>)}</div> : <p>No saved connections. Choose an SSH host or Tailscale device, enter connection details manually, or paste a pairing code.</p>)}
+        </div>)}</div> : <p className="remote-empty">No saved remote connections. Choose an SSH host or Tailscale device, enter details manually, or paste a pairing code.</p>}
+      </>}
       {tab === "Manual" && <ManualForm key={editing?.id ?? "new"} initial={editing} save={save} />}
       {tab === "SSH config" && <LocalHosts control={control} save={save} />}
       {tab === "Tailscale" && <TailscaleDevices discovery={discovery} refresh={() => void refreshTailscale()}

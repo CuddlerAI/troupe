@@ -51,7 +51,7 @@ async function downloadFile(directory: string, update: DesktopRelease, signal: A
     const hash = createHash("sha256");
     let received = 0;
     try {
-      for await (const bytes of releaseBytes(update.downloadUrl, signal)) {
+      for await (const bytes of releaseBytes(update, signal)) {
         signal.throwIfAborted();
         received += bytes.length;
         if (received > update.asset.size) throw new UpdateError("Installer size exceeds the release manifest.");
@@ -89,7 +89,8 @@ export class DesktopUpdater {
   getState() { return this.state; }
 
   releasePage(targetTag?: string) {
-    return targetTag === undefined ? this.state.update?.releaseUrl : releasePage(targetTag, this.config.baseUrl);
+    if (targetTag === undefined || targetTag === this.state.update?.tag) return this.state.update?.releaseUrl;
+    return releasePage(targetTag, this.config.baseUrl, this.config.releaseRepo);
   }
 
   subscribe(listener: (state: DesktopUpdateState) => void) {
@@ -153,16 +154,17 @@ export class DesktopUpdater {
     if (!known) this.publish({ status: "checking", manualCheck: manual });
     const checkSignal = AbortSignal.any([signal, AbortSignal.timeout(this.config.checkTimeoutMs ?? 15000)]);
     const update = await latestRelease(this.config, tag, checkSignal);
-    signal.throwIfAborted();
+    checkSignal.throwIfAborted();
     if (known && !manual && !tag && (!update || gt(previous.update.version, update.version))) return;
     const reusable = previous.status === "downloaded" && update?.tag === previous.update.tag
+      && update.asset.filename === previous.update.asset.filename
       && update.asset.sha256 === previous.update.asset.sha256 && update.asset.size === previous.update.asset.size
       && await this.installerValid(previous, signal);
     signal.throwIfAborted();
     if (known && !manual && !tag && (this.state !== previous || (this.opening && !this.opening.signal.aborted))) return;
     this.pinnedTag = tag;
     const checked = { lastCheckedAt: new Date().toISOString(), manualCheck: manual };
-    if (reusable) this.publish({ ...checked, status: "downloaded", update: previous.update, installerPath: previous.installerPath });
+    if (reusable) this.publish({ ...checked, status: "downloaded", update, installerPath: previous.installerPath });
     else if (update) this.publish({ ...checked, status: "available", update });
     else this.publish({ ...checked, status: "upToDate" });
     return update;

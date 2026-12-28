@@ -318,6 +318,10 @@ function stage() {
   }));
   const shared: Project = { ...project, commandApprovals: [], config: { ...project.config,
     name: "Troupe Desktop Application Quality and Release Coordination for All Supported Platforms", integrationBranch } };
+  let detached = false;
+  control.handle("project.repoConfigStatus", () => detached
+    ? { state: "missing", changedFiles: 0 }
+    : board.integrationBranch === integrationBranch ? { state: "changed", changedFiles: 2 } : { state: "same", changedFiles: 0 });
   control.handle("project.reloadRepoConfig", () => {
     board = { ...board, integrationBranch };
     publish({ resource: "project", value: { ...project, id: "project:second", config: {
@@ -327,12 +331,19 @@ function stage() {
     return shared;
   });
   control.handle("project.detachRepoConfig", () => {
+    detached = true;
     const local: Project = { id: projectId, config: shared.config, hostingAccess: "ready", directoryKind: "git", repoConfigMode: "local" };
     publish({ resource: "project", value: local });
     return local;
   });
-  control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", hasDotTroupe: true }));
+  let hasDotTroupe = false;
+  control.handle("project.probeDirectory", () => {
+    const probe = { exists: true, kind: "git" as const, hasDotTroupe };
+    hasDotTroupe = true;
+    return probe;
+  });
   control.handle("project.attachRepoConfig", () => {
+    detached = false;
     publish({ resource: "project", value: shared });
     return shared;
   });
@@ -960,8 +971,8 @@ async function checkApprovals(page: Page, home: Locator, size: string, out: stri
   const conversation = draft.getByRole("region", { name: "Manager conversation" });
   const prompt = draft.getByRole("textbox", { name: "Message to Manager" });
   await prompt.waitFor();
-  assert.ok(await usesColorToken(page.locator(".task-status.progress-idle"), "color", "--dim-foreground"),
-    "Use the dim foreground for the Idle task icon");
+  assert.ok(await usesColorToken(page.locator(".task-status.progress-idle"), "color", "--amber"),
+    "Use Wait amber for the new draft's dashed circle");
   assert.match(await prompt.inputValue(), /quality board/i);
   const archiveDraft = await taskMenuItem(page, "Archive draft");
   await archiveDraft.click({ trial: true });
@@ -1097,6 +1108,8 @@ async function check(page: Page, size: string, out: string) {
   assert.match(await home.innerText(), /dev-box/i);
   assert.match(await home.innerText(), /online/i);
   await home.getByText(".troupe/", { exact: true }).waitFor();
+  await home.getByText("Matches main", { exact: true }).waitFor();
+  assert.equal(await home.getByRole("button", { name: "Update .troupe/" }).count(), 0);
   await home.getByText("Repository command approval", { exact: true }).waitFor();
   await home.getByText("Branch differs", { exact: true }).waitFor();
   assert.equal(await home.locator(".home-undo").count(), 0);
@@ -1419,6 +1432,7 @@ async function check(page: Page, size: string, out: string) {
   const sharing = home.getByText(/2 Projects share/);
   await sharing.waitFor();
   await editBranch.filter({ hasText: "integration/desktop-application" }).waitFor();
+  await home.getByRole("button", { name: "Update .troupe/" }).waitFor();
   await fits(page, editBranch, editTeam, home.locator("h1"), sharing);
   await captureConfig("shared", home.locator(".repo-config-status"));
   await editTeam.click();
@@ -1432,6 +1446,9 @@ async function check(page: Page, size: string, out: string) {
   await home.getByRole("button", { name: "Detach to local" }).click();
   await captureConfig("detach", home.locator(".repo-config-status"));
   await home.getByRole("button", { name: "Confirm detach" }).click();
+  await home.getByRole("button", { name: "Initialize .troupe/" }).waitFor();
+  await captureConfig("init", home.locator(".repo-config-migration"));
+  await home.getByRole("button", { name: "Refresh .troupe/ comparison" }).click();
   const existing = home.getByRole("button", { name: "Use existing .troupe/" });
   await existing.waitFor();
   await captureConfig("attach", home.locator(".repo-config-migration"));

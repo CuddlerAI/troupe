@@ -6,6 +6,17 @@ if [[ $(uname -s) != Darwin ]]; then
   exit 1
 fi
 
+valid_release_repo() {
+  local LC_ALL=C
+  [[ $1 =~ ^[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ && $1 != ./* && $1 != */. && $1 != *..* ]]
+}
+
+export TROUPE_RELEASE_REPO=${TROUPE_RELEASE_REPO:-CuddlerAI/troupe}
+if ! valid_release_repo "$TROUPE_RELEASE_REPO"; then
+  echo "TROUPE_RELEASE_REPO must be owner/repo using ASCII letters, digits, '.', '_' or '-' without '.' segments or '..'." >&2
+  exit 1
+fi
+
 cd "$(dirname "$0")/.."
 version=$(node scripts/check-version-sync.mjs)
 arch=$(node -p 'process.arch')
@@ -26,7 +37,8 @@ install -m 755 "$binary" "$stage/trp"
 cp package.json "$stage/app/"
 cp dist/{index.html,favicon.svg,renderer.js,renderer.css,preload.js,style.css} "$stage/app/dist/"
 main=$(node -p "require('./package.json').main")
-esbuild src/main.ts --bundle --platform=node --external:electron --outfile="$stage/app/$main"
+esbuild src/main.ts --bundle --platform=node --external:electron --outfile="$stage/app/$main" \
+  --define:__TROUPE_RELEASE_REPO__="\"$TROUPE_RELEASE_REPO\""
 
 sign=()
 if [[ -n ${TROUPE_MAC_SIGN_IDENTITY:-} || -n ${TROUPE_MAC_NOTARY_PROFILE:-} ]]; then

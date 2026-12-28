@@ -1,4 +1,5 @@
 const paths = {
+  lightbulb: "M8 15c-1-2-3-3-3-7a7 7 0 0 1 14 0c0 4-2 5-3 7ZM9 18h6m-5 3h4",
   folder: "M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
   file: "M6 3h7l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM13 3v5h5M8 13h8M8 17h5",
   code: "m8 8-4 4 4 4m8-8 4 4-4 4m-5 2 2-12",
@@ -26,6 +27,7 @@ const paths = {
   list: "M3 5h1M8 5h13 M3 12h1M8 12h13 M3 19h1M8 19h13",
   message: "M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4V6Z",
   archive: "M3 4h18v4H3Z M5 8v12h14V8 M10 12h4",
+  lock: "M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z M12 7v5l3 2",
   refresh: "M20 5v5h-5M20 10a8 8 0 1 0-.9 7",
   "arrow-left": "M20 12H4m7-7-7 7 7 7",

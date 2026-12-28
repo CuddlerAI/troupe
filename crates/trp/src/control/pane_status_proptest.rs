@@ -1040,6 +1040,7 @@ fn build_session(phase: SimplePhase, manager_state: SimplePaneState) -> Session 
         context_usage: None,
         quota_limit: None,
         reply_started_at: None,
+        last_activity_at: None,
         manager_state: manager_state.into_pane_state("mgr"),
         current_profile_id: None,
         cli_sessions: vec![],

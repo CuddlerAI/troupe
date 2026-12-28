@@ -1,3 +1,5 @@
+pub(super) mod export;
+pub(super) mod status;
 mod transfer;
 
 use super::{Catalog, Fault, Kind, State, params};
@@ -804,6 +806,7 @@ pub(super) async fn change(
                 return Err(conflict(0));
             }
             let mut catalog = previous.clone();
+            super::sessions::check_profile_edit(&s, &catalog, kind, &op, &args)?;
             let saved = catalog.run_without_write(kind, &op, &args)?;
             let (id, changed) = if op == "create" {
                 let id = saved["id"]

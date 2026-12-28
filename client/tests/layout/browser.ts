@@ -222,6 +222,10 @@ export async function eachWindow(control: () => FakeControl, check: (page: Page,
           },
           panes: { attach() { return { input() {}, resize() {}, focus() {}, credit() {}, resync() {}, close() {} }; } },
           open(receive: unknown, ended: (reason: string, kind?: string) => void) {
+            if (page.localControlStopped) {
+              queueMicrotask(() => ended("The control plane is not listening.", "controlNotRunning"));
+              return { write() {}, close() {} };
+            }
             if (page.controlLoginRequired) {
               queueMicrotask(() => ended("SSH authentication failed", "authFailed"));
               return { write() {}, close() {} };

@@ -295,6 +295,53 @@ async function moveStage(t: TestContext, controlMachineId?: string) {
   return { control, a, reviewer: reviewerPane, container, leaf, entry, option };
 }
 
+test("archive freeze discards the Pane close confirmation when blocked preflight restores editing", async t => {
+  const { control, a, container } = await moveStage(t);
+  const worktree = a.store.getState().snapshot.worktrees[0];
+  control.handle("pane.close", () => { throw new FakeRpcError("rd is working", 1003); });
+  await press(buttons(container, "Close pane")[0]);
+  confirmationDialog();
+  await act(async () => upsert(control, { resource: "worktree", value: { ...worktree,
+    archiveProgress: { status: "running", step: "preflight" } } }));
+  assert.equal(buttons(container, "Close pane").length, 0);
+  await act(async () => upsert(control, { resource: "worktree", value: { ...worktree,
+    archiveProgress: { status: "blocked", step: "preflight", reason: "Check PRs", waitingMachineId: null } } }));
+  assert.ok(buttons(container, "Close pane")[0]);
+  assert.ok(!document.querySelector("dialog.confirm-dialog[open]"));
+});
+
+test("early abandonment locks Worktree terminal edits while retaining local zoom", async t => {
+  const { control, a, reviewer, container, entry } = await moveStage(t);
+  const { sessions, worktrees } = a.store.getState().snapshot;
+  await act(async () => {
+    upsert(control, { resource: "worktree", value: { ...worktrees[0], archiveProgress: {
+      status: "blocked", step: "preflight", reason: "Check PRs", waitingMachineId: null,
+    } } });
+    upsert(control, { resource: "pane", value: { ...reviewer, automaticModel: false, state: {
+      kind: "known", activity: { kind: "blocked", reason: "error", message: "Stopped", actions: ["resume", "relaunch", "nextLevel"] },
+    } } });
+  });
+  assert.equal(entry(reviewer.name).disabled, false);
+  assert.match(container.textContent!, /Return to auto/);
+  assert.match(container.textContent!, /Swap/);
+  const saves = () => control.requests.filter(r => r.method === "worktree.update").length;
+  const before = saves();
+  const divider = container.querySelector("[role=separator]")!;
+  divider.parentElement!.getBoundingClientRect = () => new window.DOMRect(0, 0, 1000, 500);
+  await act(async () => {
+    divider.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, clientX: 500 }));
+    window.dispatchEvent(new window.PointerEvent("pointermove", { clientX: 300 }));
+  });
+  assert.equal(divider.getAttribute("aria-valuenow"), "30");
+  await act(async () => upsert(control, { resource: "session", value: { ...sessions[0], phase: "abandoning" } }));
+  await act(async () => { window.dispatchEvent(new window.PointerEvent("pointerup")); });
+  assert.equal(saves(), before);
+  assert.equal(divider.getAttribute("aria-valuenow"), "50");
+  assert.equal(entry(reviewer.name).disabled, true);
+  assert.doesNotMatch(container.textContent!, /Add role|Split shell|Swap|Flip|Close pane|Return to auto|Resume|Relaunch|Next tier/);
+  assert.equal(buttons(container, "Zoom").length, 2);
+});
+
 test("writer and reader headers select a CLI Profile by Machine", async t => {
   const { control, reviewer, leaf, entry, option } = await moveStage(t);
   control.handle("cliProfile.switch", () => null);

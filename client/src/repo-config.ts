@@ -1,5 +1,13 @@
 import type { Project, Role } from "./generated/contract";
+import type { ControlClient } from "./control-client";
+import { editMessage, sendMessage } from "./conversation-drafts";
 import { RpcError } from "./rpc";
+
+export function openRepoConfigTask(client: ControlClient, sessionId: string, action: "init" | "update", openSession: (id: string) => void) {
+  editMessage(sessionId, `$troupe-config ${action}`);
+  openSession(sessionId);
+  void sendMessage(client, sessionId);
+}
 
 export function repoRoleSyntheticId(projectId: string, slug: string) {
   return `role:repo:${projectId.replaceAll(":", "_")}:${slug}`;

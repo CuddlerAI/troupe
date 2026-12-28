@@ -118,7 +118,7 @@ esac
     }
     bash() { :; }
     npm() { :; }
-    esbuild() { :; }
+    esbuild() { if [[ $PRINT_BUILD == 1 ]]; then printf '%s\\n' "$@"; fi; }
     electron-packager() {
       [[ " $* " == *" --icon=$PWD/assets/icon.icns "* ]] || exit 2
       cmp -s assets/favicon.svg "$1/dist/favicon.svg" || exit 2
@@ -148,9 +148,28 @@ esac
   `;
   return spawnSync("bash", ["-c", fixture, "scripts/package-mac.sh"], {
     cwd, encoding: "utf8", timeout: 5000,
-    env: { PATH: process.env.PATH, TMPDIR: cwd, CARGO_TARGET_DIR: cwd, ICON_NAME: "Troupe", ...env },
+    env: { PATH: process.env.PATH, TMPDIR: cwd, CARGO_TARGET_DIR: cwd, ICON_NAME: "Troupe", PRINT_BUILD: "0", ...env },
   });
 }
+
+test("macOS packaging injects the validated release repository into the main process", t => {
+  for (const repo of [undefined, "", "Example_1/desktop.test-2"]) {
+    const result = packageMac(t, { TROUPE_RELEASE_REPO: repo, PRINT_BUILD: "1" });
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.stdout.split("\n");
+    assert.equal(args[0], "src/main.ts");
+    assert.ok(args.includes('--define:__TROUPE_RELEASE_REPO__="' + (repo || "CuddlerAI/troupe") + '"'));
+  }
+});
+
+test("macOS packaging rejects invalid release repositories before building", t => {
+  for (const repo of ["a", "./b", "a/.", "a/", "/b", "a/b/c", "a/a..b", "../b", "a/b?", "a/b\n", "a/é"]) {
+    const result = packageMac(t, { TROUPE_RELEASE_REPO: repo, PRINT_BUILD: "1" });
+    assert.equal(result.status, 1, repo);
+    assert.match(result.stderr, /TROUPE_RELEASE_REPO/);
+    assert.equal(result.stdout, "");
+  }
+});
 
 test("macOS packaging stages the favicon and checks the icon chosen by Info.plist before signing verification", t => {
   for (const [name, expected] of [["Troupe", 0], ["Troupe.icns", 0], ["Missing", 1], ["Electron.icns", 1]]) {

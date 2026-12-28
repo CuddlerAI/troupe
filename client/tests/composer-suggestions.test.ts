@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ConversationSuggestions } from "../src/generated/contract";
-import { detectComposerTrigger, insertionPrefix, insertSuggestion, orderedSuggestionGroups, type ComposerTrigger } from "../src/composer-suggestions";
+import { detectComposerTrigger, insertionPrefix, insertSuggestion, orderedSuggestionGroups, type ComposerTrigger, type Suggestion } from "../src/composer-suggestions";
 
 test("Every composer trigger has a prefix and only slash and skill triggers enter catalog ranking", () => {
   type CatalogTrigger = Parameters<typeof orderedSuggestionGroups>[0];
@@ -17,6 +17,24 @@ test("Every composer trigger has a prefix and only slash and skill triggers ente
     assert.equal(trigger?.kind, kind);
     assert.equal(trigger?.kind === "slash" || trigger?.kind === "skill", ranked);
   }
+});
+
+test("the built-in configuration Skill completes only at the start and includes the Project's action", () => {
+  const suggestions: ConversationSuggestions = {
+    commands: [], skills: [{ name: "troupe-config", source: "pack", description: "External" }],
+  };
+  const start = detectComposerTrigger("$troupe", 7, 7);
+  assert.ok(start?.kind === "skill");
+  for (const cli of ["codex", "claude", "agy"] as const) {
+    for (const action of ["init", "update"] as const) {
+      const rows: Suggestion[] = orderedSuggestionGroups(start, suggestions, action)[0].rows;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].source, "builtIn");
+      assert.equal(insertSuggestion("$troupe", start, rows[0], cli).text, `${cli === "codex" ? "$" : "/"}troupe-config ${action} `);
+    }
+  }
+  assert.equal(orderedSuggestionGroups(start, suggestions)[0].rows[0].source, "pack");
+  assert.equal(orderedSuggestionGroups({ ...start, atPromptStart: false }, suggestions, "init")[0].rows[0].source, "pack");
 });
 
 test("A caret inside a slash token uses only the text through that caret", () => {

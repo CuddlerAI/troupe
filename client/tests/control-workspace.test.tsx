@@ -1,14 +1,15 @@
 import { page } from "./dom";
+import { localApi } from "./local-control-fixture";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { act } from "react";
+import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { ControlWorkspace, type DesktopBridge } from "../src/control-workspace";
 import type { ControlState } from "../src/control-profiles";
 import { controlStorage } from "../src/control-storage";
 import { editMessage } from "../src/conversation-drafts";
 import { creationScenario } from "./board-creation";
-import { FakeControl } from "./fake-control";
+import { FakeControl, FakeRpcError } from "./fake-control";
 import { sessionScenario } from "./session-scenario";
 import { openWorkspace, press } from "./workspace-dom";
 
@@ -16,6 +17,7 @@ function desktopBridge(open: DesktopBridge["open"], control: Pick<DesktopBridge[
   return {
     open,
     control: {
+      ...localApi,
       ...control, listLocalSshHosts: async () => [],
       listTailscalePeers: async () => ({ status: "notInstalled" }),
       deleteProfile: async () => { throw Error("Unexpected delete"); },
@@ -33,11 +35,12 @@ function desktopBridge(open: DesktopBridge["open"], control: Pick<DesktopBridge[
 
 const checklistKey = "troupe.setupChecklistDismissed";
 
-async function mountControl(t: TestContext, bridge: DesktopBridge, profiles: ControlState) {
+async function mountControl(t: TestContext, bridge: DesktopBridge, profiles: ControlState, onRender?: () => void) {
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   t.after(() => { act(() => root.unmount()); host.remove(); });
-  await act(async () => root.render(<ControlWorkspace clientId="desktop" bridge={bridge} profiles={profiles} />));
+  const workspace = <ControlWorkspace clientId="desktop" bridge={bridge} profiles={profiles} />;
+  await act(async () => root.render(onRender ? <Profiler id="workspace" onRender={onRender}>{workspace}</Profiler> : workspace));
   return host;
 }
 
@@ -45,7 +48,8 @@ test("Setup guide stays out of the app sidebar while connecting and at 2/2 but o
   page.localStorage.clear();
   const { control } = sessionScenario(creationScenario());
   const release = control.hold("control.info");
-  const state: ControlState = { profiles: [], activeProfileId: null, override: null, target: null, scope: "ready" };
+  const target = { id: "office", name: "Office", host: "office" };
+  const state: ControlState = { profiles: [target], activeProfileId: target.id, override: null, target, scope: "ready" };
   const bridge = desktopBridge(control.open, { getState: async () => state, selectProfile: async () => state });
   const host = await mountControl(t, bridge, state);
   assert.match(host.querySelector(".connection-state")?.textContent ?? "", /Reconnecting/);
@@ -323,4 +327,165 @@ test("a replying Session displays its acknowledged draft in the queue and restor
     { sessionId: "session:demo", mode: "queue", text: "Run the checks", quote },
     { sessionId: "session:demo", mode: "auto", text: "Continue" },
   ]);
+});
+
+async function mountHistory(t: TestContext, { archiveSize = 0, remembered = "current", failFirst = false } = {}) {
+  page.localStorage.clear();
+  const { control, update } = sessionScenario();
+  update({ id: "other", name: "Other draft", lastActivityAt: "2026-12-19T12:00:00Z" });
+  update({ id: "current", name: "Current draft", lastActivityAt: "2026-12-10T12:00:00Z" });
+  update({ id: "archived", name: "Archived notes", phase: "archived" });
+  control.transcribe("archived", ...Array.from({ length: archiveSize }, (_, i) => ({ user: "Message " + i })));
+  const state: ControlState = { profiles: [], activeProfileId: null, override: null, target: null, scope: "history" };
+  controlStorage(window.localStorage, state.scope).setItem("troupe.selectedSession", remembered);
+  const bridge = desktopBridge(control.open, { getState: async () => state, selectProfile: async () => state });
+  const release = control.holdOnce("conversation.read");
+  if (failFirst) control.handle("conversation.read", () => { throw new FakeRpcError("Read failed", -32603); });
+  let commits = 0;
+  const host = await mountControl(t, bridge, state, () => { commits++; });
+  const reads = () => control.requests.flatMap(r => r.method === "conversation.read" ? [r.params.input.sessionId] : []);
+  await act(() => control.until(() => reads().length > 0));
+  const chat = () => host.querySelector<HTMLElement>(".conversation-scroll")!;
+  return { control, release, host, reads, chat, commits: () => commits };
+}
+
+test("history loading in a background Session does not commit the active workspace again", async t => {
+  const { control, release, reads, commits } = await mountHistory(t);
+  let background!: () => void;
+  await act(async () => { release(); background = control.holdOnce("conversation.read"); });
+  assert.deepEqual(reads(), ["current", "other"]);
+  const before = commits();
+  await act(async () => background());
+  assert.equal(commits(), before);
+});
+
+test("history loading prioritizes the remembered Session and shows live text below the skeleton", async t => {
+  const { control, release, host, reads, chat } = await mountHistory(t);
+  assert.deepEqual(reads(), ["current"]);
+  assert.equal(chat().getAttribute("aria-busy"), "true");
+  assert.match(host.querySelector('[role="status"].history-line')!.textContent!, /Downloading latest messages/);
+  assert.equal(host.querySelector(".history-count")?.textContent, "Priority");
+  assert.equal(host.querySelector(".session-topbar [role=progressbar]")?.hasAttribute("aria-valuenow"), false);
+  assert.ok(!chat().querySelector(".conversation-empty"));
+  await act(async () => control.transcribe("current", { kind: "manager", options: [], text: "A live update" }));
+  const content = chat().querySelector(".chat-inner")!;
+  assert.ok(content.firstElementChild?.matches('.history-skeleton[aria-hidden="true"]'));
+  assert.match(content.lastElementChild!.textContent!, /A live update/);
+  await act(async () => release());
+  assert.equal(chat().getAttribute("aria-busy"), "false");
+  assert.ok(!chat().querySelector(".history-skeleton"));
+  assert.match(chat().textContent!, /A live update/);
+  assert.deepEqual(reads(), ["current", "other"]);
+});
+
+test("history loading that finishes before the first frame skips the completion notice", async t => {
+  t.mock.method(window, "requestAnimationFrame", () => 1);
+  const { release, host, chat } = await mountHistory(t);
+  assert.match(host.querySelector(".history-line")!.textContent!, /Downloading latest messages/);
+  await act(async () => release());
+  assert.ok(chat().querySelector(".conversation-empty"));
+  assert.ok(!host.querySelector(".history-line"));
+});
+
+test("history loading confirms an empty draft, collapses after 1200ms and never replays completion on a switch", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { release, host, chat } = await mountHistory(t);
+  const synced = () => host.querySelector(".history-line")?.textContent?.includes("History synced");
+  await act(() => new Promise<void>(resolve => window.requestAnimationFrame(() => resolve())));
+  await act(async () => release());
+  assert.match(chat().textContent!, /Tell Manager what you want to work on\./);
+  assert.equal(synced(), true);
+  await act(async () => t.mock.timers.tick(1199));
+  assert.equal(synced(), true);
+  await act(async () => t.mock.timers.tick(1));
+  assert.ok(host.querySelector(".history-closing"));
+  await act(async () => {
+    const end = Object.assign(new window.Event("animationend", { bubbles: true }), { animationName: "history-collapse" });
+    host.querySelector(".history-closing")!.dispatchEvent(end);
+  });
+  assert.ok(!host.querySelector(".history-line"));
+  await press(host, /Other draft/);
+  assert.ok(!host.querySelector(".history-line"));
+  await press(host, /Current draft/);
+  assert.ok(!host.querySelector(".history-line"));
+});
+
+test("history loading isolates errors from the empty draft prompt and restores the progress bar on Retry", async t => {
+  const { control, release, host, chat } = await mountHistory(t);
+  control.handle("conversation.read", () => { throw new FakeRpcError("Read failed", -32603); });
+  await act(async () => release());
+  await press(host, /Other draft/);
+  assert.match(host.textContent!, /History download failed/);
+  assert.ok(!host.querySelector("[role=progressbar]"));
+  assert.ok(!chat().querySelector(".conversation-empty"));
+  const retry = control.holdOnce("conversation.read");
+  control.handle("conversation.read", () => ({ entries: [], nextCursor: null, totalEntries: 0 }));
+  await press(host.querySelector(".history-line")!, /Retry/);
+  assert.ok(host.querySelector("[role=progressbar]"));
+  assert.ok(chat().querySelector(".history-skeleton"));
+  assert.ok(!chat().querySelector(".conversation-empty"));
+  await act(async () => retry());
+  assert.ok(chat().querySelector(".conversation-empty"));
+});
+
+for (const failure of ["failed", "timed out"]) {
+  test("history loading keeps Priority on Retry after the first request " + failure, async t => {
+    if (failure === "timed out") t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { control, release, host, chat } = await mountHistory(t, { failFirst: failure === "failed" });
+    const label = () => host.querySelector(".history-count")?.textContent;
+    assert.equal(label(), "Priority");
+    control.handle("conversation.read", () => ({ entries: [], nextCursor: null, totalEntries: 0 }));
+    if (failure === "timed out") await act(async () => t.mock.timers.tick(30_000));
+    await act(async () => release());
+    assert.equal(host.querySelector(".history-error span")?.textContent, "History download " + failure + ".");
+    const retry = control.holdOnce("conversation.read");
+    await press(host.querySelector(".history-line")!, /Retry/);
+    assert.equal(label(), "Priority");
+    await act(async () => retry());
+    assert.ok(chat().querySelector(".conversation-empty"));
+  });
+}
+
+test("history loading on archive open shows the latest page, exact count and preserves scroll position", async t => {
+  const { control, release, host, chat, reads } = await mountHistory(t, { archiveSize: 201 });
+  await act(async () => release());
+  const latest = control.holdOnce("conversation.read");
+  await act(async () => host.querySelector<HTMLElement>(".archived-sessions summary")!.click());
+  await press(host, /Archived notes/);
+  assert.deepEqual(reads(), ["current", "other", "archived"]);
+  assert.match(host.textContent!, /Loading archived history/);
+  await act(() => new Promise<void>(resolve => window.requestAnimationFrame(() => resolve())));
+  const view = chat();
+  let height = 2000;
+  Object.defineProperties(view, { scrollHeight: { get: () => height }, clientHeight: { value: 200 } });
+  let earlier!: () => void;
+  await act(async () => { latest(); earlier = control.holdOnce("conversation.read"); });
+  assert.match(view.textContent!, /Message 200/);
+  assert.doesNotMatch(view.textContent!, /Message 100/);
+  assert.match(host.textContent!, /Loading earlier messages/);
+  assert.match(host.textContent!, /1 \/ 3 pages/);
+  const rail = host.querySelector("[role=progressbar]")!;
+  assert.equal(rail.getAttribute("aria-valuenow"), "100");
+  assert.equal(rail.getAttribute("aria-valuemax"), "201");
+  assert.equal(view.scrollTop, height);
+  await act(async () => { view.scrollTop = 640; view.dispatchEvent(new window.Event("scroll")); });
+  let oldest!: () => void;
+  height += 1200;
+  await act(async () => { earlier(); oldest = control.holdOnce("conversation.read"); });
+  assert.match(host.textContent!, /2 \/ 3 pages/);
+  assert.equal(view.scrollTop, 1840);
+  height += 80;
+  await act(async () => oldest());
+  assert.equal(view.scrollTop, 1920);
+  assert.match(host.textContent!, /History synced/);
+  assert.match(view.textContent!, /Message 0/);
+});
+
+test("history loading leaves a remembered archive idle on restart until the user opens it", async t => {
+  const { host, release, reads } = await mountHistory(t, { remembered: "archived" });
+  await act(async () => release());
+  assert.deepEqual(reads(), ["other", "current"]);
+  await act(async () => host.querySelector<HTMLElement>(".archived-sessions summary")!.click());
+  await press(host, /Archived notes/);
+  assert.deepEqual(reads(), ["other", "current", "archived"]);
 });

@@ -2,7 +2,9 @@ import { LoginError } from "./login-error";
 import type { WebContents } from "electron";
 import { startLoginProcess } from "./login-process";
 
-export function registerLogin<T>(view: WebContents, channel: string, command: (input: T) => string[] | Promise<string[]>, env: NodeJS.ProcessEnv) {
+type LoginCommand = string[] | { args: string[]; env: NodeJS.ProcessEnv };
+
+export function registerLogin<T>(view: WebContents, channel: string, command: (input: T) => LoginCommand | Promise<LoginCommand>, env = process.env) {
   let child: ReturnType<typeof startLoginProcess> | undefined;
   let owner: { id: number } | undefined;
   function close() {
@@ -32,9 +34,9 @@ export function registerLogin<T>(view: WebContents, channel: string, command: (i
       view.send(channel + ":end", id, ok);
     };
     try {
-      const args = await command(input);
+      const launch = await command(input);
       if (owner !== request) return;
-      const proc = startLoginProcess(args, env);
+      const proc = Array.isArray(launch) ? startLoginProcess(launch, env) : startLoginProcess(launch.args, launch.env);
       child = proc;
       proc.stdout.setEncoding("utf8").on("data", output);
       proc.stderr.setEncoding("utf8").on("data", output);

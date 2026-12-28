@@ -27,7 +27,8 @@ esac
 case "$*" in
  "auth status --hostname github.com --active") exit 0;;
  "pr view "*" -R github.com/team/project --json "*) cat "$HOME/pr-$3.json";;
- "pr close 7 -R github.com/team/project") sed -i 's/OPEN/CLOSED/g' "$HOME/prs.json"
+ "pr close 7 -R github.com/team/project") [ ! -f "$HOME/close-fail" ] || exit 1
+  sed -i 's/OPEN/CLOSED/g' "$HOME/prs.json"
   if [ -f "$HOME/hold-close" ]; then touch "$HOME/closed"; while [ ! -f "$HOME/finish-close" ]; do sleep .05; done; fi;;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefOid"*" --limit 1") [ -f "$HOME/gh-list-fail" ] && exit 1; echo '[]';;
  "pr list -R github.com/team/project --state all --json number,url,state,headRefName,headRefOid,baseRefName,mergedAt,closedAt,mergeCommit,isCrossRepository"*" --head "*" --limit 50")
@@ -1072,6 +1073,147 @@ fn every_opened_branch_must_be_merged_or_closed_before_delivery() -> Result<()> 
             {"branch":branch(&session,second),"prUrl":"https://github.com/team/project/pull/2","state":"closed","headSha":"a".repeat(40)}])
     );
     assert_eq!(phase(&mut c, &session), "delivered");
+    Ok(())
+}
+
+fn abandon_and_wait(c: &mut Client, wt: &Value) -> Value {
+    let id = json!({"id":wt["id"]});
+    call(c, "worktree.abandon", id.clone());
+    wait_within(
+        std::time::Duration::from_secs(60),
+        || call(c, "worktree.get", id.clone()),
+        |w| w["archiveProgress"]["status"] != "running",
+    )
+}
+
+fn assert_abandoned_delivery(c: &mut Client, session: &Value, wt: &Value) {
+    assert_eq!(
+        wt["archiveProgress"]["status"], "completed",
+        "{}",
+        wt["archiveProgress"]
+    );
+    let record = call(c, "archive.get", json!({"id":session["id"]}));
+    assert_eq!(record["outcome"], "abandoned");
+    assert_eq!(record["deliveryPrs"][0]["number"], 7);
+    for pr in [&record["deliveryPrs"][0], &wt["deliveryBranches"][0]] {
+        assert_eq!(pr["branch"], "rd/topic");
+        assert_eq!(pr["state"], "closed");
+        assert!(pr.get("ciStatus").is_none());
+    }
+}
+
+#[test]
+fn abandon_closes_observed_delivery_after_checkout_moves_away() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fake_tools(&core)?;
+    fs::write(core.root().join("gh-login"), "")?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    let (_server, mut c) = control(&core);
+    let manager = setup(&mut c, &core, "", json!([]));
+    let team = claude_team(&mut c, &manager["projectId"], "role:rd");
+    set_hosting(&mut c, &manager["projectId"], GITHUB);
+    let (session, wt, checkout) = branch_session(&core, &mut c, &manager, &team, "custom")?;
+    git(&checkout, &["switch", "-c", "rd/topic"]);
+    let mut open = github_pr(7, "rd/topic", "OPEN");
+    open["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+    fs::write(core.root().join("topic.json"), json!([open]).to_string())?;
+    check(&mut c, &session);
+    let current = call(&mut c, "worktree.get", json!({"id":wt["id"]}));
+    assert_eq!(current["deliveryBranches"][0]["ciStatus"], "running");
+    git(&checkout, &["switch", "-"]);
+    fs::write(core.root().join("gh.log"), "")?;
+    let archived = abandon_and_wait(&mut c, &wt);
+    assert_abandoned_delivery(&mut c, &session, &archived);
+    let log = fs::read_to_string(core.root().join("gh.log"))?;
+    assert!(log.contains("--head rd/topic "));
+    assert!(log.contains("pr close 7 -R github.com/team/project"));
+    assert!(!log.contains("pr view 7 "));
+    Ok(())
+}
+
+fn branchless_delivery(core: &HcSession, c: &mut Client) -> Result<(Value, Value)> {
+    fake_tools(core)?;
+    super::fallback::script(
+        core,
+        "codex",
+        json!([{"state":"idle"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let manager = setup(c, core, "", json!([]));
+    let team = call(
+        c,
+        "team.create",
+        json!({"projectId":manager["projectId"],"config":{"name":"Solo","roles":[]}}),
+    );
+    set_hosting(c, &manager["projectId"], GITHUB);
+    let session = call(
+        c,
+        "session.create",
+        json!({"managerId":manager["id"],"teamId":team["id"],"name":"solo"}),
+    );
+    let wt = call(
+        c,
+        "worktree.create",
+        json!({"sessionId":session["id"],"name":"solo"}),
+    );
+    wait_for(
+        || call(c, "worktree.get", json!({"id":wt["id"]})),
+        |w| w["activity"]["kind"] == "idle",
+    );
+    check(c, &session);
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    db.execute(
+        "INSERT INTO worktree_delivery_prs(worktree,repository,pr_number,pr_url,state,ci_status,updated_at)
+         VALUES(?,'github.com/team/project',7,'https://github.com/team/project/pull/7','open','running',datetime('now'))",
+        [wt["id"].as_str().unwrap()],
+    )?;
+    Ok((session, wt))
+}
+
+#[test]
+fn abandon_retries_a_failed_close_by_number_before_archiving_a_branchless_pr() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    fs::write(core.root().join("gh-login"), "")?;
+    fs::write(core.root().join("prs.json"), "[]")?;
+    fs::write(
+        core.root().join("pr-7.json"),
+        github_pr(7, "rd/topic", "OPEN").to_string(),
+    )?;
+    let (_server, mut c) = control(&core);
+    let (session, wt) = branchless_delivery(&core, &mut c)?;
+    fs::write(core.root().join("gh.log"), "")?;
+    let fail = core.root().join("close-fail");
+    fs::write(&fail, "")?;
+    let blocked = abandon_and_wait(&mut c, &wt);
+    assert_eq!(blocked["archiveProgress"]["status"], "blocked");
+    assert_eq!(blocked["archiveProgress"]["step"], "preflight");
+    let close = "pr close 7 -R github.com/team/project";
+    assert!(fs::read_to_string(core.root().join("gh.log"))?.contains(close));
+    fs::remove_file(fail)?;
+    let archived = abandon_and_wait(&mut c, &wt);
+    assert_abandoned_delivery(&mut c, &session, &archived);
+    let log = fs::read_to_string(core.root().join("gh.log"))?;
+    assert_eq!(log.matches(close).count(), 2);
+    assert!(!log.contains("statusCheckRollup"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn abandon_without_hosting_asks_the_manager_about_a_branchless_pr() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let (_, wt) = branchless_delivery(&core, &mut c)?;
+    let waiting = call(&mut c, "worktree.abandon", json!({"id":wt["id"]}));
+    let progress = &waiting["archiveProgress"];
+    assert_eq!(progress["status"], "blocked", "{progress}");
+    assert_eq!(progress["step"], "preflight");
+    assert_eq!(
+        progress["reason"],
+        "Ask the Manager to close the delivery PRs for this Worktree, then run trp worktree abandon --prs-closed"
+    );
     Ok(())
 }
 

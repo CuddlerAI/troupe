@@ -581,6 +581,7 @@ fn reading_oversized_history_does_not_block_other_connections() {
             context_usage: None,
             quota_limit: None,
             reply_started_at: None,
+            last_activity_at: None,
             manager_state: PaneState::Closed,
             current_profile_id: None,
             cli_sessions: Vec::new(),

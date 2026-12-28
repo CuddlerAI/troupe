@@ -97,6 +97,10 @@ async fn report(cmd: &str, read_fields: impl FnOnce() -> Result<Value>) -> Resul
     let token = env::var("TROUPE_TOKEN")?;
     let mut doc = tokio::time::timeout_at(deadline, peer.get(&name, None)).await??;
     peer.set_io_timeout(offline);
+    let data = read_fields()?;
+    if data["is_subagent"] == true {
+        return Ok(());
+    }
     let entry = Entry {
         seq: u64::MAX,
         token,
@@ -104,7 +108,7 @@ async fn report(cmd: &str, read_fields: impl FnOnce() -> Result<Value>) -> Resul
         slot: None,
         body_ref: None,
         kind: cmd.into(),
-        data: read_fields()?,
+        data,
     };
     if serde_json::to_vec(&entry)?.len() > 32 * 1024 {
         return crate::hook_body::append(&pane, &mut peer, &name, entry).await;

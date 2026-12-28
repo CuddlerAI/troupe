@@ -64,6 +64,75 @@ fn load(dir: &File) -> Result<Option<Files>> {
     Ok(Some(files))
 }
 
+pub(crate) fn scan_error(reason: &str) -> String {
+    let reason = reason
+        .strip_prefix("Invalid .troupe configuration: ")
+        .unwrap_or(reason);
+    if let Some(path) = reason.strip_prefix("Remove credentials from .troupe/") {
+        let path = match path {
+            "project.json" | "manager.md" | "rules.md" | "dashboard.json" => path,
+            _ if path
+                .strip_prefix("roles/")
+                .and_then(|file| file.strip_suffix(".md"))
+                .is_some_and(troupe_contract::repo_config::valid_slug)
+                && !crate::config::portable_scan::contains_credentials(path) =>
+            {
+                path
+            }
+            _ => "roles/*.md",
+        };
+        return format!("Remove credentials from .troupe/{path}");
+    }
+    if reason.starts_with("Invalid dashboard.json") || reason.starts_with("Unsupported dashboard") {
+        return "Invalid .troupe/dashboard.json".into();
+    }
+    if reason.starts_with("Invalid scope in manager.md") {
+        return "Invalid scope in .troupe/manager.md".into();
+    }
+    "Invalid .troupe configuration. Check .troupe/project.json and managed files.".into()
+}
+
+fn check_entries(dir: &File, prefix: &str, files: &Files) -> Result<()> {
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str()?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        if prefix.is_empty() && name == "roles" {
+            let roles = directory(dir, name)?.context("Missing roles directory")?;
+            check_entries(&roles, "roles/", files)?;
+        } else {
+            ensure!(
+                files.contains_key(&format!("{prefix}{name}")),
+                "Unexpected .troupe file"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_candidate(path: &Path) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let path = path.components().collect::<std::path::PathBuf>();
+    let dir =
+        File::from(open(path, flags, Mode::empty()).context("Expected a real .troupe directory")?);
+    flock(&dir, FlockOperation::NonBlockingLockShared)?;
+    let files = load(&dir)
+        .map_err(|error| anyhow::anyhow!(scan_error(&error.to_string())))?
+        .context("Missing .troupe/project.json")?;
+    check_entries(&dir, "", &files).context("Check for unexpected .troupe files")?;
+    let warnings =
+        validate(&files).map_err(|error| anyhow::anyhow!(scan_error(&error.to_string())))?;
+    if let Some(warning) = warnings.first() {
+        let path = warning
+            .rsplit_once(" in .troupe/")
+            .map_or("", |(_, path)| path);
+        anyhow::bail!("Remove personal paths from .troupe/{path}");
+    }
+    Ok(())
+}
+
 fn replace(dir: &File, name: &str, contents: Option<&String>) -> Result<()> {
     if let Some(text) = contents {
         let tmp = format!(".troupe-{}.tmp", trp::channels::random_id()?);

@@ -1,4 +1,5 @@
 import { page } from "./dom";
+import { localApi, uninstalled } from "./local-control-fixture";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { act, useState } from "react";
@@ -20,6 +21,7 @@ async function mount(t: TestContext, connected = false, changes: Partial<Control
   const root = createRoot(view);
   t.after(() => act(() => { root.unmount(); view.remove(); }));
   const api: ControlApi = {
+    ...localApi,
     getState: async () => initial,
     listLocalSshHosts: async () => [{ host: "lab", hostname: "lab.example", user: "dev", port: 2200 }],
     listTailscalePeers: async () => ({ status: "notInstalled" }),
@@ -93,7 +95,9 @@ const tailnet: TailscaleDiscovery = {
 
 test("Saved suggests Tailscale when there are no saved connections", async t => {
   const view = await mount(t, false, { state: { ...initial, profiles: [], activeProfileId: null } });
-  assert.match(view.querySelector('[role="tabpanel"]')!.textContent!, /No saved connections.*Tailscale device/);
+  assert.match(view.textContent!, /Choose your first control plane/);
+  assert.ok(button(view, "Set up & connect"));
+  assert.match(view.querySelector('[role="tabpanel"]')!.textContent!, /No saved remote connections.*Tailscale device/);
 });
 
 test("Tailscale discovery runs on demand and Refresh shows guidance for each state", async t => {
@@ -357,14 +361,14 @@ test("a failed switch leaves the current connection selected and allows a retry"
   assert.equal(document.activeElement, trigger);
 });
 
-test("a single active profile omits the switch list and a duplicate host hint", async t => {
+test("a single active profile still offers This machine without duplicating the host hint", async t => {
   const only = { ...office, host: office.name };
   const view = await mount(t, true, { controlHostName: only.name, state: { ...initial, profiles: [only], target: only } });
   const trigger = button(view, "Control plane connection");
   assert.equal(trigger.querySelector(".control-host"), null);
   await click(trigger);
   const menu = document.querySelector<HTMLElement>('[aria-label="Control plane switcher"]')!;
-  assert.doesNotMatch(menu.textContent!, /Switch control plane/);
+  assert.ok(button(menu, "Switch to This machine"));
   assert.ok(button(menu, "Manage connections..."));
   await act(async () => { document.body.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true })); });
   assert.equal(menu.isConnected, false);
@@ -440,4 +444,88 @@ test("an unreadable SSH config does not prevent copying the current connection",
   const code = view.querySelector<HTMLTextAreaElement>('.toast-item[role="alert"] textarea')?.value;
   assert.ok(code, "Offer the selected SSH destination for manual copying when the SSH config is unreadable");
   assert.equal(JSON.parse(Buffer.from(code.split(":")[2], "base64url").toString()).host, office.host);
+});
+
+const localState: ControlState = { ...initial, scope: "local", activeProfileId: "local",
+  target: { kind: "local", id: "local", name: "This machine", host: "studio" } };
+
+test("Saved confirms setup before starting, shows a live step and recovers from a missing herdr-core", async t => {
+  const actions: string[] = [];
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const view = await mount(t, false, { onChanged: state => actions.push(state.scope) }, {
+    async setupLocalControl(progress) {
+      actions.push("setup");
+      progress(2);
+      await gate;
+      if (actions.length === 1) return { ok: false, message: "Missing", command: "herdr-core --version", missingHc: true };
+      return { ok: true, state: localState };
+    },
+    async installLocalHc() { actions.push("install"); return { ok: true, state: initial }; },
+  });
+  assert.equal(view.querySelectorAll('[role="tab"]').length, 5);
+  await click(button(view, "Set up & connect"));
+  assert.match(view.textContent!, /bundled trp.*background service.*herdr-core/);
+  await click(button(view, "Cancel"));
+  assert.deepEqual(actions, []);
+  await click(button(view, "Set up & connect"));
+  await click(button(view, "Install & connect"));
+  assert.equal(view.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow"), "2");
+  await act(async () => finish());
+  assert.ok(button(view, "Retry"));
+  assert.ok(button(view, "Copy command"));
+  assert.match(view.textContent!, /herdr-core --version/);
+  await click(button(view, "Install herdr-core & retry"));
+  assert.deepEqual(actions, ["setup", "install", "setup", "local"]);
+});
+
+test("returning to Saved or reopening Manage connections ignores a stale local probe", async t => {
+  let finish!: () => void;
+  let calls = 0;
+  const view = await mount(t, true, {}, {
+    getLocalStatus: async () => {
+      if (++calls === 1) await new Promise<void>(resolve => { finish = resolve; });
+      else return { ...uninstalled, installed: true };
+      return { ...uninstalled, host: "old-probe", installed: true, running: true };
+    },
+  });
+  const open = async () => {
+    await click(button(view, "Control plane connection"));
+    await click(button(document.body, "Manage connections..."));
+  };
+  await open();
+  await click(button(document.body, "Manual"));
+  await click(button(document.body, "Saved"));
+  assert.ok(button(document.body, "Start & connect"));
+  await click(button(document.body, "Close"));
+  await open();
+  await act(async () => finish());
+  assert.ok(button(document.body, "Start & connect"));
+  assert.doesNotMatch(document.body.textContent!, /old-probe/);
+});
+
+test("local disconnect offers a service restart instead of SSH and the connected menu hides pairing", async t => {
+  let retries = 0;
+  const offline = await mount(t, false, { state: localState, diagnostic: "authFailed", onRetry() { retries++; } }, {
+    getLocalStatus: async () => ({ ...uninstalled, installed: true }),
+    restartLocalControl: async () => ({ ok: true, state: localState }),
+  });
+  assert.doesNotMatch(offline.textContent!, /Sign in interactively/);
+  await click(button(offline, "Start & reconnect"));
+  assert.equal(retries, 1);
+  const view = await mount(t, true, { state: localState, controlHostName: "studio" });
+  await click(button(view, "Control plane connection"));
+  const menu = document.querySelector('[aria-label="Control plane switcher"]')!;
+  assert.match(menu.textContent!, /Direct local.*studio.*Service/);
+  assert.doesNotMatch(menu.textContent!, /Copy pairing code/);
+  assert.ok(button(menu, "Switch to Office"));
+});
+
+test("switching to an uninstalled local service opens Manage connections without installing", async t => {
+  const view = await mount(t, true, {}, {
+    selectLocal: async () => ({ ok: false, message: "Not installed", command: "trp control status --json", notInstalled: true }),
+  });
+  await click(button(view, "Control plane connection"));
+  await click(button(document.body, "Switch to This machine"));
+  assert.ok(button(document.body, "Set up & connect"));
 });

@@ -13,6 +13,15 @@ fn prune_state(tx: &Transaction, id: &SessionId) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn expect_startup_auth(tx: &Transaction, id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE conversation_queue_state SET blockers=json_insert(blockers,'$[#]','auth')
+         WHERE session=? AND paused=0",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub(super) fn pause(tx: &Transaction, id: &SessionId) -> Result<()> {
     if tx.execute(
         "UPDATE conversation_queue_state SET paused=1 WHERE session=? AND paused=0",

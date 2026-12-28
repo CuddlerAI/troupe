@@ -12,9 +12,9 @@ import {
   type BoardSessionDetail,
 } from "./board-sync";
 import { clearRewoundQuote, reconcileDraftQuote } from "./conversation-drafts";
-import { applyEvent, initialDomain } from "./domain-state";
-import { readBoard, readHistoryPage, resume, type DecodedBoardReadResult } from "./resume";
-import { RpcSession } from "./rpc-session";
+import { applyEvent, initialDomain, waitingHistory, type HistoryProgress } from "./domain-state";
+import { byRecentActivity, HistoryPaused, readBoard, readHistoryPage, resume, type DecodedBoardReadResult } from "./resume";
+import { HistoryTimeout, RpcSession } from "./rpc-session";
 import type { OpenPipe, PowerEvent } from "./stdio";
 
 export type Status = "offline" | "connecting" | "connected";
@@ -38,6 +38,9 @@ export class ControlClient {
   scope: string;
   private editing = false;
   private session?: RpcSession;
+  private historyTarget?: string;
+  private historyRequest?: { id: string };
+  private historyReads = new Map<string, { seen: Set<string>; previous?: ConversationEntry[] }>();
   private readonly pendingCreates = new Set<{ resource: CreatedResource; deleted: Set<string> }>();
   private retry?: ReturnType<typeof setTimeout>;
   private boardEpoch = 0;
@@ -111,11 +114,11 @@ export class ControlClient {
             const id = record.event.sessionId;
             clearRewoundQuote(id, before.conversations[id] ?? [], record.event.beforeEntryId);
             if (next.historyGenerations[id] !== before.historyGenerations[id]) {
-              void this.restoreHistory(session, id, next.historyGenerations[id]).catch(error => {
-                if (this.session === session) this.disconnect(String(error));
-              });
+              this.invalidateHistory(id);
             }
           }
+          if (record.event.kind === "domainChanged" && record.event.change.operation === "delete"
+            && record.event.change.key.resource === "session") this.invalidateHistory(record.event.change.key.id);
           this.handleLiveBoardRecord(record);
         }
       }, (reason, kind) => {
@@ -699,6 +702,9 @@ export class ControlClient {
       cleanedDetails[sessionId] = detail.loadingOlder ? { ...detail, loadingOlder: false } : detail;
       this.detailTokens.set(sessionId, ++this.detailTokenSeq);
     }
+    for (const id of Object.keys(next.historyCursors)) {
+      this.historyReads.set(id, { seen: new Set(), previous: previous.conversations[id] });
+    }
     this.store.setState({
       ...next,
       boardDetails: cleanedDetails,
@@ -728,37 +734,115 @@ export class ControlClient {
       const entries = next.conversations[id];
       if (entries && entries !== before && next.historyCursors[id] === undefined) reconcileDraftQuote(id, entries, before);
     }
-    for (const sessionId of Object.keys(next.historyCursors)) {
-      await this.restoreHistory(session, sessionId, next.historyGenerations[sessionId], previous.conversations[sessionId]);
-    }
+    this.scheduleHistory();
   }
 
-  private async restoreHistory(session: RpcSession, sessionId: string, generation: string | undefined, previous: ConversationEntry[] = []) {
-    const seen = new Set<string | null>();
-    const current = () => this.session === session && this.store.getState().historyGenerations[sessionId] === generation;
-    while (current()) {
-      const cursor = this.store.getState().historyCursors[sessionId];
-      if (cursor === undefined) return;
-      if (seen.has(cursor)) throw Error("Duplicate history page cursor");
-      seen.add(cursor);
-      let page;
-      try {
-        page = await readHistoryPage(session, sessionId, cursor);
-      } catch (error) {
-        if (!current() || this.store.getState().historyCursors[sessionId] !== cursor) return;
-        throw error;
+  prioritizeHistory(sessionId?: string) {
+    this.historyTarget = sessionId;
+    if (!sessionId) return this.scheduleHistory();
+    const state = this.store.getState();
+    const progress = state.historyProgress[sessionId];
+    if (progress?.status === "idle") {
+      this.store.setState({
+        historyProgress: { ...state.historyProgress, [sessionId]: waitingHistory },
+        historyCursors: { ...state.historyCursors, [sessionId]: null },
+      });
+    } else if (progress?.status === "loading" && !progress.pages && !progress.promoted) {
+      const target = state.snapshot.sessions.find(item => item.id === sessionId);
+      if (target && target.phase !== "archived" && state.snapshot.sessions.some(item => item.phase !== "archived"
+        && state.historyProgress[item.id]?.status === "loading" && byRecentActivity(item, target) < 0)) {
+        this.store.setState({ historyProgress: { ...state.historyProgress, [sessionId]: { ...progress, promoted: true } } });
       }
-      const state = this.store.getState();
-      if (!current() || state.historyCursors[sessionId] !== cursor) return;
-      const historyCursors = { ...state.historyCursors };
-      if (page.nextCursor == null) delete historyCursors[sessionId];
-      else historyCursors[sessionId] = page.nextCursor;
-
-      const entries = [...page.entries, ...(state.conversations[sessionId] ?? [])];
-      const merged = [...new Map(entries.map(entry => [entry.id, entry])).values()];
-      this.store.setState({ historyCursors, conversations: { ...state.conversations, [sessionId]: merged } });
-      if (page.nextCursor == null) reconcileDraftQuote(sessionId, merged, generation === undefined ? previous : undefined);
     }
+    this.scheduleHistory();
+  }
+
+  retryHistory(sessionId: string) {
+    const { historyProgress } = this.store.getState();
+    const progress = historyProgress[sessionId];
+    if (progress?.status !== "failed" && progress?.status !== "timeout") return;
+    this.store.setState({ historyProgress: { ...historyProgress, [sessionId]: { ...progress, status: "loading" } } });
+    this.scheduleHistory();
+  }
+
+  private invalidateHistory(id: string) {
+    this.historyReads.delete(id);
+    if (this.historyRequest?.id === id) this.historyRequest = undefined;
+    this.scheduleHistory();
+  }
+
+  private scheduleHistory() {
+    const session = this.session;
+    const state = this.store.getState();
+    if (!session || state.status !== "connected" || this.historyRequest) return;
+    let next: Session | undefined;
+    for (const item of state.snapshot.sessions) {
+      if (state.historyProgress[item.id]?.status !== "loading") continue;
+      if (item.id === this.historyTarget) {
+        next = item;
+        break;
+      }
+      if (item.phase !== "archived" && (!next || byRecentActivity(item, next) < 0)) next = item;
+    }
+    if (!next) return;
+    const request = { id: next.id };
+    this.historyRequest = request;
+    void this.restoreHistoryPage(session, next.id).finally(() => {
+      if (this.historyRequest !== request) return;
+      this.historyRequest = undefined;
+      this.scheduleHistory();
+    });
+  }
+
+  private async restoreHistoryPage(session: RpcSession, id: string) {
+    const start = this.store.getState();
+    const generation = start.historyGenerations[id];
+    const cursor = start.historyCursors[id];
+    const read = this.historyReads.get(id) ?? { seen: new Set<string>() };
+    this.historyReads.set(id, read);
+    const current = () => this.session === session && this.historyReads.get(id) === read
+      && this.store.getState().historyGenerations[id] === generation;
+    let page;
+    try {
+      page = await readHistoryPage(session, id, cursor, () => current() && (id === this.historyTarget
+        || this.store.getState().snapshot.sessions.find(item => item.id === id)?.phase !== "archived"));
+      if (!Array.isArray(page.entries) || page.entries.some(entry => entry?.sessionId !== id)) throw Error("Invalid history page");
+      if (page.nextCursor != null && (page.nextCursor === cursor || read.seen.has(page.nextCursor))) {
+        throw Error("Duplicate history page cursor");
+      }
+    } catch (error) {
+      if (!current() || error instanceof HistoryPaused) return;
+      this.store.setState(state => {
+        const failed: HistoryProgress = {
+          ...state.historyProgress[id], status: error instanceof HistoryTimeout ? "timeout" : "failed",
+        };
+        return { historyProgress: { ...state.historyProgress, [id]: failed } };
+      });
+      return;
+    }
+    if (!current()) return;
+    const state = this.store.getState();
+    const progress = state.historyProgress[id];
+    const historyCursors = { ...state.historyCursors };
+    if (page.nextCursor == null) {
+      delete historyCursors[id];
+      this.historyReads.delete(id);
+    } else {
+      read.seen.add(page.nextCursor);
+      historyCursors[id] = page.nextCursor;
+    }
+    const entries = [...page.entries, ...(state.conversations[id] ?? [])];
+    const merged = [...new Map(entries.map(entry => [entry.id, entry])).values()];
+    const updated: HistoryProgress = {
+      status: page.nextCursor == null ? "synced" : "loading",
+      pages: progress.pages + 1, loaded: progress.loaded + page.entries.length,
+      totalEntries: progress.totalEntries ?? page.totalEntries ?? undefined,
+    };
+    this.store.setState({
+      historyCursors, historyProgress: { ...state.historyProgress, [id]: updated },
+      conversations: { ...state.conversations, [id]: merged },
+    });
+    if (page.nextCursor == null) reconcileDraftQuote(id, merged, generation === undefined ? read.previous ?? [] : undefined);
   }
 
   setEditing(editing: boolean) {
@@ -801,6 +885,8 @@ export class ControlClient {
     clearTimeout(this.retry);
     const session = this.session;
     this.session = undefined;
+    this.historyRequest = undefined;
+    this.historyReads.clear();
     this.resetBoardTracking();
     session?.close();
     this.store.setState(state => ({ status: "offline", controlInfo: undefined, controlVersion: state.requiredControlVersion,

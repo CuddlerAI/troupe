@@ -743,6 +743,124 @@ pub fn processes(directories: &[&str]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const COPY_LIMIT: u64 = 1024 * 1024;
+const DRAFT_ARCHIVE_LIMIT: u64 = 16 * 1024 * 1024;
+const DRAFT_ENTRY_LIMIT: usize = 16_384;
+
+fn append_draft_file(
+    archive: &mut tar::Builder<impl Write>,
+    path: &Path,
+    relative: &Path,
+    remaining: &mut u64,
+) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = fs::File::from(open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > COPY_LIMIT.min(*remaining) {
+        return Ok(());
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
+    header.set_mode(meta.permissions().mode() & 0o777);
+    let name = relative.as_os_str().as_encoded_bytes();
+    let slot = &mut header.as_old_mut().name;
+    if name.len() > slot.len() {
+        archive.append_pax_extensions([("path", name)])?;
+    }
+    let len = name.len().min(slot.len());
+    slot[..len].copy_from_slice(&name[..len]);
+    header.set_cksum();
+    let mut data = file.take(meta.len());
+    archive.append(&header, &mut data)?;
+    ensure!(
+        data.limit() == 0,
+        "Draft file changed during archival: {}",
+        path.display()
+    );
+    *remaining -= meta.len();
+    Ok(())
+}
+
+pub fn draft(source: &Path, output: impl Write) -> Result<()> {
+    use std::collections::{BTreeSet, VecDeque};
+
+    ensure!(
+        source.symlink_metadata()?.is_dir(),
+        "Invalid draft directory"
+    );
+    let mut archive = tar::Builder::new(output);
+    let mut remaining = DRAFT_ARCHIVE_LIMIT;
+    let mut entries_left = DRAFT_ENTRY_LIMIT;
+    let mut dirs = VecDeque::from([PathBuf::from(".")]);
+    while let Some(dir) = dirs.pop_front() {
+        if entries_left == 0 || remaining == 0 {
+            break;
+        }
+        let mut entries = BTreeSet::new();
+        for entry in fs::read_dir(source.join(&dir))? {
+            let name = entry?.file_name();
+            if dir == Path::new(".") && name == "attachments" {
+                continue;
+            }
+            entries.insert((name != "task.md", name));
+            if entries.len() > entries_left {
+                entries.pop_last();
+            }
+        }
+        entries_left -= entries.len();
+        for (_, name) in entries {
+            if remaining == 0 {
+                break;
+            }
+            let relative = dir.join(&name);
+            let path = source.join(&relative);
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                if matches!(
+                    name.to_str(),
+                    Some(
+                        ".venv"
+                            | "venv"
+                            | "node_modules"
+                            | "target"
+                            | "__pycache__"
+                            | ".pytest_cache"
+                    )
+                ) {
+                    continue;
+                }
+                match path.join(".git").symlink_metadata() {
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        dirs.push_back(relative)
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else if meta.is_file() && meta.len() <= COPY_LIMIT.min(remaining) {
+                append_draft_file(&mut archive, &path, &relative, &mut remaining)?;
+            }
+        }
+    }
+    archive.finish()?;
+    Ok(())
+}
+
+pub fn draft_file(source: &str, output: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(output)?;
+    draft(Path::new(source), &file)?;
+    println!("{}", file.metadata()?.len());
+    Ok(())
+}
+
 fn markdown(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -876,6 +994,95 @@ pub fn project(input: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draft_listing(source: &Path, output: &Path) -> Result<Vec<String>> {
+        draft(source, fs::File::create(output)?)?;
+        let result = Command::new("tar").arg("-tf").arg(output).output()?;
+        assert!(result.status.success(), "{result:?}");
+        Ok(String::from_utf8(result.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    #[test]
+    fn draft_preserves_tar_paths_and_skips_checkouts_caches_and_special_files() -> Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("draft");
+        let output = fixture.path().join("draft.tar");
+        for dir in [
+            "attachments",
+            "nested/.venv",
+            "venv",
+            "node_modules",
+            "target",
+            "__pycache__",
+            ".pytest_cache",
+            "repo/.git",
+            "nested/worktree",
+            "nested/attachments",
+        ] {
+            fs::create_dir_all(root.join(dir))?;
+            fs::write(root.join(dir).join("item"), "file")?;
+        }
+        fs::write(root.join("repo/README.md"), "checkout")?;
+        fs::write(root.join("nested/worktree/.git"), "gitdir: elsewhere")?;
+        fs::write(root.join("task.md"), "keep")?;
+        fs::write(root.join("too-big"), vec![0; 1024 * 1024 + 1])?;
+        let long = "x".repeat(120);
+        fs::write(root.join(&long), "long")?;
+        symlink(root.join("task.md"), root.join("link"))?;
+        symlink(fixture.path(), root.join("outside"))?;
+        let _socket = UnixListener::bind(root.join("socket"))?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, root.join("pipe"), rustix::fs::Mode::RUSR)?;
+        assert_eq!(
+            draft_listing(&root, &output)?,
+            [
+                "./task.md",
+                &format!("./{long}"),
+                "./nested/attachments/item"
+            ]
+        );
+        let task = Command::new("tar")
+            .arg("-xOf")
+            .arg(output)
+            .arg("./task.md")
+            .output()?;
+        assert!(task.status.success(), "{task:?}");
+        assert_eq!(task.stdout, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn draft_prioritizes_root_files_within_the_payload_budget() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("draft");
+        let output = fixture.path().join("draft.tar");
+        fs::create_dir_all(root.join("a"))?;
+        for index in (0..18).rev() {
+            fs::File::create(root.join(format!("a/{index:02}")))?.set_len(1024 * 1024)?;
+        }
+        fs::File::create(root.join("task.md"))?.set_len(1024 * 1024)?;
+        let names = draft_listing(&root, &output)?;
+        assert_eq!(names.len(), 16);
+        assert_eq!(names[0], "./task.md");
+        assert_eq!(names[15], "./a/14");
+        Ok(())
+    }
+
+    #[test]
+    fn draft_empty_or_fully_filtered_is_a_valid_tar() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("draft");
+        let output = fixture.path().join("draft.tar");
+        fs::create_dir(&root)?;
+        assert!(draft_listing(&root, &output)?.is_empty());
+        fs::create_dir(root.join("attachments"))?;
+        fs::write(root.join("attachments/private"), "skip")?;
+        assert!(draft_listing(&root, &output)?.is_empty());
+        Ok(())
+    }
 
     fn git(directory: &Path, args: &[&str]) {
         let status = repository_git(directory)

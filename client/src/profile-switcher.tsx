@@ -1,18 +1,19 @@
 import type { ControlClient } from "./control-client";
-import type { CliProfile, InputTarget, Machine, Pane, TransferProgress } from "./generated/contract";
+import type { CliProfile, InputTarget, Machine, Pane, Project, TransferProgress } from "./generated/contract";
 import { machineLabel, useControlMachineId } from "./machine-label";
 import { buildModelOptions, ModelCombobox, profileMachine } from "./model-spec";
 import { useRequest } from "./use-request";
 
 type ProfileClient = Pick<ControlClient, "call" | "store">;
 
-export function ProfileSwitcher({ client, owner, target, machineId, fallbackMachineId, machines, profiles, current, manual, disabled }: {
-  client: ProfileClient; owner: string; target: InputTarget; machineId: string; fallbackMachineId?: string;
+export function ProfileSwitcher({ client, owner, project, target, machineId, fallbackMachineId, machines, profiles, current, manual, disabled }: {
+  client: ProfileClient; owner: string; project?: Project; target: InputTarget; machineId: string; fallbackMachineId?: string;
   machines: Machine[]; profiles: CliProfile[]; current?: string | null; manual: boolean; disabled?: boolean;
 }) {
   const controlId = useControlMachineId(client);
   const { busy, error, run } = useRequest();
-  const options = buildModelOptions({ cliProfiles: profiles, machines }, controlId, fallbackMachineId);
+  const source = project?.directoryKind === "plain" ? project.config.primaryMachineId : fallbackMachineId;
+  const options = buildModelOptions({ cliProfiles: profiles, machines }, controlId, source, project?.directoryKind);
   return <div className="profile-switcher" onClick={event => event.stopPropagation()}>
     <ModelCombobox compact value={current ?? ""} options={options} disabled={busy || disabled} align="right"
       ariaLabel={`Switch CLI Profile for ${owner}`}

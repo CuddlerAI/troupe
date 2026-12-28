@@ -392,6 +392,10 @@ fn register(api: &mut impl ApiSink) {
         "project.reloadRepoConfig",
         "Reload .troupe configuration from the Project's primary Machine.",
     );
+    api.method::<crate::repo_config::RepoConfigTarget, crate::repo_config::RepoConfigStatus>(
+        "project.repoConfigStatus",
+        "Compare managed .troupe files on the primary Machine with the remote integration branch.",
+    );
     api.method::<crate::repo_config::RepoConfigTarget, Project>(
         "project.attachRepoConfig",
         "Bind an existing .troupe/ to a local Project, retaining its local name and integration branch.",

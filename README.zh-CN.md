@@ -63,14 +63,14 @@
 
 在 **Settings → Interface → Appearance** 选择 **Light**、**Dark** 或 **Auto**，也可按 `⌘K` / `Ctrl+K` 搜索 **Theme** 快速切换。默认的 Auto 跟随系统外观。浅色下 Terminal 和 PCB 默认保持深色，选择 **Match theme** 可让两者随窗口变浅。两项偏好只在本机保存。
 
-macOS 桌面应用通过 SSH stdio 连接至**控制面** `trp`，由控制面在 SQLite 中集中持久化 Project、Session 与 Worktree 的权威状态；即使合上笔记本，团队仍会在后台持续推进。实时终端画面默认经控制面 Machine 上的 `herdr-core` 转发；当本机 Mac 上的 `hc` 已具备到目标 Machine 的连通路由时，客户端会自动切换为本地直连。
+macOS 桌面应用可直连本机**控制面**，也可通过 SSH stdio 连接远端控制面。控制面 `trp` 在 SQLite 中保存 Project、Session 与 Worktree 的权威状态。Machine 休眠时，其上的工作会暂停。实时终端画面默认经控制面 Machine 上的 `herdr-core` 转发；当本机 Mac 上的 `hc` 已具备到目标 Machine 的连通路由时，客户端会自动切换为本地直连。
 
 ## 运行要求
 
 | 组件 | 平台与工具要求 |
 | --- | --- |
 | 桌面端 | macOS，支持 Apple Silicon（`arm64`）与 Intel（`x64`） |
-| 控制面 | Linux 或 macOS（`x86_64` 或 `arm64`），具备 Git 与 SSH 访问能力 |
+| 控制面 | Linux 或 macOS（`x86_64` 或 `arm64`），具备 Git 访问能力，远程连接另需 SSH |
 | 终端运行时 | 版本与 [HC_VERSION](HC_VERSION) 一致的 herdr-core（`hc`） |
 | 编程 Agent | 各执行 Machine 上在运行账号下至少安装并登录一个受支持的 CLI（`claude`、`codex` 或 `agy`） |
 
@@ -106,6 +106,12 @@ curl -fsSL https://raw.githubusercontent.com/CuddlerAI/troupe/main/scripts/insta
 > 请保持 Gatekeeper 开启。详见 [Apple 官方应用打开指南](https://support.apple.com/en-us/102445)。
 
 ### 连接控制面
+
+在 **Manage connections → Saved** 选择 **This machine → Set up & connect**。确认后，Troupe 会安装内置 `trp`、注册后台服务、启动 `herdr-core` 并直连本机。缺少兼容版本时，选择 **Install herdr-core & retry**。本机直连无需 SSH，也不提供配对码。其他电脑可通过 Tailscale 或 SSH 连接。
+
+macOS 上，`trp control install` 在当前图形登录会话中注册 LaunchAgent，默认文件为 `~/Library/LaunchAgents/ai.troupe.control.plist`。隔离安装可设置 `TROUPE_LAUNCHD_LABEL` 和 `TROUPE_LAUNCH_AGENTS_DIR`（绝对路径）。Linux 使用 systemd 用户服务。用 `trp control status --json` 查看状态，`trp control restart` 重启，`trp control uninstall` 卸载服务并保留 Project 和 Session 数据。直连后也可在 **Settings → Control Plane** 操作。
+
+连接远端控制面时，按以下步骤操作。
 
 1. **安装 `herdr-core`：** 在每台需要运行终端的 Machine 上使用[上游安装脚本](https://releases.herdr.dev/core/install.sh)安装。建议在对应版本的源码目录中先审阅安装脚本，再按 [HC_VERSION](HC_VERSION) 锁定版本安装：
 

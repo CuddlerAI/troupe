@@ -63,14 +63,14 @@
 
 Choose **Light**, **Dark** or **Auto** in **Settings → Interface → Appearance** or by searching for **Theme** with `⌘K` / `Ctrl+K`. Auto follows the OS by default. Terminals and the PCB circuit stay dark in Light mode until you choose **Match theme**. Both preferences are saved on this desktop.
 
-The macOS desktop app connects over SSH stdio to `trp`, the **control plane**, which stores authoritative Project, Session, and Worktree state in SQLite while teams keep running even after you close your laptop. Live terminal streams route through `herdr-core` on the control plane Machine by default, and switch to a direct local `hc` connection automatically when your Mac already has a connected route to the target Machine.
+The macOS desktop app connects directly to a local **control plane** or to a remote one over SSH stdio. The control plane (`trp`) stores authoritative Project, Session, and Worktree state in SQLite. Work on a sleeping Machine pauses. Live terminal streams route through `herdr-core` on the control plane Machine by default, and switch to a direct local `hc` connection automatically when your Mac already has a connected route to the target Machine.
 
 ## Requirements
 
 | Component | Platforms and tools |
 | --- | --- |
 | Desktop | macOS on Apple Silicon (`arm64`) or Intel (`x64`) |
-| Control plane | Linux or macOS on x86_64 or arm64, with Git and SSH access |
+| Control plane | Linux or macOS on x86_64 or arm64, with Git and, for remote connections, SSH access |
 | Terminals | herdr-core (`hc`) at the version pinned in [HC_VERSION](HC_VERSION) |
 | Coding agents | At least one supported CLI (`claude`, `codex`, or `agy`) installed and signed in under the account that runs it on each execution Machine |
 
@@ -106,6 +106,12 @@ Download `Troupe-<version>-darwin-arm64.dmg` for Apple Silicon or `Troupe-<versi
 > Keep Gatekeeper enabled. See [Apple's guidance on opening apps](https://support.apple.com/en-us/102445).
 
 ### Connect a control plane
+
+In **Manage connections → Saved**, choose **This machine → Set up & connect**. Confirm to install the bundled `trp`, register the background service, start `herdr-core` and connect locally. If prompted, choose **Install herdr-core & retry**. Local connections use no SSH and have no pairing code. To connect from another computer, use Tailscale or SSH.
+
+On macOS, `trp control install` registers a LaunchAgent at `~/Library/LaunchAgents/ai.troupe.control.plist` in your GUI login session. For isolated installations, set `TROUPE_LAUNCHD_LABEL` and `TROUPE_LAUNCH_AGENTS_DIR` (absolute path). Linux uses a systemd user service. Inspect the service with `trp control status --json`. Use `trp control restart` to restart it or `trp control uninstall` to remove it and retain Project and Session data. These actions are also in **Settings → Control Plane** when connected locally.
+
+For a remote control plane, follow these steps.
 
 1. **Install `herdr-core`** on each Machine that runs terminals using the [upstream installer](https://releases.herdr.dev/core/install.sh). From the matching source checkout, review the installer and pin the version from [HC_VERSION](HC_VERSION):
 
@@ -188,12 +194,13 @@ After `make install`, run `npx playwright-core install chromium-headless-shell`.
 
 | Command | Browser scenarios |
 | --- | --- |
-| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Roles and Project creation](client/tests/layout/roles-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [Settings shell](client/tests/layout/settings-layout.ts), [Light and Dark appearance](client/tests/layout/appearance-layout.ts), [Find in view](client/tests/layout/find-in-page-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
+| `make layout-check` | [conversation flow](client/tests/layout/flow-layout.ts), [history loading](client/tests/layout/history-loading-layout.ts), [control plane switching](client/tests/layout/control-layout.ts), [Pane actions](client/tests/layout/pane-layout.ts), [Project settings](client/tests/layout/project-home-layout.ts), [attachments](client/tests/layout/attachment-layout.ts), [board navigation](client/tests/layout/board-nav-layout.ts), [Roles and Project creation](client/tests/layout/roles-layout.ts), [large Project lists](client/tests/layout/sidebar-rail-layout.ts), [shortcuts](client/tests/layout/efficiency-layout.ts), [form validation](client/tests/layout/form-validation-layout.ts), [split browser](client/tests/layout/right-split-browser-layout.ts), [board replay](client/tests/layout/board-pcb-layout.ts), [Project terminals](client/tests/layout/project-terminal-layout.ts), [Explorer](client/tests/layout/right-sidebar-explorer-layout.ts), [offline state](client/tests/layout/offline-layout.ts), [Skills](client/tests/layout/skill-layout.ts), [Plugins](client/tests/layout/plugin-layout.ts), [Settings shell](client/tests/layout/settings-layout.ts), [Light and Dark appearance](client/tests/layout/appearance-layout.ts), [Find in view](client/tests/layout/find-in-page-layout.ts), [visual baseline](client/tests/layout/ui-baseline-layout.ts) |
 
 To reproduce a single scenario after the build, run `node` from the repository root with one of these entry points.
 
 ```text
 client/dist/tests/layout/flow-layout.js
+client/dist/tests/layout/history-loading-layout.js
 client/dist/tests/layout/control-layout.js
 client/dist/tests/layout/pane-layout.js
 client/dist/tests/layout/project-home-layout.js

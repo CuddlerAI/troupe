@@ -3,8 +3,8 @@ import { isIPv4, isIPv6 } from "node:net";
 import { promisify } from "node:util";
 import { checkSshHost, cleanProfileName, tailscaleUnavailable, type TailscaleDiscovery, type TailscalePeer } from "./control-profiles";
 
-const options = { timeout: 5000, maxBuffer: 4 * 1024 * 1024, shell: false };
-type Runner = (file: string, args: string[], limits: typeof options) => Promise<{ stdout: string }>;
+const limits = { timeout: 5000, maxBuffer: 4 * 1024 * 1024, shell: false };
+type Runner = (file: string, args: string[], options: typeof limits & { env?: NodeJS.ProcessEnv }) => Promise<{ stdout: string }>;
 const exec = promisify(execFile);
 
 function fields(value: unknown): Record<string, unknown> {
@@ -96,7 +96,10 @@ function parseStatus(stdout: string, stderr?: string): TailscaleDiscovery {
   }
 }
 
-export async function readTailscaleStatus(run: Runner = exec, platform = process.platform): Promise<TailscaleDiscovery> {
+export async function readTailscaleStatus(
+  run: Runner = exec, platform = process.platform, env: NodeJS.ProcessEnv = process.env,
+): Promise<TailscaleDiscovery> {
+  const options = platform === "darwin" ? { ...limits, env: { ...env, TAILSCALE_BE_CLI: "true" } } : limits;
   const candidates = ["tailscale"];
   if (platform === "darwin") candidates.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale");
   if (platform === "linux") candidates.push("/usr/bin/tailscale", "/usr/local/bin/tailscale");

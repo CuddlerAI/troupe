@@ -44,6 +44,7 @@ async def handle(reader, writer):
     is_killer = False
     cancelled_launch = False
     rejected_input = None
+    checked_auth = None
     upstream, core = await asyncio.open_unix_connection(target, limit=2**22)
     try:
         while request := await reader.readline():
@@ -233,6 +234,9 @@ async def handle(reader, writer):
                         kind = arm.read_text()
                         rejected_input = params["terminal"]
                         replace_text(trace, rejected_input)
+                        if kind == "blocked":
+                            with trace.with_suffix(".refusals").open("a") as refusals:
+                                print(rejected_input, file=refusals)
                         error = dict(code=-32000, message=kind, data=dict(kind=kind))
                         if kind == "unsettled":
                             error["message"] = f"{rejected_input} is still starting: its output has not settled"
@@ -358,6 +362,26 @@ async def handle(reader, writer):
                 replace_text(trace.with_suffix(".scanned"), "cleanup listed terminals")
             if mode == "hold-manager-start" and method == "terminal.run":
                 replace_text(trace.with_suffix(".launched"), json.loads(response)["result"]["address"])
+            if mode == "hold-manager-start" and method == "terminal.get":
+                reply = json.loads(response)
+                row = reply.get("result", {})
+                if (row.get("status") or {}).get("kind") == "auth":
+                    if trace.with_suffix(".hold-auth").exists():
+                        await asyncio.wait_for(wait_for_release(".auth-release"), timeout=8)
+                    if trace.with_suffix(".race").exists() and not trace.with_suffix(".blocked").exists():
+                        row["status"] = {"state": "idle"}
+                        response = json.dumps(reply).encode() + b"\n"
+                    else:
+                        checked_auth = params["terminal"]
+            if mode == "hold-manager-start" and method == "terminal.send":
+                if checked_auth:
+                    replace_text(trace.with_suffix(".retried"), params["terminal"])
+                if json.loads(response).get("error", {}).get("data", {}).get("kind") == "blocked":
+                    checked_auth = params["terminal"]
+                    replace_text(trace.with_suffix(".blocked"), params["terminal"])
+                    race = trace.with_suffix(".race")
+                    if race.exists() and race.read_text() == "clear":
+                        await asyncio.wait_for(wait_for_release(".idle"), timeout=8)
             if hold_request or hold_reply:
                 result = json.loads(response)["result"]
                 if step == "agy-config":
@@ -518,6 +542,8 @@ async def handle(reader, writer):
                             return
                 return
     finally:
+        if checked_auth:
+            replace_text(trace.with_suffix(".auth-checked"), checked_auth)
         if rejected_input:
             replace_text(trace.with_suffix(".closed"), rejected_input)
         if cancelled_launch:

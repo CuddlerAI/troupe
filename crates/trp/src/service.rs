@@ -5,12 +5,14 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::fs::PermissionsExt,
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     thread,
     time::Duration,
 };
 use tempfile::NamedTempFile;
+
+mod launchd;
 
 const MARKER: &str = "# Managed by trp control install\n";
 
@@ -40,40 +42,48 @@ fn ctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn wait_ready(name: &str, data: &Path) -> Result<()> {
+fn systemd_running(name: &str) -> Result<bool> {
+    let output = Command::new("systemctl")
+        .arg("--user")
+        .args([
+            "show",
+            name,
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            "-p",
+            "ExecMainStatus",
+        ])
+        .output()?;
+    let status = String::from_utf8_lossy(&output.stdout);
+    let active = status
+        .lines()
+        .find_map(|line| line.strip_prefix("ActiveState="))
+        .unwrap_or("");
+    let sub = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SubState="))
+        .unwrap_or("");
+    let exit = status
+        .lines()
+        .find_map(|line| line.strip_prefix("ExecMainStatus="))
+        .unwrap_or("");
+    ensure!(
+        active != "failed" && sub != "auto-restart" && !(active == "inactive" && exit != "0"),
+        "control service failed to initialize: {status}"
+    );
+    Ok(active == "active")
+}
+
+fn wait_ready(service: &Service, data: &Path) -> Result<()> {
     let socket = data.join("control.sock");
     for _ in 0..50 {
-        let output = Command::new("systemctl")
-            .arg("--user")
-            .args([
-                "show",
-                name,
-                "-p",
-                "ActiveState",
-                "-p",
-                "SubState",
-                "-p",
-                "ExecMainStatus",
-            ])
-            .output()?;
-        let status = String::from_utf8_lossy(&output.stdout);
-        let active = status
-            .lines()
-            .find_map(|line| line.strip_prefix("ActiveState="))
-            .unwrap_or("");
-        let sub = status
-            .lines()
-            .find_map(|line| line.strip_prefix("SubState="))
-            .unwrap_or("");
-        let exit = status
-            .lines()
-            .find_map(|line| line.strip_prefix("ExecMainStatus="))
-            .unwrap_or("");
-        ensure!(
-            active != "failed" && sub != "auto-restart" && !(active == "inactive" && exit != "0"),
-            "control service failed to initialize: {status}"
-        );
-        if active == "active" && socket.exists() && UnixStream::connect(&socket).is_ok() {
+        let running = match service.manager {
+            Manager::Launchd => service.launchd_running()?,
+            Manager::Systemd => systemd_running(&service.name)?,
+        };
+        if running && socket.exists() && UnixStream::connect(&socket).is_ok() {
             return Ok(());
         }
         #[allow(clippy::disallowed_methods)]
@@ -139,19 +149,83 @@ fn render_unit(
     Ok(unit)
 }
 
-fn existing(unit: &Path) -> Result<bool> {
-    match fs::read_to_string(unit) {
-        Ok(contents) => {
-            ensure!(
-                contents.starts_with(MARKER),
-                "unit at {} belongs to another application",
-                unit.display()
-            );
-            Ok(true)
+#[derive(serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Manager {
+    Launchd,
+    Systemd,
+}
+
+struct Service {
+    name: String,
+    file: PathBuf,
+    manager: Manager,
+    marker: &'static str,
+}
+
+impl Service {
+    fn resolve(paths: &Paths) -> Result<Self> {
+        if cfg!(target_os = "macos") {
+            return Self::launchd();
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
+        Self::systemd(paths)
     }
+
+    fn systemd(paths: &Paths) -> Result<Self> {
+        let name = name()?;
+        Ok(Self {
+            file: paths.units.join(&name),
+            name,
+            manager: Manager::Systemd,
+            marker: MARKER,
+        })
+    }
+
+    fn managed(&self) -> Result<Option<bool>> {
+        match fs::symlink_metadata(&self.file) {
+            Ok(meta) if meta.is_file() => Ok(Some(
+                fs::read(&self.file)?.starts_with(self.marker.as_bytes()),
+            )),
+            Ok(_) => Ok(Some(false)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn installed(&self) -> Result<bool> {
+        let managed = self.managed()?;
+        ensure!(
+            managed != Some(false),
+            "service at {} belongs to another application",
+            self.file.display()
+        );
+        Ok(managed.is_some())
+    }
+
+    fn restart(&self, paths: &Paths) -> Result<()> {
+        ensure!(
+            self.installed()?,
+            "control service is not installed. Run trp control install first"
+        );
+        match self.manager {
+            Manager::Systemd => ctl(&["restart", &self.name])?,
+            Manager::Launchd => {
+                self.bootout(&paths.data)?;
+                ensure!(self.installed()?, "LaunchAgent removed during restart");
+                self.bootstrap()?;
+            }
+        }
+        wait_ready(self, &paths.data)
+    }
+}
+
+pub fn restart(paths: &Paths) -> Result<()> {
+    Service::resolve(paths)?.restart(paths)
+}
+
+pub fn status(paths: &Paths) -> Result<()> {
+    println!("{}", Service::resolve(paths)?.status(paths)?);
+    Ok(())
 }
 
 mod upgrade;
@@ -173,41 +247,121 @@ fn stage_current(binary: &Path) -> Result<NamedTempFile> {
 }
 
 pub fn install(paths: &Paths) -> Result<()> {
-    let name = name()?;
-    let session = env::var("TROUPE_HC_SESSION")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| crate::hc::DEFAULT_SESSION.into());
-    let socket = crate::hc::session_socket_path(&session)?;
-    private_dir(&paths.data)?;
-    private_dir(&paths.config)?;
-    private_dir(&paths.units)?;
-    let unit = paths.units.join(&name);
-    let installed = existing(&unit)?;
-    let binary = paths.data.join("bin/trp");
-    let staged = stage_current(&binary)?;
-    let mut staged_unit = NamedTempFile::new_in(&paths.units)?;
-    let contents = render_unit(&binary, paths, |key| match key {
-        "TROUPE_HC_SESSION" => Some(session.clone()),
-        _ => env::var(key).ok(),
-    })?;
-    staged_unit.write_all(contents.as_bytes())?;
-    staged_unit.as_file().sync_all()?;
-    if installed {
-        ctl(&["stop", &name])?;
+    Service::resolve(paths)?.install(paths)
+}
+
+fn hc_version(status: &serde_json::Value) -> Option<&str> {
+    status["version"].as_str().filter(|v| !v.is_empty())
+}
+
+impl Service {
+    fn status(&self, paths: &Paths) -> Result<serde_json::Value> {
+        let installed = self.managed()? == Some(true);
+        let (running, hc) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let running = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        tokio::net::UnixStream::connect(paths.data.join("control.sock"))
+                    )
+                    .await,
+                    Ok(Ok(_))
+                );
+                let hc = if running {
+                    crate::machine::control_status().await.ok()
+                } else {
+                    None
+                };
+                (running, hc)
+            });
+        Ok(serde_json::json!({
+            "installed": installed, "running": running, "serviceManager": self.manager,
+            "serviceName": self.name, "trpVersion": env!("CARGO_PKG_VERSION"), "hcRunning": hc.is_some(),
+            "hcVersion": hc.as_ref().and_then(hc_version),
+        }))
     }
-    staged.persist(binary)?;
-    staged_unit.persist(unit)?;
-    ctl(&["daemon-reload"])?;
-    let login_start = reserve_hc_start(&paths.data);
-    ctl(&["enable", "--now", &name])?;
-    wait_ready(&name, &paths.data)?;
-    if let Err(error) = login_start.and_then(|_guard| start_install_hc(&session, &socket)) {
-        eprintln!(
-            "The control service is installed. {error:#} To troubleshoot, run: HC_SESSION={session} hc server start"
+
+    fn install(&self, paths: &Paths) -> Result<()> {
+        let installed = self.installed()?;
+        let session = env::var_os("TROUPE_HC_SESSION")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::hc::DEFAULT_SESSION.into())
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("TROUPE_HC_SESSION must be UTF-8"))?;
+        let socket = crate::hc::session_socket_path(&session)?;
+        let binary = paths.data.join("bin/trp");
+        let contents = match self.manager {
+            Manager::Launchd => self.plist(paths, &session)?,
+            Manager::Systemd => render_unit(&binary, paths, |key| match key {
+                "TROUPE_HC_SESSION" => Some(session.clone()),
+                _ => env::var(key).ok(),
+            })?,
+        };
+        let dir = self.file.parent().context("invalid service directory")?;
+        private_dir(&paths.data)?;
+        private_dir(&paths.config)?;
+        private_dir(dir)?;
+        let staged = stage_current(&binary)?;
+        let mut staged_unit = NamedTempFile::new_in(dir)?;
+        staged_unit.write_all(contents.as_bytes())?;
+        staged_unit.as_file().sync_all()?;
+        ensure!(
+            self.installed()? == installed,
+            "control service changed during installation"
         );
+        if installed {
+            match self.manager {
+                Manager::Launchd => self.bootout(&paths.data)?,
+                Manager::Systemd => ctl(&["stop", &self.name])?,
+            }
+            ensure!(self.installed()?, "service removed during installation");
+        }
+        staged.persist(binary)?;
+        if installed {
+            staged_unit.persist(&self.file)?;
+        } else {
+            staged_unit.persist_noclobber(&self.file)?;
+        }
+        let login_start = match self.manager {
+            Manager::Launchd => {
+                let lock = reserve_hc_start(&paths.data)?;
+                self.bootstrap()?;
+                Ok(lock)
+            }
+            Manager::Systemd => {
+                ctl(&["daemon-reload"])?;
+                let lock = reserve_hc_start(&paths.data);
+                ctl(&["enable", "--now", &self.name])?;
+                lock
+            }
+        };
+        wait_ready(self, &paths.data)?;
+        if let Err(error) = login_start.and_then(|_guard| start_install_hc(&session, &socket)) {
+            eprintln!(
+                "The control service is installed. {error:#} To troubleshoot, run: HC_SESSION={session} hc server start"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn uninstall(&self, paths: &Paths) -> Result<()> {
+        if !self.installed()? {
+            return Ok(());
+        }
+        match self.manager {
+            Manager::Launchd => self.bootout(&paths.data)?,
+            Manager::Systemd => ctl(&["disable", "--now", &self.name])?,
+        }
+        if self.installed()? {
+            fs::remove_file(&self.file)?;
+        }
+        if self.manager == Manager::Systemd {
+            ctl(&["daemon-reload"])?;
+        }
+        Ok(())
+    }
 }
 
 fn reserve_hc_start(data: &Path) -> Result<fs::File> {
@@ -225,14 +379,7 @@ fn start_install_hc(session: &str, socket: &Path) -> Result<()> {
 }
 
 pub fn uninstall(paths: &Paths) -> Result<()> {
-    let name = name()?;
-    let unit = paths.units.join(&name);
-    if !existing(&unit)? {
-        return Ok(());
-    }
-    ctl(&["disable", "--now", &name])?;
-    fs::remove_file(unit)?;
-    ctl(&["daemon-reload"])
+    Service::resolve(paths)?.uninstall(paths)
 }
 
 #[cfg(test)]
@@ -241,13 +388,22 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn service_status_omits_empty_hc_versions() {
+        use serde_json::json;
+        assert_eq!(hc_version(&json!({})), None);
+        assert_eq!(hc_version(&json!({"version": ""})), None);
+        assert_eq!(hc_version(&json!({"version": "0.1.22"})), Some("0.1.22"));
+    }
+
+    #[test]
     fn install_starts_hc_after_readiness_with_the_login_environment() -> Result<()> {
         const FIXTURE: &str = "TRP_TEST_INSTALL_HOME";
         if let Some(home) = env::var_os(FIXTURE) {
             let root = PathBuf::from(home);
             assert_eq!(env::var_os("PATH").unwrap(), root.join("login-bin"));
             assert_eq!(env::var_os("HOME").unwrap(), root);
-            return install(&Paths::resolve()?);
+            let paths = Paths::resolve()?;
+            return Service::systemd(&paths)?.install(&paths);
         }
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -447,3 +603,6 @@ echo "$HC_SESSION" >> "$HOME/starts""#,
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod launchd_tests;

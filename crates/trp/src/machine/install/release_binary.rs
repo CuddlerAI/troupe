@@ -232,3 +232,60 @@ async fn partial_cache_fetches_missing_target_without_overwriting_warmed_entry()
     assert_eq!(release.fetch("dev", "1.2.3").await.unwrap(), b"verified");
     release.expect_requests(&[]);
 }
+
+#[test]
+fn gh_paths_use_only_absolute_home_between_path_and_system_locations() {
+    #[cfg(target_os = "macos")]
+    let system = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+    #[cfg(not(target_os = "macos"))]
+    let system = ["/usr/local/bin/gh", "/usr/bin/gh"];
+    let mut expected = vec![PathBuf::from("gh")];
+    expected.extend(system.map(PathBuf::from));
+    for home in [None, Some(""), Some("."), Some("relative")] {
+        assert_eq!(gh_paths(home.map(OsStr::new)), expected);
+    }
+    expected.insert(1, PathBuf::from("/Test Home/.local/bin/gh"));
+    assert_eq!(gh_paths(Some(OsStr::new("/Test Home/"))), expected);
+}
+
+#[test]
+fn gh_download_uses_the_configured_repository_when_path_is_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("Test Home");
+    let fallback = home.join(".local/bin/gh");
+    fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+    fs::write(
+        &fallback,
+        r#"#!/bin/sh
+set -eu
+test "$GH_PROMPT_DISABLED" = 1
+test "$1 $2 $3 $4" = "release download v1.2.3 --repo"
+test "$6 $7 $8 $9" = "--pattern SHA256SUMS --clobber --output"
+printf '%s' "$5" > "${10}"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = temp.path().join("sums");
+    let paths = gh_paths(Some(home.as_os_str()));
+    let download = |first| {
+        download_with_gh(
+            [first, BlockingCommand::new(&paths[1])],
+            "v1.2.3",
+            "SHA256SUMS",
+            &output,
+        )
+    };
+    let mut gh = BlockingCommand::new(&paths[0]);
+    gh.env("PATH", temp.path());
+    assert!(download(gh));
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        env!("TROUPE_RELEASE_REPO")
+    );
+
+    fs::remove_file(&output).unwrap();
+    assert!(!download(BlockingCommand::new("/usr/bin/false")));
+    assert!(!download(BlockingCommand::new(temp.path())));
+    assert!(!output.exists());
+}

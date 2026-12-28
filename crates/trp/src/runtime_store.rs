@@ -127,6 +127,17 @@ fn project_queue(tx: &rusqlite::Transaction, id: &str, value: &mut Value) -> Res
 pub fn put(tx: &rusqlite::Transaction, kind: &str, id: &str, value: &impl Serialize) -> Result<()> {
     let mut value = json!(value);
     if kind == "session" {
+        if let Some(activity) = tx
+            .query_row(
+                "SELECT json_extract(value,'$.lastActivityAt') FROM runtime_entities WHERE id=? AND kind='session'",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
+            value["lastActivityAt"] = activity.into();
+        }
         project_queue(tx, id, &mut value)?;
     }
     let entity = runtime_entity(kind, value.clone())?;
@@ -542,6 +553,7 @@ mod tests {
             context_usage: None,
             quota_limit: None,
             reply_started_at: None,
+            last_activity_at: None,
             manager_state: PaneState::Known {
                 activity: Activity::Idle,
             },

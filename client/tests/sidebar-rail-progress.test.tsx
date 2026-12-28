@@ -409,13 +409,13 @@ test("open PR CI moves a quiet task between Running and Waiting without requesti
     assert.equal(tag.getAttribute("data-ci"), ciStatus);
     assert.ok(tag.getAttribute("title")?.includes("CI " + ciStatus));
     assert.ok(tag.getAttribute("aria-label")?.includes("CI " + ciStatus));
-    assert.equal(sidebar.querySelectorAll(".task-reason-chip, .pending-pill, .wait-alert-dot, .rail-blocked").length, 0);
+    assert.equal(sidebar.querySelectorAll(".task-reason-chip, .pending-pill, .row-blocked-tint, .rail-blocked").length, 0);
   }
   await act(async () => { scenario.updateWorktree({ deliveryBranches: [{ ...pr, state: "merged", ciStatus: "failed" }] }); });
   assert.equal(sidebar.querySelector(".task-pr.merged")?.getAttribute("data-ci"), null);
 });
 
-test("an open PR with all Roles done stays in calm Waiting until delivery without a Draft / Idle lane", async t => {
+test("an open PR with all Roles done stays in Waiting until delivery without a Draft / Idle lane", async t => {
   const scenario = sessionScenario();
   scenario.start();
   const session = scenario.update({ name: "Review" });
@@ -426,16 +426,17 @@ test("an open PR with all Roles done stays in calm Waiting until delivery withou
   const { view } = await openWorkspace(t, scenario.control, undefined, session.id);
   const sidebar = view.querySelector("aside.sidebar")!;
   const lane = button(sidebar, "Toggle Waiting tasks").closest(".task-lane")!;
-  assert.ok(lane.querySelector(".task-lane-header.progress-wait-calm"));
-  assert.equal(lane.querySelector(".lane-sub-badge"), null);
+  assert.ok(lane.querySelector(".task-lane-header.progress-wait"));
+  const expectedIcon = document.createElement("div");
+  expectedIcon.innerHTML = renderToStaticMarkup(<Icon name="circle-dashed" size={14} />);
+  assert.equal(lane.querySelector(".task-status.progress-idle svg path")?.getAttribute("d"),
+    expectedIcon.querySelector("path")!.getAttribute("d"), "Keep the dashed circle for ordinary Waiting");
   assert.deepEqual(taskNames(lane), ["Review"]);
   assert.equal(lane.querySelector(".task-pr.open")?.textContent, "#42");
   assert.equal(sidebar.querySelector(".sidebar-progress-heading strong")?.textContent, "0/1 done · 0%");
-  const waitTile = button(sidebar, "Wait 1");
-  assert.ok(waitTile.querySelector("strong.progress-wait-calm"));
-  assert.equal(waitTile.querySelector(".wait-alert-dot"), null);
-  assert.ok(button(sidebar, "Done 0"));
-  assert.ok(button(sidebar, "Run 0"));
+  assert.ok(button(sidebar, "Wait 1").querySelector("strong.progress-wait"));
+  assert.ok(button(sidebar, "Done 0").querySelector("strong.progress-zero"));
+  assert.ok(button(sidebar, "Run 0").querySelector("strong.progress-zero"));
 });
 
 test("a delivered task stays Done during Manager activity and runs for Role work or archiving", async t => {
@@ -628,6 +629,22 @@ function progressTasks() {
   }
   return { control, draft, statuses };
 }
+
+test("the ring and progress bar include ordinary and blocked tasks in one proportional Wait segment", async t => {
+  const { control, draft } = progressTasks();
+  const { view } = await openWorkspace(t, control, undefined, draft.id);
+  const tile = button(view, "Focus project: Troupe");
+  assert.deepEqual([...tile.querySelectorAll("circle[stroke-dasharray]")].map(arc =>
+    [arc.getAttribute("class"), arc.getAttribute("stroke-dasharray"), arc.getAttribute("stroke-dashoffset")]), [
+    ["progress-done", "2 7", "0"], ["progress-working", "2 7", "-2"], ["progress-wait", "3 7", "-4"],
+  ]);
+  assert.equal(tile.querySelector(".rail-blocked")?.textContent, "2");
+  const bar = view.querySelector(".sidebar-progress-bar")!;
+  assert.equal(bar.getAttribute("aria-label"), "3 waiting, 2 running, 2 done");
+  assert.deepEqual([...bar.querySelectorAll("span")].map(segment => [segment.className, segment.style.flexGrow]), [
+    ["progress-wait", "3"], ["progress-working", "2"], ["progress-done", "2"],
+  ]);
+});
 
 test("Wait, Run and Done intersect a keyword and toggle back to All without losing the keyword", async t => {
   const { control, draft } = progressTasks();
@@ -822,7 +839,7 @@ test("lane chevrons inherit their status heading color in all three lanes", asyn
   const rules = railStyles(t);
   assert.deepEqual([...view.querySelectorAll(".task-lane-header > span:first-of-type")].map(el => el.textContent),
     ["Waiting", "Running", "Done"]);
-  for (const [label, status] of [["Waiting", "blocked"], ["Running", "working"], ["Done", "done"]]) {
+  for (const [label, status] of [["Waiting", "wait"], ["Running", "working"], ["Done", "done"]]) {
     const toggle = button(view, `Toggle ${label} tasks`);
     assert.ok(toggle.matches(`.task-lane-header.progress-${status} > .tree-caret-btn`), `Keep the ${label} toggle inside its status heading`);
     assert.ok(rules.some(rule => rule instanceof window.CSSStyleRule && rule.style.color === "inherit" &&
@@ -830,13 +847,10 @@ test("lane chevrons inherit their status heading color in all three lanes", asyn
     assert.equal(toggle.querySelector("svg.troupe-icon")?.getAttribute("stroke"), "currentColor", `Use currentColor for the ${label} chevron`);
   }
   await press(view, "Focus project: Docs");
-  const calmToggle = button(view, "Toggle Waiting tasks");
-  assert.ok(calmToggle.matches(".task-lane-header.progress-wait-calm > .tree-caret-btn"));
-  assert.ok(rules.some(rule => rule instanceof window.CSSStyleRule && rule.style.color === "inherit" &&
-    calmToggle.matches(rule.selectorText)));
+  assert.ok(button(view, "Toggle Waiting tasks").matches(".task-lane-header.progress-wait > .tree-caret-btn"));
 });
 
-test("calm waiting tasks use muted styling without alert dots, Draft tags, rail badges or Needs input", async t => {
+test("ordinary waiting uses the same Wait count across Projects without Draft tags, rail badges or Needs input", async t => {
   const { control, draft, publish } = projects();
   publish({ resource: "session", value: { ...draft, id: "session:plan", name: "Plan scope" } });
   publish({ resource: "session", value: { ...draft, id: "session:run", name: "Build", conversationState: { kind: "replying" } } });
@@ -844,18 +858,16 @@ test("calm waiting tasks use muted styling without alert dots, Draft tags, rail 
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const sidebar = view.querySelector("aside.sidebar")!;
   const waitTile = button(sidebar, "Wait 2");
-  assert.ok(waitTile.querySelector("strong.progress-wait-calm"));
-  assert.equal(waitTile.querySelector(".wait-alert-dot"), null);
-  assert.equal(waitTile.title, "Wait: 2 (0 needing input, 2 waiting for you)");
+  assert.equal(waitTile.querySelector("strong.progress-wait")?.childElementCount, 0);
+  assert.equal(waitTile.title, "Wait: 2");
   const bar = sidebar.querySelector(".sidebar-progress-bar")!;
-  assert.equal(bar.querySelector(".progress-blocked"), null);
-  assert.ok(bar.querySelector(".progress-idle"));
-  assert.equal(bar.getAttribute("aria-label"), "2 waiting (0 needing input, 2 waiting for you), 1 running, 1 done");
+  assert.equal(bar.querySelectorAll(".progress-blocked, .progress-idle").length, 0);
+  assert.ok(bar.querySelector(".progress-wait"));
+  assert.equal(bar.getAttribute("aria-label"), "2 waiting, 1 running, 1 done");
   assert.deepEqual([...sidebar.querySelectorAll(".task-lane-header > span:first-of-type")].map(el => el.textContent),
     ["Waiting", "Running", "Done"]);
   const waitingHeader = button(sidebar, "Toggle Waiting tasks").closest(".task-lane-header")!;
-  assert.ok(waitingHeader.classList.contains("progress-wait-calm"));
-  assert.equal(waitingHeader.querySelector(".lane-sub-badge"), null);
+  assert.ok(waitingHeader.classList.contains("progress-wait"));
   assert.equal(sidebar.querySelector(".row-blocked-tint"), null);
   assert.equal(sidebar.querySelector(".task-reason-chip"), null);
   assert.equal([...sidebar.querySelectorAll(".task-indicators span")].some(el => el.textContent === "Draft"), false);
@@ -863,12 +875,8 @@ test("calm waiting tasks use muted styling without alert dots, Draft tags, rail 
   assert.equal(sidebar.querySelector(".pending-pill"), null);
   await press(sidebar, "All projects overview");
   assert.equal(sidebar.querySelector(".overview-blocked"), null);
-  const chips = [...sidebar.querySelectorAll(".overview-project .overview-wait-chip")];
-  assert.equal(chips.length, 2);
-  for (const chip of chips) {
-    assert.ok(chip.classList.contains("progress-wait-calm"));
-    assert.equal(chip.querySelector(".wait-alert-dot"), null);
-  }
+  assert.deepEqual([...sidebar.querySelectorAll(".overview-counts .progress-wait")].map(el => el.textContent),
+    ["2 wait", "1 wait"]);
 });
 
 test("mixed waiting state pins blocked tasks with tint and reason chips, keeps Flat order, and limits badges to blocked", async t => {
@@ -902,11 +910,11 @@ test("mixed waiting state pins blocked tasks with tint and reason chips, keeps F
   const sidebar = view.querySelector("aside.sidebar")!;
 
   const waitTile = button(sidebar, "Wait 4");
-  assert.ok(waitTile.querySelector("strong.progress-blocked .wait-alert-dot"));
-  assert.equal(waitTile.title, "Wait: 4 (2 needing input, 2 waiting for you)");
+  assert.equal(waitTile.querySelector("strong.progress-wait")?.childElementCount, 0);
+  assert.equal(waitTile.title, "Wait: 4");
   const waitingLane = button(sidebar, "Toggle Waiting tasks").closest(".task-lane")!;
-  assert.ok(waitingLane.querySelector(".task-lane-header.progress-blocked"));
-  assert.equal(waitingLane.querySelector(".lane-sub-badge")?.textContent, "2 blocked");
+  assert.deepEqual([...waitingLane.querySelectorAll(".task-lane-header.progress-wait > span")].map(el => el.textContent),
+    ["Waiting", "4"], "Only show the total Waiting count");
   assert.deepEqual(taskNames(waitingLane), ["Permission task", "Error task", "Review", "Idle second"]);
 
   const permRow = button(waitingLane, /Permission task/).closest(".sidebar-task")!;
@@ -943,24 +951,27 @@ test("mixed waiting state pins blocked tasks with tint and reason chips, keeps F
   const list = sidebar.querySelector(".session-sidebar")!;
   const troupeCard = button(list, /^Troupe/).closest(".overview-project")!;
   const docsCard = button(list, /^Docs/).closest(".overview-project")!;
-  assert.ok(troupeCard.querySelector(".overview-wait-chip.progress-blocked .wait-alert-dot"));
-  assert.equal(troupeCard.querySelector(".overview-wait-chip")?.textContent, "4 wait");
-  assert.ok(docsCard.querySelector(".overview-wait-chip.progress-wait-calm"));
-  assert.equal(docsCard.querySelector(".overview-wait-chip .wait-alert-dot"), null);
-  assert.equal(docsCard.querySelector(".overview-wait-chip")?.textContent, "1 wait");
+  const shipCard = button(list, /^Ship/).closest(".overview-project")!;
+  assert.equal(troupeCard.querySelector(".overview-counts .progress-wait")?.textContent, "4 wait");
+  assert.equal(troupeCard.querySelector(".overview-counts .progress-wait")?.childElementCount, 0);
+  assert.equal(docsCard.querySelector(".overview-counts .progress-wait")?.textContent, "1 wait");
+  assert.deepEqual([...docsCard.querySelectorAll(".overview-counts .progress-zero")].map(el => el.textContent),
+    ["0 run", "0 done"]);
+  assert.equal(shipCard.querySelector(".overview-counts .progress-zero")?.textContent, "0 wait");
+  assert.equal(shipCard.querySelector(".overview-counts .progress-done")?.textContent, "1 done");
   assert.deepEqual([...list.querySelectorAll(".overview-project .tree-project-name")].map(el => el.textContent),
     ["Troupe", "Docs", "Ship"]);
   const overviewWaitTile = button(sidebar, "Wait 5");
   await click(overviewWaitTile);
   assert.equal(overviewWaitTile.getAttribute("aria-pressed"), "true");
-  assert.ok(overviewWaitTile.querySelector("strong.progress-blocked .wait-alert-dot"));
+  assert.equal(overviewWaitTile.querySelector("strong.progress-wait")?.childElementCount, 0);
   assert.deepEqual([...list.querySelectorAll(".overview-project .tree-project-name")].map(el => el.textContent),
     ["Troupe", "Docs"]);
   assert.deepEqual([...sidebar.querySelectorAll(".overview-blocked .tree-task-name")].map(el => el.textContent),
     ["Permission task", "Error task"]);
 });
 
-test("all-blocked Waiting lane omits the redundant blocked sub-badge", async t => {
+test("an all-blocked Waiting lane uses the same heading and keeps the row reason", async t => {
   const { control, draft } = projects();
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: {
     resource: "session",
@@ -968,14 +979,14 @@ test("all-blocked Waiting lane omits the redundant blocked sub-badge", async t =
   } } });
   const { view } = await openWorkspace(t, control, undefined, draft.id);
   const sidebar = view.querySelector("aside.sidebar")!;
-  assert.ok(button(sidebar, "Wait 1").querySelector("strong.progress-blocked .wait-alert-dot"));
+  assert.equal(button(sidebar, "Wait 1").querySelector("strong.progress-wait")?.childElementCount, 0);
   const waitingHeader = button(sidebar, "Toggle Waiting tasks").closest(".task-lane-header")!;
-  assert.ok(waitingHeader.classList.contains("progress-blocked"));
-  assert.equal(waitingHeader.querySelector(".lane-sub-badge"), null);
+  assert.ok(waitingHeader.classList.contains("progress-wait"));
+  assert.deepEqual([...waitingHeader.querySelectorAll("span")].map(el => el.textContent), ["Waiting", "1"]);
   assert.equal(sidebar.querySelector(".task-reason-chip")?.textContent, "Sign in");
 });
 
-test("revealing a calm idle task clears conflicting filters and expands a collapsed Waiting lane", async t => {
+test("revealing an idle task clears conflicting filters and expands a collapsed Waiting lane", async t => {
   const { control, guide } = projects();
   const { view } = await openWorkspace(t, control, undefined, guide.id, {
     windowChrome: { platform: "darwin", isFullScreen: async () => false, onFullScreenChange: () => () => {} },
@@ -1041,6 +1052,25 @@ test("Grouped and expanded Flat tasks reserve space for a borderless status rail
   await press(view, "Toggle Review team");
   assert.equal(window.getComputedStyle(flat).paddingLeft || "0px", "0px");
   await press(view, "Grouped");
+});
+
+test("the Project rail shows a full Wait ring for a draft and only a faint track after archiving it", async t => {
+  const { control, draft, guide, publish } = projects();
+  const { view } = await openWorkspace(t, control, undefined, draft.id);
+  const docs = button(view, "Focus project: Docs");
+  const ring = docs.querySelector(".rail-progress")!;
+  const arc = ring.querySelector("circle.progress-wait");
+  assert.ok(arc, "Show ordinary Waiting even when no task needs input");
+  assert.equal(arc.getAttribute("stroke-dasharray"), "1 1");
+  assert.equal(arc.getAttribute("pathLength"), "1");
+  assert.equal(docs.title, "Docs · 0/1 done · 1 wait");
+  assert.equal(docs.querySelectorAll(".rail-blocked").length, 0);
+
+  await act(async () => publish({ resource: "session", value: { ...guide, phase: "archived" } }));
+  const empty = docs.querySelector(".rail-progress")!;
+  assert.equal(empty.childElementCount, 1);
+  assert.equal(empty.firstElementChild?.getAttribute("stroke"), "var(--border)");
+  assert.equal(empty.getAttribute("stroke-width"), "1.5");
 });
 
 test("the rail separates the 16px All icon from open Projects and scrolls New project directly after them", async t => {

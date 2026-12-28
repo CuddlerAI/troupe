@@ -2,8 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import type { ControlClient } from "./control-client";
 import type { ConversationSuggestions, Session, SkillSuggestion, Snapshot } from "./generated/contract";
 import { findMachine } from "./machine-label";
+import { isGitProject } from "./workspace-sidebar";
 
 export type { ConversationSuggestions } from "./generated/contract";
+
+export interface LocalConversationSuggestions extends ConversationSuggestions {
+  configAction?: "init" | "update";
+}
 
 const commandNames = {
   claude: ["compact", "clear", "context", "review", "init", "cost", "help"],
@@ -31,7 +36,7 @@ const descriptions = {
 };
 
 export function localConversationSuggestions(snapshot: Snapshot, session: Session, managerModelId?: string,
-  controlMachineId?: string | null): ConversationSuggestions {
+  controlMachineId?: string | null): LocalConversationSuggestions {
   const cli = snapshot.cliProfiles.find(profile => profile.id === managerModelId)?.config.cli ?? session.cliSessions.at(-1)?.cli;
   const commands = cli ? commandNames[cli].map(name => ({
     name, description: name === "init" ? `Create project instructions for ${cli === "codex" ? "Codex" : "Claude"}.` : descriptions[name],
@@ -58,7 +63,11 @@ export function localConversationSuggestions(snapshot: Snapshot, session: Sessio
       }
     }
   }
-  return { cli, commands, skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  const result: LocalConversationSuggestions = { cli, commands, skills: [...skills.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  if (project && isGitProject(project) && snapshot.builtInGuides?.some(guide => guide.topic === "troupe-config")) {
+    result.configAction = project.repoConfigMode === "repo" ? "update" : "init";
+  }
+  return result;
 }
 
 function mergeSuggestions(local: ConversationSuggestions, remote: ConversationSuggestions): ConversationSuggestions {

@@ -4490,3 +4490,102 @@ fn stale_manager_ask(archived: bool) -> Result<()> {
     assert_ne!(latest["managerState"]["kind"], "switching");
     Ok(())
 }
+
+#[test]
+fn same_profile_agy_handoff_to_another_machine_with_typed_start() -> Result<()> {
+    move_agy_manager_with_start_input("continue", false)
+}
+#[test]
+fn same_profile_agy_handoff_to_another_machine_with_empty_start() -> Result<()> {
+    move_agy_manager_with_start_input("", false)
+}
+#[test]
+fn same_profile_agy_handoff_after_an_early_empty_invocation() -> Result<()> {
+    move_agy_manager_with_start_input("", true)
+}
+
+fn move_agy_manager_with_start_input(input: &str, early: bool) -> Result<()> {
+    let source = HcSession::start()?;
+    let target = HcSession::start()?;
+    let _route = source.add_remote("target", &target)?;
+    for core in [&source, &target] {
+        install(core)?;
+    }
+    let (_srv, mut c) = control_with(&source, &[("TROUPE_HANDOFF_READY_SECS", "5")]);
+    let manager = setup(&mut c, &source, "", json!([]));
+    let db = rusqlite::Connection::open(source.root().join("data/state.sqlite3"))?;
+    let target_id = core_id(&target);
+    add_panes::insert_ssh_machine(&db, &target_id, "target")?;
+    let mut order = vec![];
+    for (name, machine) in [("A", None), ("B", Some(&target_id))] {
+        let p = call(
+            &mut c,
+            "cliProfile.create",
+            json!({"name":name,"model":"level-agy","cli":"agy","machineId":machine,"flags":[]}),
+        );
+        order.push(p["id"].clone());
+    }
+    let mut config = manager["config"].clone();
+    config["cliOrder"] = json!(order);
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":config}),
+    );
+    script(
+        &source,
+        "agy",
+        json!([{"state":"idle"},{"hook":"SessionStart"},{"state":"working"},
+        {"capture_input":"manager-ask"},
+        {"run":["sh","-ec",r#"path=$(sed -n 's/.*--file //p' "$HOME/manager-ask"); trp report 'keep the controller note' --file "$path""#]},
+        {"await_file":"hold"}]),
+        0,
+    )?;
+    let mut startup = vec![
+        json!({"state":"idle"}),
+        capture_with_snapshot("manager-handoff", "handoff-at-first-message"),
+        json!({"state":"working"}),
+    ];
+    if early {
+        startup.push(json!({"hook":"PreInvocation","fields":{"lastUserInput":""}}));
+    }
+    startup.extend([
+        json!({"hook":"SessionStart","fields":{"lastUserInput":input}}),
+        json!({"hook":"PreInvocation","fields":{"lastUserInput":"continue"}}),
+        json!({"await_file":"hold"}),
+    ]);
+    script(&target, "agy", json!(startup), 0)?;
+    let se = call(
+        &mut c,
+        "session.create",
+        json!({"managerId":manager["id"],"name":"remote agy switch"}),
+    );
+    let id = &se["id"];
+    wait_within(
+        MANAGER_LAUNCH_TIMEOUT,
+        || call(&mut c, "session.get", json!({"id":id})),
+        |s| {
+            s["managerState"]["activity"]["kind"] == "working"
+                && s["cliSessions"][0]["cli"] == "agy"
+        },
+    );
+    call(&mut c, "session.nextLevel", json!({"id":id}));
+    let snapshot = read_snapshot(&target, "handoff-at-first-message")?;
+    assert!(snapshot.contains("keep the controller note"));
+    let final_s = wait_within(
+        MANAGER_LAUNCH_TIMEOUT,
+        || call(&mut c, "session.get", json!({"id":id})),
+        |s| {
+            s["managerTerminal"]["machineId"] == target_id
+                && (s["managerState"]["activity"]["kind"] == "idle"
+                    || s["managerState"]["activity"]["kind"] == "blocked")
+        },
+    );
+    assert_eq!(
+        final_s["managerState"]["activity"]["kind"], "idle",
+        "{}",
+        final_s["managerState"]["activity"]["message"]
+    );
+    assert_eq!(final_s["cliSessions"].as_array().unwrap().len(), 2);
+    Ok(())
+}

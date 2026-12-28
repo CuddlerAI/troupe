@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { Icon } from "./icons";
 import { hasCommandModifier, isMacPlatform, shortcutLabels } from "./shortcut-keys";
 import { useComposerCompletion } from "./composer-completion";
-import type { ContextUsage, QuotaLimitNotice, ConversationEntry, ConversationSendMode, ConversationSuggestions, QueuedMessage } from "./generated/contract";
+import type { ContextUsage, QuotaLimitNotice, ConversationEntry, ConversationSendMode, QueuedMessage } from "./generated/contract";
+import type { LocalConversationSuggestions } from "./conversation-suggestion-data";
 import type { ControlClient } from "./control-client";
 import { AttachmentPreview, attachmentExtension, attachmentSize, useAttachmentImage } from "./attachment-preview";
 import {
@@ -133,6 +134,7 @@ export function ConversationInput({
   modelMachine,
   onSwitchManagerModel,
   switchingModel = false,
+  disableModelSwitch = false,
   frozen = false,
   placeholder = "Message Manager, paste an image, or drop files...",
 }: {
@@ -152,11 +154,12 @@ export function ConversationInput({
   onOpenManagerTerminal?(): void;
   onInterrupt?(): Promise<unknown>;
   managerModelId?: string;
-  localSuggestions?: ConversationSuggestions;
+  localSuggestions?: LocalConversationSuggestions;
   modelOptions?: ModelOption[];
   modelMachine?: ProfileMachine;
   onSwitchManagerModel?(profileId: string): void;
   switchingModel?: boolean;
+  disableModelSwitch?: boolean;
   frozen?: boolean;
   placeholder?: string;
 }) {
@@ -209,7 +212,7 @@ export function ConversationInput({
     } : undefined,
   });
   useComposerFocus(completion.field.ref, editable && active && !stash.open && !completion.panel && !usage.open, completion.applyEdit);
-  const modelSwitchDisabled = switchingModel || status.starting || frozen;
+  const modelSwitchDisabled = switchingModel || status.starting || disableModelSwitch || frozen;
   const switchModel = !modelSwitchDisabled && onSwitchManagerModel && modelOptions?.some(option => option.id !== managerModelId)
     ? () => { modelButton.current?.focus(); modelButton.current?.click(); } : undefined;
   const sendLabel = queueActive ? "Queue message" : "Send";

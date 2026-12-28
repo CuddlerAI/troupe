@@ -4,7 +4,7 @@ import type { ContextMenuEntry, ContextMenuItem } from "./context-menu";
 import type { ControlClient } from "./control-client";
 import type { Manager, Pane, Project, Role, Session, Snapshot, Worktree } from "./generated/contract";
 import { findMachine } from "./machine-label";
-import { formatModelOptionText, profileToOption } from "./model-spec";
+import { buildModelOptions, formatModelOptionText } from "./model-spec";
 import { closePane } from "./pane-actions";
 import { offersAction } from "./pane-activity";
 import { RpcError } from "./rpc";
@@ -205,11 +205,14 @@ export function buildTreeMenuItems(target: TreeMenuTarget, actions: TreeMenuActi
       if (!pane.automaticModel) items.push(command("automatic", "Return to automatic tier", () => client.call("pane.resumeAutomatic", { id: pane.id })));
       if (offersAction(pane.state, "resume")) items.push(command("resume", "Resume", () => client.call("pane.resume", { id: pane.id })));
       if (offersAction(pane.state, "relaunch")) items.push(command("relaunch", "Relaunch", () => client.call("pane.relaunch", { id: pane.id })));
-      const profiles = paneProfiles(worktree, actions.snapshot.cliProfiles ?? []);
-      if (profiles.length) items.push({ id: "profile", label: "Switch CLI Profile", submenu: profiles.map(profile => {
-        const option = profileToOption(profile, actions.snapshot.machines, actions.controlMachineId, worktree.primaryMachineId);
-        return command(profile.id, formatModelOptionText(option),
-          () => client.call("cliProfile.switch", { target: { kind: "pane", paneId: pane.id }, profileId: profile.id }));
+      const cliProfiles = paneProfiles(worktree, actions.snapshot.cliProfiles ?? []);
+      const primary = target.project?.directoryKind === "plain" ? target.project.config.primaryMachineId : worktree.primaryMachineId;
+      const profiles = buildModelOptions({ machines: actions.snapshot.machines, cliProfiles }, actions.controlMachineId, primary, target.project?.directoryKind);
+      if (profiles.length) items.push({ id: "profile", label: "Switch CLI Profile", submenu: profiles.map(option => {
+        const label = formatModelOptionText(option);
+        if (option.lockReason) return { id: option.id, label: "Requires Git · " + label, disabled: true };
+        return command(option.id, label,
+          () => client.call("cliProfile.switch", { target: { kind: "pane", paneId: pane.id }, profileId: option.id }), !!option.unavailableReason);
       }) });
       if (canMove(pane, target.role) && findMachine(actions.snapshot.machines, pane.machineId)?.connection === "offline") {
         items.push(navigate("offline", "Offline recovery", { id, split, inspectorTab: "model", focus: "offline-move" }));

@@ -17,6 +17,7 @@ import {
 import { LONG_OPERATIONS } from "../src/rpc-session";
 import { RpcFrames } from "../src/stdio";
 import { FakeControl } from "./fake-control";
+import { sessionScenario } from "./session-scenario";
 
 test("the desktop shows connected after binding, checking the version and subscribing", async t => {
   const control = new FakeControl();
@@ -619,7 +620,12 @@ const sampleSkillConflictRestore: SkillConflictRestoreResult = {
   restoredPaths: [],
   restoredSkills: [],
 };
+const archivedSession = sessionScenario().update({ phase: "archived" });
 const longOperations: [string, unknown, (control: FakeControl) => void, (client: ControlClient) => Promise<unknown>][] = [
+  ["session.archive", archivedSession, control => control.handle("session.archive", () => archivedSession),
+    client => client.call("session.archive", { id: archivedSession.id })],
+  ["session.delete", null, control => control.handle("session.delete", () => null),
+    client => client.call("session.delete", { id: archivedSession.id })],
   ["machine.create", worker, control => control.handle("machine.create", () => worker),
     client => client.call("machine.create", { address: worker.address, config: worker.config })],
   ["machine.install", worker, control => control.handle("machine.install", () => worker),

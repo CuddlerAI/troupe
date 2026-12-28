@@ -1,4 +1,6 @@
 import { page } from "./dom";
+import { answerConfirmation, confirmationDialog } from "./confirm-dialog";
+import { localApi, uninstalled } from "./local-control-fixture";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { act } from "react";
@@ -496,6 +498,7 @@ test("Control Plane page renders profiles, pairing code, updates, override foote
   const bridge: DesktopBridge = {
     open: scenario.control.open,
     control: {
+      ...localApi,
       getState: async () => makeState(currentId),
       listLocalSshHosts: async () => [],
       listTailscalePeers: async () => ({ status: "notInstalled" }),
@@ -574,7 +577,7 @@ test("Control Plane page renders profiles, pairing code, updates, override foote
   });
   assert.match(isolatedHost.textContent!, /Control plane machine/);
   assert.doesNotMatch(isolatedHost.textContent!, /Control host/);
-  await press(isolatedHost, /Switch/);
+  await press(isolatedHost, "Switch to staging-control");
   assert.equal(selectProfile.mock.callCount(), 1);
   assert.deepEqual(selectProfile.mock.calls[0].arguments, ["stage"]);
 
@@ -793,4 +796,42 @@ test("Settings deep-links Overview OAuth sign-in into Plugins drawer and drives 
   const skillsPageAgain = view.querySelector<HTMLElement>('[aria-label="Settings: Skills"]')!;
   const packCardAgain = skillsPageAgain.querySelector<HTMLElement>('article[aria-label="Skill Pack troupe-engineering"]')!;
   assert.equal(packCardAgain.className.includes("settings-card-highlight"), false);
+});
+
+test("local Control Plane settings require confirmation and explain data retention before uninstall", async t => {
+  const { client } = await openWorkspace(t, sessionScenario().control);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  t.after(() => act(() => { root.unmount(); host.remove(); }));
+  const state: ControlState = { profiles: [], activeProfileId: "local", override: null, scope: "local",
+    target: { kind: "local", id: "local", name: "This machine", host: "studio" } };
+  const changes: string[] = [];
+  const control: ControlConnections = {
+    state, controlHostName: "studio", onChanged() {}, onRetry() {}, onEditing() {},
+    api: {
+      ...localApi,
+      getState: async () => state, listLocalSshHosts: async () => [],
+      listTailscalePeers: async () => ({ status: "stopped" }),
+      saveProfile: async () => state, deleteProfile: async () => state, selectProfile: async () => state,
+      interactiveLogin: () => { throw Error("Unexpected login"); },
+      getLocalStatus: async () => ({ ...uninstalled, installed: true, running: true, hcRunning: true }),
+      restartLocalControl: async () => { changes.push("restart"); return { ok: true, state }; },
+      uninstallLocalControl: async () => { changes.push("uninstall"); return { ok: true, state }; },
+    },
+  };
+  await act(async () => root.render(<ControlConnectionsContext.Provider value={control}>
+    <SettingsSystem client={client} snapshot={client.store.getState().snapshot} onNotify={() => {}} />
+  </ControlConnectionsContext.Provider>));
+  assert.match(host.textContent!, /Direct local.*studio.*Running.*LaunchAgent.*herdr-core/);
+  assert.doesNotMatch(host.textContent!, /SSH endpoint|Copy pairing code/);
+  await press(host, "Restart");
+  await answerConfirmation(false);
+  assert.deepEqual(changes, []);
+  await press(host, "Restart");
+  await answerConfirmation(true);
+  await press(host, "Uninstall");
+  assert.match(confirmationDialog().textContent!, /Project and Session data/);
+  assert.ok(confirmationDialog().querySelector(".btn-danger"));
+  await answerConfirmation(true);
+  assert.deepEqual(changes, ["restart", "uninstall"]);
 });

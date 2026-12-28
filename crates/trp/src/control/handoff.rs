@@ -633,7 +633,10 @@ fn read_records(cli: &Cli, bytes: &str) -> Transcript {
                 crate::transcript::Item::User(text) => {
                     out.messages.push((speaker(&text).into(), text));
                 }
-                crate::transcript::Item::Manager(text) => out.messages.push(("CLI".into(), text)),
+                crate::transcript::Item::Manager(text)
+                | crate::transcript::Item::Progress { text, .. } => {
+                    out.messages.push(("CLI".into(), text))
+                }
                 crate::transcript::Item::ToolUse { id, command, .. } => {
                     tools.push(id);
                     out.runs.push((command, String::new()));
@@ -1924,7 +1927,14 @@ pub(super) async fn ask_manager(state: &Shared, session: &mut Session) -> Result
     );
     let addr = &terminal.hc_terminal_id;
     let current = || current_manager_handoff(&state.borrow().store.db, &id, addr, &path, "asking");
-    let sent = conversation::send_input(&mut peer, addr, &ask, ready_wait(), current).await;
+    let sent = conversation::send_input(
+        &mut peer,
+        addr,
+        &ask,
+        ready_wait(),
+        conversation::InputRetry::Handoff(&current),
+    )
+    .await;
     let pending = load(&state.borrow().store.db, &id.0)?.is_some_and(|active| {
         active.state == "asking"
             && active.path == path
@@ -2492,6 +2502,9 @@ fn session_transcript(entries: &[ConversationEntry]) -> Transcript {
             )),
             ConversationContent::Manager { text, .. } => {
                 messages.push(("Manager".to_owned(), text.clone()))
+            }
+            ConversationContent::Progress { text, .. } => {
+                messages.push(("Manager progress".to_owned(), text.clone()))
             }
             ConversationContent::Forwarded { text } | ConversationContent::HcNotice { text } => {
                 messages.push(("Troupe".to_owned(), text.clone()))

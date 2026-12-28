@@ -231,7 +231,7 @@ async function checkRows(sidebar: Locator, state: string) {
     const issues: string[] = [];
     const containers = [
       ".project-rail", ".rail-scroll", ".rail-projects", ".sidebar-app-foot", ".project-focus-pane", ".project-focus-header", ".tree-hosting-row",
-      ".sidebar-progress-card", ".progress-filters button", ".tree-filter", ".tree-filter-field", ".session-sidebar", ".task-lane-header", ".lane-sub-badge",
+      ".sidebar-progress-card", ".progress-filters button", ".tree-filter", ".tree-filter-field", ".session-sidebar", ".task-lane-header",
       ".tree-action-row", ".tree-task-row", ".task-indicators", ".task-pr", ".task-reason-chip", ".mini-role-dots", ".tree-team-block", ".role-strip-main",
       ".instance-pill", ".role-summary-pill", ".overview-blocked", ".overview-project-heading", ".overview-counts", ".sidebar-task", ".bench-toggle", ".bench-bar",
       ".bench-panel", ".bench-list", ".session-sidebar details > summary", ".archive-bucket-head", ".archive-bucket-rows", ".archived-time",
@@ -327,13 +327,13 @@ async function checkRows(sidebar: Locator, state: string) {
         }
       }
     }
-    for (const pill of root.querySelectorAll(".task-pr, .mini-role-dots, .mini-role-dots > span, .task-reason-chip, .lane-sub-badge")) {
+    for (const pill of root.querySelectorAll(".task-pr, .mini-role-dots, .mini-role-dots > span, .task-reason-chip")) {
       if (getComputedStyle(pill).display === "none") continue;
       const range = document.createRange();
       range.selectNodeContents(pill);
       if (!pill.checkVisibility({ opacityProperty: true, visibilityProperty: true })
         || pill.scrollHeight > pill.clientHeight + 1
-        || (pill.matches(".task-pr, .task-reason-chip, .lane-sub-badge") && range.getClientRects().length !== 1)) {
+        || (pill.matches(".task-pr, .task-reason-chip") && range.getClientRects().length !== 1)) {
         issues.push(pill.className + " is hidden or wraps vertically");
       }
     }
@@ -364,6 +364,31 @@ async function check(page: Page, size: string, out: string) {
     await checkUiBaseline(page, size + " sidebar " + state);
     await page.screenshot({ path: join(out, "sidebar-rail-" + state + "-" + size + ".png"), animations: "disabled" });
   };
+  const captureThemes = async (state: string, verify: () => Promise<void>) => {
+    for (const theme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      await verify();
+      await capture(`${state}-${theme}`);
+    }
+    await page.emulateMedia({ colorScheme: null, reducedMotion: "no-preference" });
+  };
+  const empty = rail.getByRole("button", { name: "Focus project: Empty" });
+  const docs = rail.getByRole("button", { name: "Focus project: docs · Cross-team deployment and release archive" });
+  const checkWait = async (count: number) => {
+    const icon = list.locator(".task-status.progress-idle svg").first();
+    const heading = list.locator(".task-lane-header").first();
+    const number = card.getByRole("button", { name: "Wait " + count, exact: true }).locator("strong");
+    assert.deepEqual(await heading.locator("span").allTextContents(), ["Waiting", String(count)]);
+    assert.ok(await usesColorToken(icon, "color", "--amber"), "Use amber for the dashed circle");
+    assert.ok(await icon.evaluate(el => getComputedStyle(el).stroke === getComputedStyle(el).color));
+    assert.ok(await usesColorToken(heading, "color", "--amber"), "Use amber for the Waiting heading");
+    assert.ok(await usesColorToken(number, "color", "--amber"), "Use amber for the Wait count");
+    assert.ok(await usesColorToken(card.locator(".sidebar-progress-bar .progress-wait"), "backgroundColor", "--amber"));
+    const { ratio } = await measureContrast(icon);
+    console.log(size + " " + await page.locator("html").getAttribute("data-theme") + " Wait " + count + " dashed circle contrast: " + ratio);
+    assert.ok(ratio >= 4.5, "Keep the dashed circle legible over the task row");
+  };
   await rail.getByRole("button", { name: "Focus project: " + project }).click();
   if (width === 200) await page.getByRole("separator", { name: "Resize sidebar" }).press("Home");
   assert.equal((await sidebar.boundingBox())!.width, width);
@@ -381,14 +406,12 @@ async function check(page: Page, size: string, out: string) {
     getComputedStyle(icon).stroke === getComputedStyle(icon.closest(".task-lane-header")!).color)),
     "Inherit each lane's status color on its arrow when not hovered");
   const waitFilter = card.getByRole("button", { name: "Wait 8", exact: true });
-  const dotSize = width < 260 ? 4 : 5;
-  assert.deepEqual(await waitFilter.locator(".wait-alert-dot").evaluate(el => {
-    const box = el.getBoundingClientRect();
-    return [box.width, box.height];
-  }), [dotSize, dotSize], "Render the Wait alert dot at " + dotSize + "px");
-  const subBadge = list.locator(".lane-sub-badge");
-  assert.equal(await subBadge.textContent(), "2 blocked");
-  assert.equal(await subBadge.isVisible(), width >= 260, "Hide the blocked lane badge below 260px");
+  assert.equal(await rail.locator("[aria-current] .rail-blocked").textContent(), "2");
+  assert.equal(await sidebar.locator(".pending-pill").textContent(), "2 waiting");
+  await empty.hover();
+  assert.ok(await usesColorToken(empty, "color", "--foreground"));
+  await checkUiBaseline(page, size + " empty Project hover");
+  await page.mouse.move(0, 0);
   assert.equal(await list.locator(".task-indicators span", { hasText: /^Draft$/ }).count(), 0, "Remove trailing Draft labels");
   assert.equal(await list.locator(".archived-sessions summary").textContent(), "Archived (4)");
   const multi = list.locator(".sidebar-task").filter({ hasText: waiting });
@@ -405,9 +428,18 @@ async function check(page: Page, size: string, out: string) {
   assert.equal(await workingMulti.locator(".mini-role-dots").textContent(), "+1");
   assert.deepEqual(await list.locator(".task-lane").first().locator(".sidebar-task").evaluateAll(nodes =>
     nodes.slice(0, 3).map(node => node.getAttribute("data-status"))), ["blocked", "blocked", "idle"],
-    "Pin blocked tasks ahead of calm waiting tasks inside Waiting");
+    "Pin blocked tasks ahead of idle tasks inside Waiting");
   assert.equal(await list.locator(".tree-team-block").count(), 0);
-  await capture("grouped");
+  await captureThemes("grouped", async () => {
+    await checkWait(8);
+    assert.ok(await usesColorToken(empty, "color", "--dim-foreground"));
+    assert.equal(await empty.locator("circle").count(), 1);
+    assert.ok(await usesColorToken(docs, "color", "--foreground"));
+    const arc = docs.locator("circle.progress-wait");
+    assert.ok(await usesColorToken(arc, "color", "--amber"));
+    assert.ok(await arc.evaluate(el => getComputedStyle(el).stroke === getComputedStyle(el).color));
+    assert.equal(await docs.locator(".rail-blocked").count(), 0);
+  });
   await errorTask.locator(".tree-task-row").hover();
   await checkUiBaseline(page, size + " blocked error hover");
   await page.mouse.move(0, 0);
@@ -525,7 +557,7 @@ async function check(page: Page, size: string, out: string) {
   await page.mouse.move(0, 0);
   await list.evaluate(el => { el.scrollTop = 0; });
   assert.equal(await list.locator(".sidebar-task.expanded").count(), 20);
-  for (const [status, token] of Object.entries({ blocked: "--amber", working: "--blue", done: "--green", idle: "--dim-foreground" })) {
+  for (const [status, token] of Object.entries({ blocked: "--amber", working: "--blue", done: "--green", idle: "--amber" })) {
     const task = list.locator(`.sidebar-task.expanded[data-status="${status}"]`).first();
     assert.ok(await task.count(), "Expand a " + status + " task");
     assert.ok(await usesColorToken(task.locator(".task-status"), "color", token), "Use " + token + " for " + status);
@@ -541,19 +573,21 @@ async function check(page: Page, size: string, out: string) {
   await rail.getByRole("button", { name: "All projects overview" }).click();
   assert.equal(await sidebar.locator(".overview-heading").textContent(), "All Projects");
   assert.equal(await card.locator(".sidebar-progress-heading strong").textContent(), "6/22 done · 27%");
-  assert.ok(await card.getByRole("button", { name: "Wait 10", exact: true }).locator(".wait-alert-dot").isVisible());
+  assert.equal(await card.getByRole("button", { name: "Wait 10", exact: true }).getAttribute("title"), "Wait: 10");
   assert.deepEqual(await list.locator("h3").allTextContents(), ["Needs input", "Projects"]);
   assert.deepEqual(await list.locator(".overview-blocked .tree-task-name").allTextContents(), [waiting, blockedError]);
   assert.equal(await list.locator(".overview-project .sidebar-progress-bar").count(), 4);
-  const primaryOverviewWait = list.locator(".overview-project").first().locator(".overview-wait-chip");
-  assert.equal(await primaryOverviewWait.textContent(), "8 wait");
-  assert.equal(await primaryOverviewWait.locator(".wait-alert-dot").count(), 1);
-  const docsOverviewWait = list.locator(".overview-project", { hasText: "docs ·" }).locator(".overview-wait-chip");
-  assert.equal(await docsOverviewWait.textContent(), "1 wait");
-  assert.equal(await docsOverviewWait.locator(".wait-alert-dot").count(), 0);
+  const docsCard = list.locator(".overview-project", { hasText: "docs ·" });
   assert.equal(await list.locator(".closed-projects summary").textContent(), "Closed Projects (1)");
   await list.locator(".overview-blocked .tree-task-row").first().hover();
-  await capture("all");
+  await captureThemes("all", async () => {
+    assert.ok(await usesColorToken(list.getByText("8 wait", { exact: true }), "color", "--amber"));
+    assert.ok(await usesColorToken(docsCard.getByText("1 wait", { exact: true }), "color", "--amber"));
+    assert.ok(await usesColorToken(docsCard.locator(".sidebar-progress-bar > span"), "backgroundColor", "--amber"));
+    for (const label of ["0 run", "0 done"]) {
+      assert.ok(await usesColorToken(docsCard.getByText(label, { exact: true }), "color", "--dim-foreground"));
+    }
+  });
   const warning = list.locator(".tree-unrecognized > summary");
   const warningColor = await warning.evaluate(el => getComputedStyle(el).color);
   await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -612,17 +646,24 @@ async function check(page: Page, size: string, out: string) {
   assert.equal(await selected.textContent(), archiveName);
   await capture("archive-summary");
 
-  await rail.getByRole("button", { name: "Focus project: docs · Cross-team deployment and release archive" }).click();
-  assert.equal(await card.getByRole("button", { name: "Wait 1", exact: true }).locator(".wait-alert-dot").count(), 0,
-    "Omit the Wait alert dot when a project has only calm waiting tasks");
-  assert.equal(await list.locator(".task-lane-header.progress-wait-calm").count(), 1);
-  assert.equal(await list.locator(".lane-sub-badge").count(), 0);
-  await capture("calm");
+  await docs.click();
+  await page.mouse.move(0, 0);
+  await captureThemes("wait", async () => {
+    await checkWait(1);
+    for (const name of ["Run 0", "Done 0"]) {
+      assert.ok(await usesColorToken(card.getByRole("button", { name }).locator("strong"), "color", "--dim-foreground"));
+    }
+  });
 
-  await rail.getByRole("button", { name: "Focus project: Empty" }).click();
+  await empty.click();
   assert.ok(await page.locator(".project-home").isVisible());
   await checkFilter(sidebar, size, width, "no-manager");
-  await capture("no-manager");
+  await captureThemes("empty", async () => {
+    assert.ok(await usesColorToken(empty, "color", "--foreground"));
+    assert.equal(await card.locator(".sidebar-progress-bar > span").count(), 0);
+    assert.equal(await card.locator(".progress-zero").count(), 3);
+    assert.ok(await usesColorToken(card.getByRole("button", { name: "All 0" }).locator("strong"), "color", "--foreground"));
+  });
   await rail.getByRole("button", { name: "Focus project: " + project }).click();
   assert.equal(await page.locator(".topbar-task").textContent(), "Workspace navigation");
   assert.equal(await list.locator(".tree-task-row.active .tree-task-name").textContent(), "Workspace navigation");
@@ -664,6 +705,7 @@ async function checkDeliveryCi() {
     assert.equal(await page.locator(".topbar .model-id").textContent(), model);
     const title = sidebar.locator(".tree-task-name");
     const available = (await title.boundingBox())!.width;
+    const runningWidths = { dark: 0, light: 0 };
     for (const ciStatus of ["running", "failed"] as const) {
       const status = ciStatus === "running" ? "working" : "idle";
       scenario.updateWorktree({ deliveryBranches: [{ ...pr, ciStatus }] });
@@ -673,7 +715,7 @@ async function checkDeliveryCi() {
       assert.equal(await tag.getAttribute("aria-label"), "#473 · CI " + ciStatus);
       assert.ok((await title.boundingBox())!.width >= available - 1, "Keep the same space for the task name when CI changes");
       assert.ok(await title.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "Keep the Build title visible");
-      assert.equal(await sidebar.locator(".rail-blocked, .pending-pill, .wait-alert-dot").count(), 0);
+      assert.equal(await sidebar.locator(".rail-blocked, .pending-pill, .task-reason-chip, .row-blocked-tint").count(), 0);
       const strip = page.locator(".closure-strip");
       assert.equal(await strip.getAttribute("data-state"), status);
       assert.equal(await strip.locator(".closure-pr").getAttribute("title"), "PR #473 · CI " + ciStatus);
@@ -682,6 +724,15 @@ async function checkDeliveryCi() {
         await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
         await page.locator(`html[data-theme="${theme}"]`).waitFor();
         const name = `sidebar-rail-ci-${ciStatus}-${size}-${theme}`;
+        const tagWidth = (await tag.boundingBox())!.width;
+        if (ciStatus === "running") {
+          runningWidths[theme] = tagWidth;
+        } else {
+          const shadow = await tag.evaluate(el => getComputedStyle(el).boxShadow);
+          assert.deepEqual(shadow.match(/-?[\d.]+px|inset/g), ["0px", "0px", "0px", "1px", "inset"],
+            name + " must use a uniform 1px inset stroke without the 0px -2px offset");
+          assert.ok(Math.abs(tagWidth - runningWidths[theme]) <= 1, name + " must keep #473 within 1px of its running width");
+        }
         await checkRows(sidebar, name);
         await checkUiBaseline(page, name);
         await page.screenshot({ path: join(out, name + ".png"), animations: "disabled" });

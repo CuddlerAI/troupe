@@ -79,3 +79,64 @@
   box-shadow: var(--shadow-popover);
   font: var(--text-xs)/1.4 var(--font-mono);
 }
+
+.combo-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--amber-foreground);
+}
+.combo-lock-reason {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--amber-foreground);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.combo-item[aria-disabled="true"] {
+  cursor: not-allowed;
+  background: transparent;
+  opacity: .86;
+}
+.combo-item[aria-disabled="true"] :is(.combo-model-secondary, .combo-profile-meta),
+.combo-item[aria-disabled="true"] .combo-item-meta { color: var(--foreground); }
+.combo-trigger[aria-invalid="true"] { border-color: var(--red); color: var(--red-foreground); }
+.alignment-notice { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.alignment-notice[aria-hidden="true"] { visibility: hidden; }
+.alignment-alert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--red-foreground);
+  background: var(--red-soft);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.alignment-alert > span { flex: 1 1 220px; min-width: 0; }
+.alignment-alert .btn { max-width: 100%; white-space: normal; height: auto; padding-block: 4px; }
+
+.manager-recovery {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  max-width: 560px;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  font-size: var(--text-base);
+  overflow-wrap: anywhere;
+}
+.manager-recovery strong, .manager-recovery label { display: flex; align-items: flex-start; gap: 8px; }
+.manager-recovery strong { color: var(--red-foreground); }
+.manager-recovery p { margin: 0; color: var(--muted-foreground); }
+.manager-recovery label { font-size: var(--text-sm); }
+.manager-recovery input { flex: none; margin: 2px 0 0; accent-color: var(--primary); }
+.manager-recovery .btn { justify-self: start; max-width: 100%; height: auto; padding-block: 8px; white-space: normal; }
+.field.combo-stacked :is(.model-id, .combo-model-caption) { white-space: normal; overflow-wrap: anywhere; }

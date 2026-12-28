@@ -7,11 +7,13 @@ import type { MachineApi } from "./machine-api";
 import type { MachineRoutesHandle } from "./machine-routes";
 import { ModalDialog } from "./modal-dialog";
 import type { Notify } from "./toast-stack";
+import { useControlMachineId } from "./machine-label";
 import { MachinesAndModels } from "./machines-models";
 import type { ModelVerification } from "./model-spec";
 import {
   CreateProjectForm,
   initialProjectDraft,
+  projectTarget,
   type ProjectDraftState,
 } from "./create-project-form";
 
@@ -81,6 +83,7 @@ export function Onboarding({
   const formId = useId();
   const [draft, setDraft] = useState<ProjectDraftState>(() => initialProjectDraft(snapshot));
   const [busy, setBusy] = useState(false);
+  const { plain, manager } = projectTarget(snapshot, draft, useControlMachineId(client));
 
   return (
     <ModalDialog className="ob-dialog" aria-labelledby="onboarding-title" onDismiss={onClose}>
@@ -159,7 +162,7 @@ export function Onboarding({
             </>}
             {step === 1
               ? <button key="continue" type="button" className="btn btn-primary" onClick={() => onStepChange(2)}>Continue</button>
-              : <button key="create" type="submit" form={formId} className="btn btn-primary" disabled={busy}>
+              : <button key="create" type="submit" form={formId} className="btn btn-primary" disabled={busy || (plain && !manager)}>
                   {busy ? "Creating..." : "Create & Start Chat"}
                 </button>}
           </div>

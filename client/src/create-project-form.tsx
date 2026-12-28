@@ -9,9 +9,9 @@ import type { ControlClient } from "./control-client";
 import type { CliProfile, DirectoryKind, DotTroupeSummary, MachineAddress, Snapshot, TeamRole } from "./generated/contract";
 import { findMachine, machineLabel, useControlHostName, useControlMachineId } from "./machine-label";
 import { MachineSleepWarning } from "./machine-sleep-warning";
-import { buildModelOptions, ModelCombobox, resolveProfileId } from "./model-spec";
+import { buildModelOptions, cliUnavailable, closestModel, ModelCombobox, type ModelOption, resolveProfileId } from "./model-spec";
 import { ProjectRolePicker } from "./project-role-picker";
-import { repoConfigPathWarnings } from "./repo-config";
+import { openRepoConfigTask, repoConfigPathWarnings } from "./repo-config";
 import type { Notify } from "./toast-stack";
 import type { DesktopFiles } from "./import-wizard";
 
@@ -20,6 +20,7 @@ export interface TeamMemberDraft {
   count: number;
   modelId: string;
   useDefaultModel?: boolean;
+  matchedDefault?: string;
 }
 
 export interface ProjectDraftState {
@@ -35,6 +36,7 @@ export interface ProjectDraftState {
   sourceMachineId: string | null;
   managerModelId: string;
   useDefaultManagerModel?: boolean;
+  alignment?: "source" | "plain";
   teamMembers: TeamMemberDraft[];
 }
 
@@ -43,7 +45,6 @@ type FolderStatus = DirectoryKind | "missing" | "unknown";
 type FolderProbe = { status: FolderStatus; branch?: string | null; hasDotTroupe?: boolean; dotTroupe?: DotTroupeSummary | null };
 
 const folderMessages = {
-  plain: "Plain folder mode: chat and file editing work normally; Git branch features are off.",
   missing: "This folder does not exist on the selected machine. Check the path or choose another folder.",
   unknown: "Could not verify this folder on the selected machine.",
 };
@@ -78,28 +79,55 @@ export function basenameOf(path: string): string {
   return parts.at(-1) ?? "";
 }
 
-function preferredProjectProfile({ cliProfiles, machines }: Pick<Snapshot, "cliProfiles" | "machines">) {
+function defaultSource(machines: Snapshot["machines"]) {
+  return machines.find(machine => machine.connection === "online" && machine.address.kind === "control")
+    ?? machines.find(machine => machine.connection === "online");
+}
+
+function preferredProjectProfile({ cliProfiles, machines }: Pick<Snapshot, "cliProfiles" | "machines">, sourceId = defaultSource(machines)?.id ?? "machine:control", plain = false) {
+  const source = findMachine(machines, sourceId);
   const boundMachine = (profile: CliProfile) => profile.config.machineId ? findMachine(machines, profile.config.machineId) : undefined;
-  return cliProfiles.find(profile => boundMachine(profile)?.connection === "online")
+  const candidates = plain ? cliProfiles.filter(profile => !cliUnavailable(source, profile.config.cli)) : cliProfiles;
+  const same = candidates.find(profile => source
+    ? source.connection === "online" && boundMachine(profile) === source
+    : profile.config.machineId === sourceId);
+  const unbound = candidates.find(profile => !profile.config.machineId);
+  if (plain) return same ?? unbound;
+  return same ?? unbound
+    ?? cliProfiles.find(profile => boundMachine(profile)?.connection === "online")
     ?? cliProfiles.find(boundMachine)
-    ?? cliProfiles.find(profile => !profile.config.machineId)
     ?? cliProfiles[0];
+}
+
+function alignProjectDraft(draft: ProjectDraftState, options: ModelOption[], reason: "plain" | "source", defaults?: Record<string, string>) {
+  function aligned(id: string) {
+    const option = options.find(item => item.id === id);
+    if (!option?.lockReason && !option?.unavailableReason) return id;
+    return closestModel(options, id)?.id ?? (reason === "source" ? id : "");
+  }
+  const managerModelId = aligned(draft.managerModelId);
+  const teamMembers = draft.teamMembers.map(member => {
+    const modelId = aligned(member.modelId);
+    if (member.modelId === modelId) return member;
+    const matchedDefault = modelId && defaults?.[member.roleId] === member.modelId ? member.modelId : undefined;
+    return { ...member, modelId, useDefaultModel: false, matchedDefault };
+  });
+  if (managerModelId === draft.managerModelId && teamMembers.every((member, index) => member === draft.teamMembers[index])) return draft;
+  return { ...draft, managerModelId, teamMembers, alignment: reason,
+    useDefaultManagerModel: managerModelId === draft.managerModelId && draft.useDefaultManagerModel };
 }
 
 export function projectTarget(snapshot: Snapshot, draft: ProjectDraftState, controlMachineId: string | null) {
   const { sourceMachineId } = draft;
-  const preferred = preferredProjectProfile(snapshot);
-  const selected = draft.useDefaultManagerModel ? undefined : snapshot.cliProfiles.find(profile => profile.id === draft.managerModelId);
-  const manager = selected ?? preferred;
-  const machineId = sourceMachineId
-    ?? snapshot.machines.find(machine => machine.connection === "online" && machine.address.kind === "control")?.id
-    ?? snapshot.machines.find(machine => machine.connection === "online")?.id
-    ?? controlMachineId
-    ?? "machine:control";
+  const machineId = sourceMachineId ?? defaultSource(snapshot.machines)?.id ?? controlMachineId ?? "machine:control";
   const machine = findMachine(snapshot.machines, machineId);
   const missingMachine = !!sourceMachineId && !machine && machineId !== (controlMachineId ?? "machine:control");
   const canProbe = machine ? machine.connection === "online" : !missingMachine && machineId === (controlMachineId ?? "machine:control");
-  return { manager, machine, machineId, missingMachine, canProbe, roleFallback: preferred?.id ?? "" };
+  const plain = currentFolderProbe(draft, machineId)?.status === "plain";
+  const preferred = plain && !canProbe ? undefined : preferredProjectProfile(snapshot, machineId, plain);
+  const selected = draft.useDefaultManagerModel ? undefined : snapshot.cliProfiles.find(profile => profile.id === draft.managerModelId);
+  const manager = plain && !preferred ? undefined : selected ?? preferred;
+  return { manager, machine, machineId, missingMachine, canProbe, plain, roleFallback: preferred?.id ?? "" };
 }
 
 const missingMachineMessage = "The selected machine is no longer registered. Select another machine to create this project.";
@@ -148,7 +176,7 @@ export async function submitCreateProject(
   onFolderChecked?: (result: NonNullable<ProjectDraftState["folderProbe"]>) => void,
   confirmRepoConfigPaths = false,
   onResourcesCreated?: (resources: CreatedProjectResources) => void,
-): Promise<{ projectId: string; sessionId: string }> {
+): Promise<CreatedProjectResources & { startInitTask?: boolean }> {
   const pathError = requiredPath(draft.dirPath, "Choose or enter a project folder.");
   if (pathError) throw Error(pathError);
   const dirPath = draft.dirPath.trim();
@@ -172,9 +200,22 @@ export async function submitCreateProject(
     onFolderChecked?.(checkedProbe);
   }
   if (canProbe && status === "missing") throw new MissingProjectFolder(folderMessages.missing);
+  if (draft.initializeRepoConfig && !hasDirectoryKind(status)) {
+    throw Error("Check the folder on the selected machine before initializing .troupe/.");
+  }
   const useRepoConfig = checkedProbe?.hasDotTroupe && checkedProbe.useRepoConfig !== false;
   if (useRepoConfig && checkedProbe?.dotTroupe?.error) throw Error(`The repository configuration cannot be loaded: ${checkedProbe.dotTroupe.error}`);
-  const { roles } = client.store.getState().snapshot;
+  const latest = client.store.getState().snapshot;
+  const { roles } = latest;
+  const teamRoles = teamRolesFromDraft(draft.teamMembers, profileIds, roleFallback);
+  if (status === "plain") {
+    const options = buildModelOptions(latest, controlMachineId, primaryMachineId, "plain");
+    if (!closestModel(options)) throw Error("Enable a model on the source Machine in Machines & Models or change the source Machine.");
+    const allowed = new Set(options.filter(option => !option.lockReason && !option.unavailableReason).map(option => option.id));
+    if (!allowed.has(managerModelId) || teamRoles.some(member => member.cliOrder.some(id => !allowed.has(id)))) {
+      throw Error("Cross-Machine execution requires a Git repository. Review the models on the source Machine before creating this Project.");
+    }
+  }
   if (draft.teamMembers.some(member => !roles.some(role => role.id === member.roleId))) {
     throw Error("Remove deleted roles before creating this project.");
   }
@@ -192,7 +233,7 @@ export async function submitCreateProject(
     projectId: project.id,
     config: {
       name: draft.teamMembers.length ? `${name} Team` : "Manager Only",
-      roles: teamRolesFromDraft(draft.teamMembers, profileIds, roleFallback),
+      roles: teamRoles,
     },
   });
 
@@ -214,8 +255,9 @@ export async function submitCreateProject(
   });
 
   const resources = { projectId: project.id, sessionId: session.id };
-  onResourcesCreated?.(resources);
   if (draft.initializeRepoConfig && !checkedProbe?.hasDotTroupe) {
+    if (status === "git") return { ...resources, startInitTask: true };
+    onResourcesCreated?.(resources);
     await client.call("project.initRepoConfig", {
       projectId: project.id,
       ...(confirmRepoConfigPaths ? { confirmRepoConfigPaths: true } : {}),
@@ -257,8 +299,10 @@ export function CreateProjectForm({
   const controlMachineId = useControlMachineId(client);
   const controlHostName = useControlHostName(client);
   const profileIds = useMemo(() => new Set(snapshot.cliProfiles.map(p => p.id)), [snapshot.cliProfiles]);
-  const { manager, machine, machineId, missingMachine, canProbe, roleFallback } = projectTarget(snapshot, draft, controlMachineId);
-  const options = buildModelOptions(snapshot, controlMachineId, machineId);
+  const { manager, machine, machineId, missingMachine, canProbe, plain, roleFallback } = projectTarget(snapshot, draft, controlMachineId);
+  const options = useMemo(() => buildModelOptions(snapshot, controlMachineId, machineId, plain ? "plain" : undefined),
+    [snapshot, controlMachineId, machineId, plain]);
+  const [dismissed, setDismissed] = useState(false);
   const isOwnDesktop = machine?.address.kind === "desktop" && machine.address.clientId === client.clientId;
   const isControl = machine?.address.kind === "control" || (!machine && machineId === (controlMachineId ?? "machine:control"));
   const machineName = !machine && isControl ? controlHostName : machineLabel(snapshot.machines, controlMachineId, machineId);
@@ -338,7 +382,7 @@ export function CreateProjectForm({
         void updated;
         return;
       }
-      const { sessionId } = await submitCreateProject(client, snapshot, controlMachineId, draft, folderProbe => {
+      const { sessionId, startInitTask } = await submitCreateProject(client, snapshot, controlMachineId, draft, folderProbe => {
         controller.signal.throwIfAborted();
         onChange(current => applyProbe(current, folderProbe, folderProbe.path));
         if (folderProbe.hasDotTroupe && !folderProbe.dotTroupe?.error) {
@@ -350,7 +394,8 @@ export function CreateProjectForm({
       if (!controller.signal.aborted) {
         setCreatedResources(null);
         onNotify?.(`Created project "${draft.name || draft.dirPath}"`, "success");
-        onCreated(sessionId);
+        if (startInitTask) openRepoConfigTask(client, sessionId, "init", onCreated);
+        else onCreated(sessionId);
       }
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -400,15 +445,14 @@ export function CreateProjectForm({
       ...member,
       ...roleModelDraft([member.useDefaultModel ? undefined : member.modelId, roleDefaultModels?.[member.roleId]], profileIds, roleFallback),
     }));
-    if (draft.managerModelId !== managerId || members.some((member, i) => member.modelId !== draft.teamMembers[i].modelId)) {
-      onChange({
-        ...draft,
-        managerModelId: managerId,
-        useDefaultManagerModel: draft.useDefaultManagerModel || !profileIds.has(draft.managerModelId),
-        teamMembers: members,
-      });
+    const next = { ...draft, managerModelId: managerId,
+      useDefaultManagerModel: draft.useDefaultManagerModel || !profileIds.has(draft.managerModelId), teamMembers: members };
+    const aligned = plain ? alignProjectDraft(next, options, "plain", roleDefaultModels) : next;
+    if (draft.managerModelId !== aligned.managerModelId || aligned.teamMembers.some((member, i) => member.modelId !== draft.teamMembers[i].modelId)) {
+      if (aligned !== next) setDismissed(false);
+      onChange(aligned);
     }
-  }, [draft, manager, profileIds, roleDefaultModels, roleFallback, onChange]);
+  }, [draft, manager, profileIds, roleDefaultModels, roleFallback, onChange, options, plain]);
 
   function toggleRole(roleId: string) {
     const exists = draft.teamMembers.some(member => member.roleId === roleId);
@@ -449,7 +493,11 @@ export function CreateProjectForm({
             disabled={snapshot.machines.length + Number(!machine) <= 1}
             onChange={event => {
               browser.close();
-              onChange({ ...draft, sourceMachineId: event.currentTarget.value, folderProbe: undefined });
+              const sourceMachineId = event.currentTarget.value;
+              setDismissed(false);
+              setError("");
+              onChange(alignProjectDraft({ ...draft, sourceMachineId, folderProbe: undefined, alignment: undefined },
+                buildModelOptions(snapshot, controlMachineId, sourceMachineId, "plain"), "source", roleDefaultModels));
             }}
           >
             {!machine && <option value={machineId} disabled={missingMachine}>{machineName}</option>}
@@ -482,6 +530,7 @@ export function CreateProjectForm({
                   ...draft,
                   sourceMachineId: machineId,
                   dirPath,
+                  alignment: undefined,
                   folderProbe: path === dirPath.trim() ? draft.folderProbe : undefined,
                   name: draft.nameEdited ? draft.name : basenameOf(dirPath),
                 });
@@ -498,9 +547,10 @@ export function CreateProjectForm({
             This path looks like a local macOS folder, but the project source is on {machineName}.
           </span>}
           {showFolderStatus && <div id="project-folder-status" className={folderStatus === "git" ? "info-strip git" : "info-strip"} role="status">
-            <span className={`dot ${folderStatus === "git" ? "dot-green" : "dot-dim"}`} aria-hidden="true" />
+            {plain ? <Icon name="lock" size={14} /> : <span className={`dot ${folderStatus === "git" ? "dot-green" : "dot-dim"}`} aria-hidden="true" />}
             <span>{folderStatus === "git"
               ? `Git repository detected${probe?.branch ? " (" + probe.branch + ")" : ""}. Branch isolation and diff views enabled automatically.`
+              : folderStatus === "plain" ? `Plain folder mode · Locked to ${machineName}. Git branches and cross-Machine execution are off.`
               : folderStatus ? folderMessages[folderStatus] : canProbe
                 ? "Checking this folder on the selected machine..."
                 : "Connect the selected machine to check this folder."}</span>
@@ -540,7 +590,9 @@ export function CreateProjectForm({
           </span>
         </label> : <label className="repo-config-init-toggle">
           <input type="checkbox" checked={Boolean(draft.initializeRepoConfig)} onChange={event => onChange({ ...draft, initializeRepoConfig: event.currentTarget.checked })} />
-          <span><strong>Initialize .troupe/ after creation</strong><span className="dim-copy">Keep this Project configuration in the repository.</span></span>
+          <span><strong>Initialize .troupe/ after creation</strong><span className="dim-copy">{folderStatus === "git"
+            ? "Start a Manager task in the first chat to scan the files and open a pull request for you to merge."
+            : "Keep this Project configuration in the repository."}</span></span>
         </label>}
         <MachineSleepWarning machines={snapshot.machines} machineId={machineId} />
       </div>
@@ -570,10 +622,15 @@ export function CreateProjectForm({
             ariaLabel="Manager model"
             value={manager?.id ?? ""}
             options={options}
-            onChange={managerModelId => onChange({ ...draft, managerModelId, useDefaultManagerModel: false })}
+            onChange={managerModelId => onChange({ ...draft, managerModelId, useDefaultManagerModel: false, alignment: undefined })}
           />
+          {draft.alignment && manager && <div className="alignment-notice dim-copy" role="status" aria-hidden={dismissed}>
+            <span>{draft.alignment === "plain" ? "Plain folder detected" : "Source Machine changed"}. Models aligned to {machineName}.</span>
+            <button type="button" className="btn btn-ghost btn-xs" aria-label="Dismiss alignment notice" disabled={dismissed} onClick={() => setDismissed(true)}><Icon name="close" size={14} /></button>
+          </div>}
           {!manager && !missingMachine && <div className="dim-copy" role="status">
-            Enable a model in Machines &amp; Models to create this project. {onGoToModels &&
+            {plain ? `No models enabled on ${machineName}. Enable a CLI Profile in Machines & Models or change the source Machine. `
+              : "Enable a model in Machines & Models to create this project. "}{onGoToModels &&
               <button type="button" className="btn btn-ghost btn-xs" onClick={onGoToModels}>Configure models</button>}
           </div>}
           {manager?.config.machineId && findMachine(snapshot.machines, manager.config.machineId) !== machine &&
@@ -584,7 +641,11 @@ export function CreateProjectForm({
 
     <ProjectRolePicker roles={snapshot.roles} members={draft.teamMembers} options={options}
       preferredMachineId={machine?.id ?? machineId} onToggle={toggleRole} modelId={member => member.modelId}
-      onModelChange={(member, modelId) => changeMember(member, { modelId, useDefaultModel: false })}
+      onModelChange={(member, modelId) => changeMember(member, { modelId, useDefaultModel: false, matchedDefault: undefined })}
+      renderDetails={member => {
+        const from = options.find(option => option.id === member.matchedDefault && option.lockReason);
+        return from && <div className="role-match-note dim-copy">Global default on {from.machineName} matched to {machineName} for this plain folder.</div>;
+      }}
       onCountChange={(member, count) => changeMember(member, { count })} />
     {error && <p role="alert" className="inline-alert">{error}
       {pathConfirmationRequired && <button type="button" className="btn btn-xs btn-primary" onClick={() => { const form = document.getElementById(formId); if (form instanceof HTMLFormElement) void submit(form, true); }}>Confirm repository paths</button>}
@@ -603,6 +664,7 @@ export function CreateProjectForm({
         ...current,
         sourceMachineId: machineId,
         dirPath: folder.path,
+        alignment: undefined,
         name: current.nameEdited ? current.name : basenameOf(folder.path),
         folderProbe: folder.kind
           ? { machineId, path: folder.path.trim(), status: folder.kind, branch: folder.branch }

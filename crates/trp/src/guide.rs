@@ -424,6 +424,17 @@ const GUIDES: &[GuideSpec] = &[
             content: CODEX_ISOLATED_SKILLS_REF,
         }],
     },
+    GuideSpec {
+        topic: "troupe-config",
+        title: "Share Project Configuration",
+        summary: "Run the built-in troupe-config Skill with init or update to prepare a .troupe/ pull request for the user to merge.",
+        stub: include_str!("../defaults/skills/troupe-config/SKILL.md"),
+        references: &[ReferenceSpec {
+            name: "reconcile",
+            title: "Reconcile Managed Configuration",
+            content: include_str!("../defaults/skills/troupe-config/references/reconcile.md"),
+        }],
+    },
 ];
 
 #[derive(Serialize)]
@@ -892,6 +903,7 @@ mod tests {
                 ),
                 ("widget-dashboard", vec!["widget-schema-examples"]),
                 ("handoff-and-recovery", vec!["codex-isolated-skills"]),
+                ("troupe-config", vec!["reconcile"]),
             ]
         );
     }

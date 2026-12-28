@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import childProcess, { type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -582,4 +583,424 @@ test("required release actions refuse stale installers and allow the target page
   await assert.rejects(invoke("openInstaller", target), /changed/);
   await assert.rejects(invoke("revealInstaller", target), /changed/);
   assert.deepEqual(opened, ["https://github.com/CuddlerAI/troupe/releases/tag/v2.0.0"]);
+});
+
+const releaseRepo = "Example_1/desktop.test-2";
+const github = "https://github.com/" + releaseRepo + "/releases";
+const preview = release("1.10.0-preview.20261226030347.2", "preview");
+
+test("the configured release repository serves the target page, manifest and installer", async t => {
+  const { make } = await fixture(t);
+  const updater = make({ baseUrl: undefined, releaseRepo });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    requests.push(url);
+    return url.endsWith(".dmg") ? new Response(dmg) : Response.json(preview);
+  });
+  const targetTag = preview.tag;
+  const page = github + "/tag/" + targetTag;
+  assert.equal(updater.releasePage(targetTag), page);
+  const result = await updater.downloadUpdate({ targetTag });
+  assert.equal(result.status, "downloaded");
+  assert.equal(updater.releasePage(), page);
+  const prefix = github + "/download/" + targetTag + "/";
+  assert.deepEqual(requests, [prefix + "release-manifest.json", prefix + preview.desktop["darwin-arm64"].filename]);
+  for (const repo of ["./b", "a/.", "/b", "a/", "a/b/c", "a..b/c", "a/b?name", "a/b\n", "a/é"]) {
+    const invalid = make({ baseUrl: undefined, releaseRepo: repo });
+    assert.throws(() => invalid.releasePage(targetTag), /repository/i);
+    assert.match((await invalid.checkForUpdates({ manual: true })).error!, /repository/i);
+  }
+  assert.equal(requests.length, 2);
+});
+
+function mockGh(t: TestContext, directory: string, ...scripts: (string | undefined)[]) {
+  const calls: { file: string; args: string[]; child: childProcess.ChildProcess }[] = [];
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, "spawn", (file: string, args: string[], options: SpawnOptions) => {
+    assert.equal(options.env?.GH_PROMPT_DISABLED, "1");
+    assert.deepEqual(options.stdio, ["ignore", "pipe", "pipe"]);
+    const script = scripts.shift();
+    const child = script === undefined ? spawn(join(directory, "missing-gh"), [], options)
+      : spawn(process.execPath, ["-e", script], options);
+    calls.push({ file, args, child });
+    return child;
+  });
+  return calls;
+}
+
+function stdout(value: string) {
+  return 'process.stdout.write(' + JSON.stringify(value) + ');';
+}
+
+function ghError(message: string) {
+  return 'process.stderr.write(' + JSON.stringify(message) + '); process.exitCode = 1;';
+}
+
+function githubStatus(t: TestContext, status: number) {
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    requests.push(url);
+    return new Response(null, { status });
+  });
+  return requests;
+}
+
+test("GitHub 404 streams the manifest and DMG through gh and reuses the authenticated source", async t => {
+  const { make, directory } = await fixture(t);
+  const updater = make({ releaseRepo, baseUrl: undefined });
+  const requests = githubStatus(t, 404);
+  const calls = mockGh(t, directory, stdout(JSON.stringify(preview)), stdout(dmg.toString()));
+  const targetTag = preview.tag;
+  const found = await updater.checkForUpdates({ manual: true, targetTag });
+  assert.equal(found.status, "available", found.error);
+  const ready = await updater.downloadUpdate();
+  assert.equal(ready.status, "downloaded", ready.error);
+  assert.deepEqual(await readFile(ready.installerPath), dmg);
+  assert.deepEqual(requests, [github + "/download/" + targetTag + "/release-manifest.json"]);
+  assert.deepEqual(calls.map(call => call.args), ["release-manifest.json", preview.desktop["darwin-arm64"].filename].map(file =>
+    ["release", "download", targetTag, "--repo", releaseRepo, "--pattern", file, "--output", "-"]));
+});
+
+test("GitHub 401 tries gh on PATH, absolute HOME and system paths only on ENOENT", async t => {
+  const { make, directory } = await fixture(t);
+  const home = process.env.HOME;
+  t.after(() => {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+  });
+  const updater = make({ releaseRepo, baseUrl: undefined });
+  githubStatus(t, 401);
+  const paths = process.platform === "darwin" ? ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] : ["/usr/local/bin/gh", "/usr/bin/gh"];
+  const calls = mockGh(t, directory, undefined, undefined, undefined, stdout(JSON.stringify(release())));
+  process.env.HOME = directory;
+  const state = await updater.checkForUpdates({ manual: true });
+  assert.equal(state.status, "available", state.error);
+  assert.deepEqual(calls.map(call => call.file), ["gh", join(directory, ".local/bin/gh"), ...paths]);
+  assert.deepEqual(calls[0].args, ["release", "download", "--repo", releaseRepo, "--pattern", "release-manifest.json", "--output", "-"]);
+  process.env.HOME = "relative";
+  const missing = await updater.checkForUpdates({ manual: true });
+  assert.match(missing.error!, /install GitHub CLI/i);
+  assert.deepEqual(calls.slice(4).map(call => call.file), ["gh", ...paths]);
+});
+
+for (const [reason, message, expected] of [
+  ["login", "To get started with GitHub CLI, please run: gh auth login", /gh auth login/],
+  ["permission", "HTTP 403: Resource not accessible by integration", /permission|access/i],
+  ["release", "release not found", /release .*not found/i],
+  ["asset", "no assets match the file pattern", /asset .*not found/i],
+  ["network", "network error", /network/i],
+] as const) {
+  test("GitHub 403 stops at the first installed gh and explains " + reason + " errors", async t => {
+    const { make, directory } = await fixture(t);
+    const updater = make({ releaseRepo, baseUrl: undefined });
+    githubStatus(t, 403);
+    const calls = mockGh(t, directory, ghError(message + "\nprivate diagnostics"), stdout(JSON.stringify(release())));
+    const result = await updater.checkForUpdates({ manual: true, targetTag: reason === "asset" ? "v1.10.0" : preview.tag });
+    assert.equal(result.status, "error");
+    assert.match(result.error, expected);
+    assert.doesNotMatch(result.error, /private diagnostics/);
+    assert.equal(calls.length, 1);
+  });
+}
+
+const holdOpen = "setTimeout(() => {}, 5000);";
+
+test("cancelling a streaming gh fallback after a public manifest kills gh and removes the partial DMG", { timeout: 7000 }, async t => {
+  const { make, directory, files } = await fixture(t);
+  const updater = make({ baseUrl: undefined });
+  const calls = mockGh(t, directory, stdout("Trou") + holdOpen);
+  t.mock.method(globalThis, "fetch", async (url: string) =>
+    url.endsWith(".json") ? Response.json(release()) : new Response(null, { status: 403 }));
+  const partial = new Promise<void>(resolve => {
+    updater.subscribe(state => { if (state.progress?.receivedBytes === 4) resolve(); });
+  });
+  const download = updater.downloadUpdate();
+  await Promise.race([partial, download]);
+  assert.deepEqual(updater.getState().progress, { receivedBytes: 4, totalBytes: dmg.length, percent: Math.floor(400 / dmg.length) });
+  assert.match((await files())[0], /\.part$/);
+  const events: DesktopUpdateState[] = [];
+  updater.subscribe(state => events.push(state));
+  await updater.cancelDownload();
+  assert.equal((await download).status, "available");
+  assert.ok(calls[0].child.signalCode);
+  assert.equal(calls[0].args[4], "CuddlerAI/troupe");
+  assert.ok(events.every(state => !state.progress && !state.installerPath));
+  assert.deepEqual(await files(), []);
+});
+
+for (const [reason, script, error] of [
+  ["nonzero exit after all bytes", stdout(dmg.toString()) + ghError("transfer failed"), /GitHub CLI/],
+  ["truncation", stdout("Trou"), /size/i],
+  ["digest mismatch", stdout("x".repeat(dmg.length)), /SHA-256/],
+  ["oversized installer", stdout(dmg.toString() + "x") + holdOpen, /size/i],
+] as const) {
+  test("gh rejects " + reason + " and leaves no installer or partial file", { timeout: 7000 }, async t => {
+    const { make, directory, files } = await fixture(t);
+    githubStatus(t, 404);
+    const calls = mockGh(t, directory, stdout(JSON.stringify(preview)), script);
+    const result = await make({ releaseRepo, baseUrl: undefined }).downloadUpdate({ targetTag: preview.tag });
+    assert.equal(result.status, "error");
+    assert.match(result.error, error);
+    if (reason === "oversized installer") assert.ok(calls[1].child.signalCode);
+    assert.deepEqual(await files(), []);
+  });
+}
+
+test("oversized and timed out gh manifest reads stop the child without another attempt", { timeout: 7000 }, async t => {
+  const { make, directory } = await fixture(t);
+  githubStatus(t, 404);
+  const calls = mockGh(t, directory, "process.stdout.write(Buffer.alloc(1048577));" + holdOpen, holdOpen);
+  for (const [checkTimeoutMs, expected] of [[4000, /too large/], [200, /timed out/]] as const) {
+    const updater = make({ releaseRepo, baseUrl: undefined, checkTimeoutMs });
+    assert.match((await updater.checkForUpdates({ manual: true })).error!, expected);
+    assert.ok(calls.at(-1)!.child.signalCode);
+  }
+  assert.equal(calls.length, 2);
+});
+
+const publicReleases = "https://github.com/CuddlerAI/troupe/releases";
+
+for (const targetTag of [undefined, "v1.10.0"]) {
+  test("a preview falls back to public stable " + (targetTag ?? "latest") + " only when the release is missing", async t => {
+    const { make, directory } = await fixture(t);
+    const updater = make({ releaseRepo, currentVersion: preview.version, baseUrl: undefined });
+    const requests: string[] = [];
+    const calls = mockGh(t, directory, ghError("release not found"), ghError("release not found"));
+    let version = "1.9.0";
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      requests.push(url);
+      if (url.startsWith(github)) return new Response(null, { status: 404 });
+      return url.endsWith(".dmg") ? new Response(dmg) : Response.json(release(version));
+    });
+    if (!targetTag) assert.equal((await updater.checkForUpdates({ manual: true })).status, "upToDate");
+    version = "1.10.0";
+    const available = await updater.checkForUpdates({ manual: true, targetTag });
+    assert.equal(available.status, "available", available.error);
+    const path = targetTag ? "/download/" + targetTag + "/release-manifest.json" : "/latest/download/release-manifest.json";
+    assert.deepEqual(requests.slice(-2), [github + path, publicReleases + path]);
+    assert.equal(updater.releasePage("v1.10.0"), publicReleases + "/tag/v1.10.0");
+    assert.equal((await updater.downloadUpdate({ targetTag })).status, "downloaded");
+    assert.equal(requests.at(-1), publicReleases + "/download/v1.10.0/Troupe-1.10.0-darwin-arm64.dmg");
+    assert.equal(calls.length, targetTag ? 1 : 2);
+  });
+}
+
+test("custom sources never use gh or another repository even for GitHub URLs, 404s and preview tags", async t => {
+  const { make, directory } = await fixture(t);
+  const calls = mockGh(t, directory);
+  const requests = githubStatus(t, 404);
+  const updater = make({ releaseRepo, baseUrl: github, currentVersion: preview.version });
+  for (const targetTag of [preview.tag, "v1.10.0", undefined]) {
+    assert.match((await updater.checkForUpdates({ manual: true, targetTag })).error!, /HTTP 404/);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(url => url.startsWith(github)));
+});
+
+test("network errors, unsafe redirects, timeouts and bad manifests do not trigger gh or change sources", async t => {
+  const { make, directory } = await fixture(t);
+  const calls = mockGh(t, directory);
+  const updater = make({ releaseRepo, baseUrl: undefined, currentVersion: preview.version, checkTimeoutMs: 200 });
+  const responses = [
+    () => new Response(null, { status: 500 }),
+    () => Response.redirect("http://example.org/manifest"),
+    () => { throw Error("disconnected"); },
+    () => Response.json({ ...preview, desktop: {} }),
+    (signal: AbortSignal) => new Promise(resolve => signal.addEventListener("abort", () => resolve(new Response(null, { status: 404 })))),
+  ];
+  const requests = t.mock.method(globalThis, "fetch", async (_url: string, options: RequestInit) => responses.shift()!(options.signal!));
+  for (const error of [/500/, /HTTPS/, /network/, /Invalid release manifest/, /timed out/]) {
+    assert.match((await updater.checkForUpdates({ manual: true, targetTag: preview.tag })).error!, error);
+  }
+  assert.equal(requests.mock.callCount(), 5);
+  assert.equal(calls.length, 0);
+});
+
+function fastRelease(manifest = preview) {
+  const asset = manifest.desktop["darwin-arm64"];
+  const sums = digest + "  trp-aarch64-apple-darwin\n" + digest.toUpperCase() + "  " + asset.filename + "\n";
+  const view = {
+    tagName: manifest.tag, body: "  Fast preview.\n", publishedAt: manifest.publishedAt, isDraft: false,
+    assets: [{ name: asset.filename, size: dmg.length, digest: "sha256:" + digest }, { name: "SHA256SUMS", size: sums.length }],
+  };
+  return { asset, sums, view };
+}
+
+const missingAsset = ghError("no assets match the file pattern");
+
+test("fast previews use the exact published DMG, SHA256SUMS and release metadata when the manifest is absent", async t => {
+  const { make, directory } = await fixture(t);
+  const updater = make({ releaseRepo, baseUrl: undefined });
+  const requests = githubStatus(t, 404);
+  const { view, sums, asset } = fastRelease();
+  const calls = mockGh(t, directory, missingAsset, stdout(JSON.stringify(view)), stdout(sums), stdout(dmg.toString()));
+  const tag = preview.tag;
+  const result = await updater.downloadUpdate({ targetTag: tag });
+  assert.equal(result.status, "downloaded", result.error);
+  assert.deepEqual(result.update, {
+    tag, version: preview.version, channel: "preview", publishedAt: preview.publishedAt, notes: "Fast preview.", asset,
+    downloadUrl: github + "/download/" + tag + "/" + asset.filename, releaseUrl: github + "/tag/" + tag,
+  });
+  assert.deepEqual(await readFile(result.installerPath), dmg);
+  assert.deepEqual(requests, [github + "/download/" + tag + "/release-manifest.json"]);
+  assert.deepEqual(calls[1].args, ["release", "view", tag, "--repo", releaseRepo, "--json", "tagName,body,publishedAt,isDraft,assets"]);
+  assert.deepEqual(calls[2].args, ["release", "download", tag, "--repo", releaseRepo, "--pattern", "SHA256SUMS", "--output", "-"]);
+  assert.equal(calls[3].args[6], asset.filename);
+});
+
+for (const [prefix, channel] of [["rc", "rc"], ["stable", "preview"], ["dev", "preview"], ["123", "preview"]]) {
+  test("fast preview channel and empty notes follow the tag for " + prefix, async t => {
+    const { make, directory } = await fixture(t);
+    const { view, sums } = fastRelease(release("1.10.0-" + prefix + ".1"));
+    githubStatus(t, 404);
+    delete view.assets[0].digest;
+    view.body = " \n";
+    mockGh(t, directory, missingAsset, stdout(JSON.stringify(view)), stdout(sums));
+    const result = await make({ baseUrl: undefined, releaseRepo }).checkForUpdates({ targetTag: view.tagName, manual: true });
+    assert.equal(result.status, "available", result.error);
+    assert.equal(result.update.channel, channel);
+    assert.equal(result.update.notes, view.tagName);
+  });
+}
+
+const fast = fastRelease();
+const image = fast.view.assets[0];
+for (const [name, change, expected] of [
+  ["draft", { isDraft: true }, /draft/],
+  ["tag mismatch", { tagName: "v1.10.0-preview.1" }, /tag/],
+  ["invalid date", { publishedAt: "2026-02-30T18:00:00Z" }, /publication date/],
+  ["non-UTC date", { publishedAt: "2026-02-28T18:00:00+01:00" }, /publication date/],
+  ["unreadable manifest", { assets: [image, { name: "release-manifest.json" }] }, /manifest/],
+  ["duplicate asset", { assets: [image, image] }, /conflicting/],
+  ["conflicting asset", { assets: [image, { ...image, name: "Troupe-1.0.0-darwin-arm64.dmg" }] }, /conflicting/],
+  ["invalid size", { assets: [{ ...image, size: 0 }] }, /installer/],
+  ["unsafe size", { assets: [{ ...image, size: Number.MAX_SAFE_INTEGER + 1 }] }, /installer/],
+  ["digest mismatch", { assets: [{ ...image, digest: "sha256:" + "0".repeat(64) }] }, /digest/],
+  ["invalid digest", { assets: [{ ...image, digest: "sha1:" + digest }] }, /digest/],
+] as const) {
+  test("fast preview rejects " + name + " before requesting the installer", async t => {
+    const { make, directory, files } = await fixture(t);
+    githubStatus(t, 404);
+    const calls = mockGh(t, directory, missingAsset, stdout(JSON.stringify({ ...fast.view, ...change })), stdout(fast.sums));
+    const result = await make({ releaseRepo, baseUrl: undefined }).downloadUpdate({ targetTag: preview.tag });
+    assert.match(result.error!, expected);
+    assert.equal(calls[1].args[1], "view");
+    assert.deepEqual(await files(), []);
+    assert.ok(calls.every(call => !call.args.some(arg => arg.endsWith(".dmg"))));
+  });
+}
+
+test("an arm64-only preview explains that the Intel installer is unavailable", async t => {
+  const { make, directory } = await fixture(t);
+  githubStatus(t, 404);
+  mockGh(t, directory, missingAsset, stdout(JSON.stringify(fast.view)), stdout(fast.sums));
+  const result = await make({ releaseRepo, baseUrl: undefined, platform: "darwin-x64" }).downloadUpdate({ targetTag: preview.tag });
+  assert.match(result.error!, /does not include an installer for darwin-x64/);
+});
+
+for (const [name, sums] of [
+  ["missing platform", digest + "  trp-aarch64-apple-darwin\n"],
+  ["duplicate installer", fast.sums + digest + "  " + image.name],
+  ["duplicate binary", fast.sums + digest + "  trp-aarch64-apple-darwin"],
+  ["wrong version", fast.sums.replace(preview.version, "1.9.9")],
+  ["conflicting DMG", fast.sums + digest + "  Troupe-1.0.0-darwin-arm64.dmg"],
+  ["invalid digest", fast.sums.replace(digest, "x".repeat(64))],
+  ["path", fast.sums + digest + "  ../invalid"],
+  ["malformed row", fast.sums + "invalid"],
+  ["blank row", fast.sums + "\n"],
+]) {
+  test("fast preview rejects SHA256SUMS with " + name, async t => {
+    const { make, directory } = await fixture(t);
+    githubStatus(t, 404);
+    mockGh(t, directory, missingAsset, stdout(JSON.stringify(fast.view)), stdout(sums));
+    const result = await make({ releaseRepo, baseUrl: undefined }).checkForUpdates({ manual: true, targetTag: preview.tag });
+    assert.match(result.error!, /SHA256SUMS/);
+  });
+}
+
+test("stable, latest and legacy releases require the full manifest and never fall back on a missing asset", async t => {
+  const { make, directory } = await fixture(t);
+  const requests = githubStatus(t, 404);
+  const calls = mockGh(t, directory, missingAsset, missingAsset, missingAsset, stdout(JSON.stringify({ ...preview, trp: {} })));
+  const updater = make({ releaseRepo, baseUrl: undefined, currentVersion: preview.version });
+  for (const targetTag of [undefined, "v1.10.0", "trp-nightly-0123456789ab"]) {
+    const result = await updater.checkForUpdates({ manual: true, targetTag });
+    assert.match(result.error!, /asset .*not found/);
+  }
+  const invalid = await updater.checkForUpdates({ manual: true, targetTag: preview.tag });
+  assert.match(invalid.error!, /Invalid release manifest/);
+  assert.equal(requests.length, 4);
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(call => call.args.includes("release-manifest.json")));
+});
+
+test("a verified cached installer keeps the release page from the latest successful lookup", async t => {
+  const { make, directory } = await fixture(t);
+  const updater = make({ releaseRepo, baseUrl: undefined, currentVersion: preview.version });
+  const options = { targetTag: "v1.10.0", manual: true };
+  let missing = false;
+  mockGh(t, directory, ghError("release not found"));
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (missing && url.startsWith(github)) return new Response(null, { status: 404 });
+    return url.endsWith(".dmg") ? new Response(dmg) : Response.json(release());
+  });
+  const ready = await updater.downloadUpdate(options);
+  assert.equal(ready.status, "downloaded");
+  assert.equal(updater.releasePage(), github + "/tag/v1.10.0");
+  missing = true;
+  const cached = await updater.checkForUpdates(options);
+  assert.equal(cached.installerPath, ready.installerPath);
+  assert.equal(updater.releasePage(options.targetTag), publicReleases + "/tag/v1.10.0");
+});
+
+test("unsafe tags and glob or option filenames cannot become gh arguments", async t => {
+  const { make, directory } = await fixture(t);
+  const requests = githubStatus(t, 404);
+  const updater = make({ releaseRepo, baseUrl: undefined });
+  const names = ["Troupe-*.dmg", "Troupe-[xy].dmg", "--help.dmg", "../Troupe.dmg"];
+  const calls = mockGh(t, directory, ...names.map(filename => {
+    const manifest = release(preview.version, "preview");
+    manifest.desktop["darwin-arm64"].filename = filename;
+    return stdout(JSON.stringify(manifest));
+  }));
+  for (const targetTag of ["--help", "v1.2.3-*", "v1.2.3-preview.?", "v1.0.0\n"]) {
+    assert.match((await updater.downloadUpdate({ targetTag })).error!, /Invalid release tag/);
+  }
+  assert.equal(requests.length, 0);
+  for (const _name of names) assert.match((await updater.downloadUpdate({ targetTag: preview.tag })).error!, /Invalid release manifest/);
+  assert.equal(calls.length, names.length);
+  assert.ok(calls.every(call => call.args.includes("release-manifest.json")));
+});
+
+test("gh cannot retry an executable permission failure or turn denied access into a public update", async t => {
+  const { make, directory } = await fixture(t);
+  const updater = make({ releaseRepo, baseUrl: undefined, currentVersion: preview.version });
+  const requests = githubStatus(t, 404);
+  const spawn = childProcess.spawn;
+  const denied = t.mock.method(childProcess, "spawn", (_file: string, args: string[], options: SpawnOptions) => spawn(directory, args, options));
+  assert.match((await updater.checkForUpdates({ manual: true })).error!, /executable permissions/);
+  assert.equal(denied.mock.callCount(), 1);
+  denied.mock.restore();
+  const calls = mockGh(t, directory, ghError("HTTP 404: Not Found"), ghError("HTTP 403: Resource not accessible by integration"));
+  for (const targetTag of [undefined, "v1.10.0"]) {
+    assert.match((await updater.checkForUpdates({ manual: true, targetTag })).error!, /gh auth login/);
+  }
+  assert.equal(calls.length, 2);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(url => url.startsWith(github)));
+});
+
+test("a configured HTTPS mirror keeps its own installer failures and release page", async t => {
+  const { make, directory, files } = await fixture(t);
+  const baseUrl = "https://example.org/releases";
+  const updater = make({ releaseRepo, baseUrl });
+  const calls = mockGh(t, directory);
+  t.mock.method(globalThis, "fetch", async (url: string) =>
+    url.endsWith(".json") ? Response.json(preview) : new Response(null, { status: 401 }));
+  const result = await updater.downloadUpdate({ targetTag: preview.tag });
+  assert.match(result.error!, /HTTP 401/);
+  assert.equal(updater.releasePage(preview.tag), baseUrl + "/tag/" + preview.tag);
+  assert.deepEqual(await files(), []);
+  assert.equal(calls.length, 0);
 });

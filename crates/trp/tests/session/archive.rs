@@ -26,6 +26,180 @@ fn archive_files_keeps_explicit_delivery_inside_skipped_tree() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn bounded_draft_archive_cli_reports_the_size_of_an_empty_tar() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("draft");
+    let output = fixture.path().join("draft.tar");
+    fs::create_dir(&source)?;
+    let result = Command::new(TRP)
+        .arg("archive-draft")
+        .arg(source)
+        .arg(&output)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout)?.trim().parse::<u64>()?,
+        output.metadata()?.len()
+    );
+    let list = Command::new("tar").arg("-tf").arg(output).output()?;
+    assert!(list.status.success() && list.stdout.is_empty());
+    Ok(())
+}
+
+fn draft_with_checkout(
+    c: &mut Client,
+    local: &HcSession,
+    primary: &HcSession,
+) -> Result<(Value, std::path::PathBuf, std::path::PathBuf)> {
+    let manager = setup(c, primary, "", json!([]));
+    let session = call(
+        c,
+        "session.create",
+        json!({"managerId":manager["id"],"name":"draft"}),
+    );
+    let number = session["id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("session:")
+        .unwrap();
+    let source = primary.root().join(c.project_runs("sample")).join(number);
+    let output = local
+        .root()
+        .join("data/archives")
+        .join(format!("{number}.tar"));
+    let checkout = source.join("scratch/checkout");
+    fs::create_dir_all(checkout.join(".venv"))?;
+    git(&checkout, &["init", "-q"]);
+    fs::write(checkout.join("README.md"), "not the draft")?;
+    fs::write(checkout.join(".venv/installed"), "dependency")?;
+    fs::write(source.join("task.md"), "Keep draft")?;
+    fs::write(source.join("large.bin"), vec![1; 1024 * 1024 + 1])?;
+    fs::write(source.join("chunk.bin"), vec![2; 1024 * 1024])?;
+    let mktemp = primary.root().join("bin/mktemp");
+    fs::write(
+        &mktemp,
+        r#"#!/bin/sh
+if [ "$*" = "-d" ]; then
+    touch "$HOME/draft-mktemp"
+    exec /usr/bin/mktemp -d "$HOME/draft-temp.XXXXXXXX"
+fi
+exec /usr/bin/mktemp "$@"
+"#,
+    )?;
+    fs::set_permissions(mktemp, fs::Permissions::from_mode(0o755))?;
+    Ok((json!({"id":session["id"]}), source, output))
+}
+
+fn check_draft_tar(source: &Path, output: &Path) -> Result<()> {
+    assert!(!source.exists());
+    let copy = Command::new("tar")
+        .arg("-xOf")
+        .arg(output)
+        .arg("./task.md")
+        .output()?;
+    assert!(copy.status.success(), "{copy:?}");
+    assert_eq!(copy.stdout, b"Keep draft");
+    let list = Command::new("tar").arg("-tf").arg(output).output()?;
+    assert!(list.status.success());
+    let names = String::from_utf8(list.stdout)?;
+    assert!(names.lines().any(|name| name == "./chunk.bin"));
+    assert!(
+        !names.contains("checkout") && !names.contains("large.bin"),
+        "{names}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_draft_archive_writes_locally_without_a_temporary_machine_archive() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let (input, source, output) = draft_with_checkout(&mut c, &core, &core)?;
+    assert_eq!(call(&mut c, "session.archive", input)["phase"], "archived");
+    assert!(!core.root().join("draft-mktemp").exists());
+    check_draft_tar(&source, &output)
+}
+
+#[test]
+fn bounded_draft_archive_cleans_remote_files_after_failure_and_retry() -> Result<()> {
+    let local = HcSession::start()?;
+    let remote = HcSession::start()?;
+    let _route = local.add_remote("worker", &remote)?;
+    install(&remote)?;
+    let (_server, mut c) = control(&local);
+    let (input, source, output) = draft_with_checkout(&mut c, &local, &remote)?;
+    let wrapper = remote.root().join("bin/trp");
+    fs::remove_file(&wrapper)?;
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = archive-draft ]; then echo "$3" >> "$HOME/draft-paths"; fi
+if [ "$1" = transcript ] && [ "$2" = read ] && [ "$(basename "$3")" = draft.tar ]; then
+    echo "$5 $7" >> "$HOME/draft-reads"
+    if [ "$5" != 0 ] && [ -f "$HOME/fail-read" ]; then
+        echo 'injected draft read failure' >&2
+        exit 1
+    fi
+fi
+exec '{TRP}' "$@"
+"#
+        ),
+    )?;
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755))?;
+    let remove = remote.root().join("bin/rm");
+    fs::write(
+        &remove,
+        r#"#!/bin/sh
+case "$3" in
+    "$HOME"/draft-temp.*)
+        if [ -f "$HOME/fail-read" ]; then
+            if [ -f "$HOME/cleanup-attempted" ]; then /bin/rm "$@"; fi
+            touch "$HOME/cleanup-attempted"
+            echo 'injected cleanup failure' >&2
+            exit 1
+        fi
+esac
+exec /bin/rm "$@"
+"#,
+    )?;
+    fs::set_permissions(remove, fs::Permissions::from_mode(0o755))?;
+    let fail = remote.root().join("fail-read");
+    fs::write(&fail, "")?;
+    let reply = c.rpc("session.archive", input.clone());
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("injected draft read failure")),
+        "{reply}"
+    );
+    assert!(source.join("task.md").is_file());
+    assert!(remote.root().join("cleanup-attempted").exists());
+    assert!(!output.exists());
+    assert_eq!(call(&mut c, "session.get", input.clone())["phase"], "draft");
+    let check_cleanup = |count| -> Result<()> {
+        let paths = fs::read_to_string(remote.root().join("draft-paths"))?;
+        assert_eq!(paths.lines().count(), count);
+        for path in paths.lines() {
+            let temp = Path::new(path).parent().unwrap();
+            assert!(
+                temp.starts_with(remote.root()) && !temp.exists(),
+                "{temp:?}"
+            );
+        }
+        Ok(())
+    };
+    check_cleanup(1)?;
+    fs::remove_file(fail)?;
+    assert_eq!(call(&mut c, "session.archive", input)["phase"], "archived");
+    check_cleanup(2)?;
+    let reads = fs::read_to_string(remote.root().join("draft-reads"))?;
+    assert_eq!(reads, "0 1048576\n1048576 1048576\n".repeat(2));
+    check_draft_tar(&source, &output)
+}
+
 fn progress(c: &mut Client, wt: &Value) -> Value {
     call(c, "worktree.get", json!({"id":wt["id"]}))["archiveProgress"].clone()
 }
@@ -1695,6 +1869,78 @@ fn a_role_that_fails_while_archiving_is_not_switched_to_the_next_level() -> Resu
         &[("claude", "level-claude"), ("agy", "level-agy")],
         "You've hit your session limit · resets 3pm",
     )?;
+    Ok(())
+}
+
+#[test]
+fn abandonment_waiting_for_prs_allows_manager_chat_but_keeps_panes_and_models_frozen() -> Result<()>
+{
+    let core = HcSession::start()?;
+    install(&core)?;
+    let message = "Please check the remaining PR";
+    super::fallback::script(
+        &core,
+        "codex",
+        json!([
+            {"screen":"» Ask Codex to do anything\n  Context 10% used · Fast"},
+            {"state":"idle"},{"capture_input":"notice","through":"--prs-closed"},
+            {"state":"working"},{"state":"idle"},{"capture_input":"answer","through":message},
+            {"state":"working"},{"await_file":"hold"}
+        ]),
+        0,
+    )?;
+    super::fallback::script(
+        &core,
+        "claude",
+        json!([{"state":"idle"},{"capture_input":"task"},{"await_file":"hold"}]),
+        0,
+    )?;
+    let (_server, mut c) = control(&core);
+    let (session, wt, pane) = start(&core, &mut c)?;
+    let waiting = call(&mut c, "worktree.abandon", json!({"id":wt["id"]}));
+    assert_eq!(waiting["archiveProgress"]["status"], "blocked");
+    assert_eq!(waiting["archiveProgress"]["step"], "preflight");
+    assert!(super::fallback::capture(&core, "notice").contains("--prs-closed"));
+    let input = json!({"sessionId":session["id"],"text":message});
+    call(&mut c, "conversation.send", input.clone());
+    assert!(super::fallback::capture(&core, "answer").contains(message));
+    for (method, params) in [
+        (
+            "pane.create",
+            json!({"worktreeId":wt["id"],"role":null,"name":""}),
+        ),
+        ("pane.nextLevel", json!({"id":pane["id"]})),
+        (
+            "cliProfile.switch",
+            json!({"target":{"kind":"manager","sessionId":session["id"]},"profileId":pane["currentProfileId"]}),
+        ),
+    ] {
+        let error = c.rpc(method, params);
+        assert_eq!(error["error"]["code"], -32602, "{method}: {error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("archiv"),
+            "{method}: {error}"
+        );
+    }
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    for progress in [
+        json!({"status":"notStarted"}),
+        json!({"status":"running","step":"preflight"}),
+        json!({"status":"blocked","step":"readConversation","reason":"Read failed","waitingMachineId":null}),
+    ] {
+        db.execute(
+            "UPDATE runtime_entities SET value=json_set(value,'$.archiveProgress',json(?)) WHERE kind='worktree' AND id=?",
+            rusqlite::params![progress.to_string(),wt["id"].as_str()],
+        )?;
+        let error = c.rpc("conversation.send", input.clone());
+        assert_eq!(
+            error["error"]["message"], "This session is being archived",
+            "{progress}: {error}"
+        );
+    }
     Ok(())
 }
 

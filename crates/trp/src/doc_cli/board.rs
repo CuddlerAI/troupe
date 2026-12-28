@@ -22,6 +22,15 @@ fn read_json(path: &str) -> Result<Value> {
 pub(crate) fn run(group: &str, action: &str, args: &[&str]) -> Result<()> {
     let (method, mut input, flags, json_option) = match (group, action, args) {
         ("project", "get", []) => return dispatch_command("project.get", json!({})),
+        ("project", "export-config", [mode @ ("init" | "update")]) => {
+            return dispatch_command("project.exportConfig", json!({"mode": mode}));
+        }
+        ("project", "check-config", [directory]) if !directory.starts_with('-') => {
+            dispatch_command("project.checkConfig", json!({}))?;
+            crate::config::repo::files::check_candidate(std::path::Path::new(directory))?;
+            println!("{}", json!({"status":"ok"}));
+            return Ok(());
+        }
         ("widget", "schema" | "list", []) => {
             return dispatch_command(&format!("widget.{action}"), json!({}));
         }

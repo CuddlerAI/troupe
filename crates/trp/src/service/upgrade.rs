@@ -1,4 +1,4 @@
-use super::{MARKER, name, stage_current};
+use super::{MARKER, Manager, Service, stage_current};
 use crate::{Paths, protocol};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::process::{Pid, Signal};
@@ -167,7 +167,6 @@ async fn replace(paths: &Paths, live: &LiveBuild, pid: Pid, confirm_channel: boo
         "Upgrading outside the stable release channel requires confirmation"
     );
 
-    let unit = name()?;
     let legacy = live.build_commit.is_none();
     let binary = paths.data.join("bin/trp");
     let staged = stage_current(&binary)?;
@@ -177,11 +176,20 @@ async fn replace(paths: &Paths, live: &LiveBuild, pid: Pid, confirm_channel: boo
     )?;
     db.busy_timeout(Duration::from_secs(30))?;
     db.execute_batch("BEGIN IMMEDIATE")?;
-    let managed = legacy && managed_service(paths, &unit, pid)?;
+    let managed = if legacy {
+        let service = Service::resolve(paths)?;
+        let owned = match service.manager {
+            Manager::Systemd => managed_service(paths, &service.name, pid)?,
+            Manager::Launchd => service.installed()? && service.owns_process(pid)?,
+        };
+        owned.then_some(service)
+    } else {
+        None
+    };
     staged.persist(&binary)?;
     db.execute_batch("COMMIT")?;
-    if managed {
-        super::ctl(&["restart", &unit])
+    if let Some(service) = managed {
+        service.restart(paths)
     } else if legacy {
         time::timeout(Duration::from_secs(45), restart_foreground(paths, pid)).await?
     } else {

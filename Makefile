@@ -86,7 +86,7 @@ check-client-test:
 check-hc:
 	TP_HC_FIXTURE_CREATOR='client/tests/hc/*.test.ts' cargo run --locked -q -p troupe-testkit --bin with-hc -- --remote worker --remote spare -- sh -c 'node --test --test-concurrency=1 client/dist/tests/hc/*.test.js'
 
-LAYOUT_SCRIPTS := flow-layout.js control-layout.js pane-layout.js project-home-layout.js attachment-layout.js \
+LAYOUT_SCRIPTS := flow-layout.js history-loading-layout.js control-layout.js pane-layout.js project-home-layout.js attachment-layout.js \
 	board-nav-layout.js roles-layout.js sidebar-rail-layout.js efficiency-layout.js \
 	form-validation-layout.js right-split-browser-layout.js board-pcb-layout.js project-terminal-layout.js right-sidebar-explorer-layout.js \
 	offline-layout.js skill-layout.js plugin-layout.js settings-layout.js appearance-layout.js find-in-page-layout.js ui-baseline-layout.js

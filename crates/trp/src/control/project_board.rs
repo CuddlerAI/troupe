@@ -704,6 +704,15 @@ fn prepare_edit(
             history = History::Push(previous, summary);
         }
     }
+    for id in changed.iter().filter(|id| id.starts_with("team:")) {
+        let roles = catalog.team(id)?.config.roles;
+        super::sessions::check_profile_order(
+            state,
+            &catalog,
+            &project_id,
+            roles.into_iter().flat_map(|role| role.cli_order),
+        )?;
+    }
     board.revision = revision;
     if let Some(old_dashboard) = old_dashboard {
         let dashboard = if old_dashboard != json!([board.custom_widgets, board.layout]) {

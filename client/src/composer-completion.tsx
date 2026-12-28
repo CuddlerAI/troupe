@@ -3,13 +3,13 @@ import { ComposerPanel } from "./composer-panel";
 import { useComposerFileSearch } from "./composer-file-search";
 import type { ControlClient } from "./control-client";
 import { editMessage } from "./conversation-drafts";
-import { useConversationSuggestions } from "./conversation-suggestion-data";
-import type { ConversationSuggestions, FileSuggestion } from "./generated/contract";
+import { useConversationSuggestions, type LocalConversationSuggestions } from "./conversation-suggestion-data";
+import type { FileSuggestion } from "./generated/contract";
 import { Icon } from "./icons";
 import { detectComposerTrigger, insertSuggestion, insertionPrefix, orderedSuggestionGroups, type ComposerTrigger, type Suggestion } from "./composer-suggestions";
 
 const sourceLabels = { builtIn: "Built-in", project: "Project", pack: "Pack", user: "User" };
-const emptySuggestions: ConversationSuggestions = { commands: [], skills: [] };
+const emptySuggestions: LocalConversationSuggestions = { commands: [], skills: [] };
 type CompletionRow = Suggestion | FileSuggestion;
 
 export function useComposerCompletion(client: ControlClient, sessionId: string, managerModelId: string | undefined,
@@ -39,8 +39,8 @@ export function useComposerCompletion(client: ControlClient, sessionId: string, 
   const { suggestions, loading } = useConversationSuggestions(client, sessionId, managerModelId, local, !!trigger && !filesOpen);
   const groups: { label: string; rows: CompletionRow[] }[] = useMemo(() => {
     if (filesOpen) return files.files.length ? [{ label: "Files", rows: files.files }] : [];
-    return trigger ? orderedSuggestionGroups(trigger, suggestions) : [];
-  }, [filesOpen, files.files, trigger, suggestions]);
+    return trigger ? orderedSuggestionGroups(trigger, suggestions, local.configAction) : [];
+  }, [filesOpen, files.files, trigger, suggestions, local.configAction]);
   const rows = groups.flatMap(group => group.rows);
   const rowKey = (row: CompletionRow) => row.kind + ":" + ("path" in row ? row.path : row.name);
   const activeIndex = Math.max(0, rows.findIndex(row => rowKey(row) === selected));

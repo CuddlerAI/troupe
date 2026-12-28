@@ -8,20 +8,25 @@ import type { ParsedFileLink } from "./file-link";
 import { InlineMention, Markdown } from "./markdown";
 import { TerminalLeaf, type Terminals } from "./terminal-view";
 
-import { Chevron, currentAction, ElapsedTime, StepIcon, StepList, StepSummary, type StepPart } from "./conversation-steps";
+import { Chevron, currentAction, ElapsedTime, StepIcon, StepSummary, TraceRail, type StepPart } from "./conversation-steps";
 export { FlowSteps } from "./conversation-steps";
 
-type FlowItem = { key: string; entry: ConversationEntry } | { key: string; steps: StepPart[][] };
+type FlowItem = { key: string; entry: ConversationEntry } | { key: string; steps: StepPart[][]; durationMs?: number };
 export type ReadManagerTerminal = (address: string, sessionId: string) => Promise<string>;
 
-function byTurn(entries: ConversationEntry[]): ConversationEntry[] {
+function byTurn(entries: ConversationEntry[]) {
   const turns = new Map<string, ConversationEntry[]>();
+  const results: StepPart[] = [];
   for (const entry of entries) {
+    if (entry.content.kind === "subagentResult") {
+      results.push(entry.content);
+      continue;
+    }
     const turn = turns.get(entry.turnId);
     if (turn) turn.push(entry);
     else turns.set(entry.turnId, [entry]);
   }
-  return [...turns.values()].flat();
+  return { ordered: [...turns.values()].flat(), results };
 }
 
 function later(a: [number, number], b: [number, number]) {
@@ -37,29 +42,34 @@ export function unansweredEntries(entries: ConversationEntry[]): Set<string> {
   return new Set(entries.filter((entry, index) => later(key(entry, index), answered)).map(entry => entry.id));
 }
 
-export function flowItems(entries: ConversationEntry[]): FlowItem[] {
+function groupSteps({ ordered, results }: ReturnType<typeof byTurn>): FlowItem[] {
   const items: FlowItem[] = [];
   const subagents = new Map<string, StepPart[]>();
-  const results: StepPart[] = [];
   const commands = new Map<string, StepPart[]>();
   let turnId: string | undefined;
   let run: StepPart[][] | undefined;
-  for (const entry of byTurn(entries)) {
+  for (const entry of ordered) {
     const { content } = entry;
-    if (entry.turnId !== turnId) {
+    const sameTurn = entry.turnId === turnId;
+    if (!sameTurn) {
       turnId = entry.turnId;
       commands.clear();
     }
-    if (content.kind === "subagentResult") {
-      results.push(content);
-      continue;
-    }
     if (!("stepId" in content)) {
+      const previous = items.at(-1);
+      if (sameTurn && run && content.kind === "prompt" && content.promptKind === "permission") {
+        items.splice(items.length - 1, 0, { key: entry.id, entry });
+        continue;
+      }
+      if (sameTurn && content.kind === "manager" && entry.replyDurationMs != null && previous && "steps" in previous) {
+        previous.durationMs = entry.replyDurationMs;
+      }
       run = undefined;
       items.push({ key: entry.id, entry });
       continue;
     }
     const step = content.kind === "command" ? commands.get(content.stepId)
+      : content.kind === "progress" ? undefined
       : run?.find(([first]) => first.kind === content.kind && first.stepId === content.stepId);
     if (step) {
       step.push(content);
@@ -78,16 +88,30 @@ export function flowItems(entries: ConversationEntry[]): FlowItem[] {
   return items;
 }
 
+export function flowItems(entries: ConversationEntry[]): FlowItem[] {
+  return groupSteps(byTurn(entries));
+}
+
 export function conversationFlow(entries: ConversationEntry[], replying: boolean, replyStartedAt?: string | null) {
-  const items = flowItems(entries);
+  const grouped = byTurn(entries);
+  const items = groupSteps(grouped);
   const steps: StepPart[][] = [];
   if (!replying || !entries.length) return { items, steps, compacting: false };
-  const ordered = byTurn(entries);
-  const turnId = ordered.at(-1)!.turnId;
   const start = Date.parse(replyStartedAt ?? "");
-  const turn = ordered.filter(entry => entry.turnId === turnId);
+  const active = grouped.ordered.filter(({ content, createdAt }) =>
+    content.kind !== "command" || !Number.isFinite(start) || Date.parse(content.startedAt ?? createdAt) >= start);
+  let turnId: string | undefined;
+  for (const entry of active) {
+    const { content } = entry;
+    if (content.kind === "user" || content.kind === "manager" || content.kind === "prompt" || "stepId" in content) {
+      turnId = entry.turnId;
+    }
+  }
+  const turn = active.filter(entry => entry.turnId === turnId);
   const current = turn.filter(entry => !Number.isFinite(start) || Date.parse(entry.createdAt) >= start);
-  const parts = new Set(current.map(entry => entry.content));
+  const answered = current.map(entry => entry.content.kind).lastIndexOf("manager");
+  const pending = current.slice(answered + 1);
+  const parts = new Set(pending.map(entry => entry.content));
   const history: FlowItem[] = [];
   for (const item of items) {
     if ("entry" in item) {
@@ -95,14 +119,16 @@ export function conversationFlow(entries: ConversationEntry[], replying: boolean
     } else {
       const older = item.steps.filter(step => !parts.has(step[0]));
       steps.push(...item.steps.filter(step => parts.has(step[0])));
-      if (older.length) history.push({ key: item.key, steps: older });
+      if (older.length) history.push({ ...item, steps: older });
     }
   }
   const lastEntry = turn.at(-1)?.content;
   const last = current.at(-1)?.content ?? (lastEntry?.kind === "user" ? lastEntry : undefined);
   const compacting = (last?.kind === "user" && /^\/compact(?:\s|$)/i.test(last.text.trim()))
     || (last?.kind === "command" && last.running === true && /^(?:compact|context_compaction)$/i.test(last.toolName ?? ""));
-  return { items: history, steps, compacting };
+  const settled = answered >= 0 && !steps.length && pending.every(entry =>
+    entry.content.kind === "command" || entry.content.kind === "forwarded" || entry.content.kind === "worktreeStarted");
+  return { items: history, steps, compacting, answered: settled };
 }
 
 const dividers: Record<Divider, string> = { handoff: "CLI handoff", compaction: "Context compacted", reconnect: "Reconnected", newSession: "New session" };
@@ -286,8 +312,7 @@ export function ReplyProgress({ terminal, sessionId, read, steps, compacting, re
       aria-controls={id} disabled={!steps.length} onClick={() => setOpen(!open)}>
       <span className="reply-action-line"><StepIcon kind={action.kind} /><span className="step-label" aria-live="polite">{action.label}</span>{steps.length > 0 && <Chevron />}</span>
       {steps.length > 0 && <span className="reply-summary"><StepSummary steps={steps} /></span>}</button>
-    {!open && action.excerpt && <p className="reply-thought">{action.excerpt}</p>}
-    {open && steps.length > 0 && <StepList steps={steps} id={id} live />}
+    {open && steps.length > 0 && <TraceRail steps={steps} id={id} live />}
     {preview && terminal && <div id={previewId}><TerminalPreview terminal={terminal} sessionId={sessionId} read={read} /></div>}
   </section>;
 }

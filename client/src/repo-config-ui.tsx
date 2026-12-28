@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { useStore } from "zustand";
 import type { ControlClient } from "./control-client";
-import type { Project, ProjectBoardState, ProjectCommandApproval, Role } from "./generated/contract";
+import type { Project, ProjectBoardState, ProjectCommandApproval, RepoConfigStatus as Comparison, Role } from "./generated/contract";
 import { Icon } from "./icons";
 import { RpcError } from "./rpc";
 import { repoConfigPathWarnings, repoCredentialSource, repoPathGroups, type RepoConfigEdit, type RepoPathGroup, type RepoSetting } from "./repo-config";
@@ -104,19 +104,92 @@ function normalizedRepoPath(project: Project) {
   return (path.startsWith("/") ? "/" : "") + parts.join("/");
 }
 
+interface ConfigTask {
+  key: string;
+  branch: string;
+  ready: boolean;
+  busy: boolean;
+  missingManager: boolean;
+  start(action: "init" | "update", button: HTMLButtonElement): void;
+}
+
+function ConfigComparison({ client, project, task, onExisting }: {
+  client: ControlClient;
+  project: Project;
+  task: ConfigTask;
+  onExisting?(): void;
+}) {
+  const [status, setStatus] = useState<Comparison>();
+  const [refresh, setRefresh] = useState(0);
+  const { id, config } = project;
+  const path = primaryRepoPath(config);
+  const machineId = config.primaryMachineId;
+  const check = useCallback((node: HTMLDivElement | null) => {
+    if (!node || !task.ready) return;
+    let active = true;
+    async function compare() {
+      if (onExisting && path) {
+        const probe = await client.call("project.probeDirectory", { machineId, path });
+        if (!active) return;
+        if (probe.hasDotTroupe) return onExisting();
+      }
+      const result = await client.call("project.repoConfigStatus", { projectId: id });
+      if (!active) return;
+      if (onExisting && (result.state === "same" || result.state === "changed")) return onExisting();
+      setStatus(result);
+    }
+    void compare().catch(() => {
+      if (active) setStatus({ state: "unavailable", changedFiles: 0 });
+    });
+    return () => { active = false; };
+  }, [client, id, machineId, path, task.ready, onExisting]);
+
+  const action = onExisting && status?.state === "missing" ? "init"
+    : !onExisting && status?.state === "changed" ? "update" : undefined;
+  const target = task.branch;
+  return <div className="repo-migration-row repo-config-comparison">
+    <div key={refresh} ref={check} className="repo-config-migration-copy" role="status">
+      {!status && <span>Checking .troupe/ against {target}…</span>}
+      {action === "init" && <strong>Share this Project’s configuration</strong>}
+      {action === "update" && status && <strong>{status.changedFiles} {status.changedFiles === 1 ? "file differs" : "files differ"} from {target}</strong>}
+      {action && <span>{task.missingManager ? action === "init"
+        ? "Set up the Project’s first Manager and its default Team to initialize .troupe/."
+        : "Configure a Manager and Team to start this task."
+        : "Start a Manager task to scan the files and open a pull request for you to merge."}</span>}
+      {status?.state === "same" && <span>Matches {target}</span>}
+      {status?.state === "available" && <span>Sync {target} to use its existing .troupe/ configuration, then refresh.</span>}
+      {status?.state === "missing" && !onExisting && <span>Local .troupe/ is missing. Restore the files and refresh.</span>}
+      {status?.state === "invalid" && <span>Check .troupe/ for invalid settings or credentials. Fix the files and refresh.</span>}
+      {status?.state === "unavailable" && <span>Could not compare .troupe/ with {target}. Check the repository connection and refresh.</span>}
+    </div>
+    <div className="repo-migration-actions">
+      <button type="button" className="btn btn-ghost btn-xs" disabled={!status || task.busy}
+        title="Refresh .troupe/ comparison" aria-label="Refresh .troupe/ comparison"
+        onClick={() => { setStatus(undefined); setRefresh(value => value + 1); }}>
+        <Icon name="refresh" size={14} />
+      </button>
+      {action && <button type="button" className="btn btn-sm btn-primary" disabled={task.busy || task.missingManager}
+        onClick={event => task.start(action, event.currentTarget)}>
+        {action === "init" ? "Initialize .troupe/" : "Update .troupe/"}
+      </button>}
+    </div>
+  </div>;
+}
+
 interface StatusProps {
   client: ControlClient;
   project: Project;
   onProject?(project: Project): void;
   compact?: boolean;
   board?: ProjectBoardState;
+  task?: ConfigTask;
 }
 
 export function RepoConfigStatus(props: StatusProps) {
   return props.project.repoConfigMode === "repo" ? <BoundStatus key={props.project.id} {...props} /> : null;
 }
 
-function BoundStatus({ client, project, onProject, compact, board }: StatusProps) {
+function BoundStatus({ client, project, onProject, compact, board, task }: StatusProps) {
   const [action, setAction] = useState<"reload" | "detach" | "confirm" | null>(null);
   const [error, setError] = useState("");
   const root = useRef<HTMLDivElement>(null);
@@ -173,11 +246,12 @@ function BoundStatus({ client, project, onProject, compact, board }: StatusProps
         </button>
       </div>
     </> : <div className="repo-migration-actions">
-      <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void run("reload")}>
+      <button type="button" className="btn btn-xs" disabled={busy || task?.busy} title="Reload local .troupe/ files into this Project" onClick={() => void run("reload")}>
         <Icon name="refresh" size={14} />{busy ? "Reloading..." : "Reload .troupe/"}
       </button>
-      <button type="button" className="btn btn-xs" disabled={busy} onClick={() => { setError(""); setAction("confirm"); }}>Detach to local</button>
+      <button type="button" className="btn btn-xs" disabled={busy || task?.busy} onClick={() => { setError(""); setAction("confirm"); }}>Detach to local</button>
     </div>}
+    {task && !action && <ConfigComparison key={task.key} client={client} project={project} task={task} />}
     {shared >= 2 && <span className="repo-config-status-note">
       {shared} Projects share this .troupe/. Changes to rules, roles and board settings affect all of them. Project names and integration branches stay independent.
     </span>}
@@ -205,6 +279,7 @@ interface MigrationProps {
   onProject?(project: Project): void;
   onEdit?(edit: RepoConfigEdit): void;
   onError?(message: string): void;
+  task?: ConfigTask;
 }
 
 export function RepoConfigMigration(props: MigrationProps) {
@@ -213,17 +288,19 @@ export function RepoConfigMigration(props: MigrationProps) {
   return repoConfigMode === "repo" ? null : <MigrationBanner key={key} {...props} />;
 }
 
-function MigrationBanner({ client, project, roles = [], onPending, onProject, onEdit, onError }: MigrationProps) {
+function MigrationBanner({ client, project, roles = [], onPending, onProject, onEdit, onError, task }: MigrationProps) {
   const [state, setState] = useState<MigrationState>({ phase: "idle" });
   const cancelScan = useRef<(() => void) | null>(null);
   const root = useRef<HTMLElement | null>(null);
   const path = primaryRepoPath(project.config);
   const machineId = project.config.primaryMachineId;
+  const git = !!task;
+  const showExisting = useCallback(() => setState({ phase: "existing" }), []);
   const attach = useCallback((node: HTMLElement | null) => {
     if (!node) return;
     root.current = node;
     let active = true;
-    if (path) {
+    if (path && !git) {
       void client.call("project.probeDirectory", { machineId, path }).then(result => {
         if (active && result.hasDotTroupe) {
           setState(current => current.phase === "idle" ? { phase: "existing" } : current);
@@ -236,7 +313,7 @@ function MigrationBanner({ client, project, roles = [], onPending, onProject, on
       cancelScan.current?.();
       cancelScan.current = null;
     };
-  }, [client, machineId, path]);
+  }, [client, machineId, path, git]);
 
   async function useExisting() {
     if (!root.current?.isConnected || cancelScan.current) return;
@@ -317,6 +394,9 @@ function MigrationBanner({ client, project, roles = [], onPending, onProject, on
   const progress = phase === "scanning" ? Math.round(100 * (state.step + 1) / scanSteps.length) : 100;
   const existing = phase === "existing" || phase === "attaching";
   const failed = phase === "blocked" || phase === "error" || (existing && Boolean(state.message));
+  if (task && !existing) return <section ref={attach} className="repo-config-migration" aria-label="Initialize repository configuration">
+    <ConfigComparison key={task.key} client={client} project={project} task={task} onExisting={showExisting} />
+  </section>;
   return <section ref={attach} className="repo-config-migration" data-phase={phase} aria-label={existing ? "Use existing repository configuration" : "Initialize repository configuration"}>
     <div className="repo-migration-row">
       <Icon name={busy ? "spinner" : failed ? "alert-circle" : phase === "confirm" ? "check-circle" : "folder"}

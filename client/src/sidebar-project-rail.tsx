@@ -14,10 +14,10 @@ function ProjectRing({ summary }: { summary: ProgressSummary }) {
   const segments = [
     ["done", summary.done, 0],
     ["working", summary.working, summary.done],
-    ["blocked", summary.blocked, summary.done + summary.working],
+    ["wait", summary.wait, summary.done + summary.working],
   ] as const;
-  return <svg className="rail-progress" viewBox="0 0 36 36" fill="none" strokeWidth={2} aria-hidden="true">
-    <circle cx={18} cy={18} r={16} stroke="var(--border-strong)" />
+  return <svg className="rail-progress" viewBox="0 0 36 36" fill="none" strokeWidth={summary.total === 0 ? 1.5 : 2} aria-hidden="true">
+    <circle cx={18} cy={18} r={16} stroke="var(--border)" />
     {segments.map(([kind, count, offset]) => count > 0 && <circle key={kind} cx={18} cy={18} r={16}
       pathLength={summary.total} stroke="currentColor" className={`progress-${kind}`}
       strokeDasharray={`${count} ${summary.total}`} strokeDashoffset={-offset} />)}
@@ -48,7 +48,8 @@ export function SidebarProjectRail({ projects, blocked, current, onFocus, onOpen
         {projects.map(({ target, summary }) => {
           const { id, config: { name } } = target.project;
           return <TreeMenuButton type="button" className="project-tile" key={id} target={target}
-            title={`${name} · ${summary.done}/${summary.total} done · ${summary.blocked} waiting`}
+            data-empty={summary.total === 0 || undefined} data-has-wait={summary.wait > 0 || undefined}
+            title={`${name} · ${summary.done}/${summary.total} done · ${summary.wait} wait`}
             aria-label={`Focus project: ${name}`} aria-current={current === id || undefined} onClick={() => onFocus(id)}>
             <ProjectRing summary={summary} />
             {projectMonogram(name)}

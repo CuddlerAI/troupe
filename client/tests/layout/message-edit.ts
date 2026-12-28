@@ -48,6 +48,7 @@ export function checkMessageEditWindows() {
     const editor = page.getByRole("region", { name: "Edit message" });
     const field = editor.getByRole("textbox");
     await first.waitFor();
+    await page.locator(".history-line").waitFor({ state: "detached" });
     if (size === "800x600") {
       await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
       assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);

@@ -1,30 +1,30 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Icon, type IconName } from "./icons";
 import type { ConversationContent, ToolKind } from "./generated/contract";
 
 export type StepPart = Extract<ConversationContent, { stepId: string }>;
 type Command = Extract<StepPart, { kind: "command" }>;
 type Kind = ToolKind | "thought";
 
-const tools: Record<Kind, { active: string; past: string; noun: string; path: string }> = {
-  thought: { active: "Thinking", past: "Thought", noun: "", path: "M8 15c-1-2-3-3-3-7a7 7 0 0 1 14 0c0 4-2 5-3 7ZM9 18h6m-5 3h4" },
-  read: { active: "Reading", past: "Read", noun: "file", path: "M4 4h10l5 5v11H4ZM14 4v6h5M7 13h8m-8 3h6" },
-  edit: { active: "Editing", past: "Edited", noun: "file", path: "M4 20l5-1L20 8l-4-4L5 15ZM13 7l4 4" },
-  search: { active: "Searching for", past: "Ran", noun: "search", path: "M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 5 6 6" },
-  command: { active: "Running", past: "Ran", noun: "command", path: "M3 4h18v16H3ZM6 8l4 4-4 4m6 0h5" },
-  web: { active: "Browsing", past: "Browsed", noun: "page", path: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18m-9-9c5 5 5 13 0 18-5-5-5-13 0-18Z" },
-  subagent: { active: "Delegating", past: "Delegated", noun: "task", path: "M8 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm12 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM5 9v5h6m6-5v5h-6v6m-3 0h6" },
-  plan: { active: "Planning", past: "Updated", noun: "plan", path: "m3 5 2 2 3-4m3 3h9M3 12l2 2 3-4m3 3h9M3 19h5m3 0h9" },
-  mcp: { active: "Calling", past: "Made", noun: "MCP call", path: "M8 4v5m8-5v5M6 9h12v3a6 6 0 0 1-12 0Zm6 9v3" },
-  other: { active: "Using", past: "Used", noun: "tool", path: "m14 4-4 4 1 4 4 1 4-4a6 6 0 0 1-8 7l-5 5-3-3 6-6a6 6 0 0 1 5-8Z" },
+const tools: Record<Kind, { active: string; past: string; icon: IconName }> = {
+  thought: { active: "Thinking", past: "Thought", icon: "lightbulb" },
+  read: { active: "Reading", past: "Read", icon: "file" },
+  edit: { active: "Editing", past: "Edited", icon: "edit" },
+  search: { active: "Searching for", past: "Ran", icon: "search" },
+  command: { active: "Running", past: "Ran", icon: "terminal" },
+  web: { active: "Browsing", past: "Browsed", icon: "globe" },
+  subagent: { active: "Delegating", past: "Delegated", icon: "users" },
+  plan: { active: "Planning", past: "Updated", icon: "list" },
+  mcp: { active: "Calling", past: "Made", icon: "plug" },
+  other: { active: "Using", past: "Used", icon: "settings" },
 };
 
 export function StepIcon({ kind }: { kind: Kind }) {
-  return <svg className="step-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={tools[kind].path} /></svg>;
+  return <Icon className="step-icon" name={tools[kind].icon} size={16} />;
 }
 
 export function Chevron() {
-  return <svg className="step-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>;
+  return <Icon className="step-chevron" name="chevron-right" size={14} />;
 }
 
 function latest(step: StepPart[]) {
@@ -40,8 +40,7 @@ const legacyKinds: Record<string, ToolKind> = {
   TodoWrite: "plan", update_plan: "plan", EnterPlanMode: "plan",
 };
 
-function kindOf(part: StepPart): Kind {
-  if (part.kind !== "command") return part.kind === "thought" ? "thought" : "subagent";
+function kindOf(part: Command): ToolKind {
   if (part.toolKind) return part.toolKind;
   const name = part.toolName ?? part.command.trim().split(/\s+/, 1)[0];
   if (/^mcp[._]/i.test(name)) return "mcp";
@@ -62,8 +61,7 @@ function briefTarget(command: Command) {
   return target;
 }
 
-function stateOf(part: StepPart) {
-  if (part.kind !== "command") return "";
+function stateOf(part: Command) {
   if (part.notExecuted) return "Not executed";
   if (part.failed) return "Failed";
   if (part.interrupted) return "Interrupted";
@@ -72,24 +70,20 @@ function stateOf(part: StepPart) {
 }
 
 export function currentAction(steps: StepPart[][]) {
-  const running = steps.map(latest).filter((part): part is Command => part.kind === "command" && part.running === true).at(-1);
+  const parts = steps.map(latest);
+  const running = parts.filter((part): part is Command => part.kind === "command" && part.running === true).at(-1);
   if (running) {
     const kind = kindOf(running);
-    const target = briefTarget(running);
-    return { kind, label: [tools[kind].active, target].filter(Boolean).join(" "), excerpt: "" };
+    return { kind, label: [tools[kind].active, briefTarget(running)].filter(Boolean).join(" "), active: running };
   }
-  const pending = steps.filter(step => {
-    const part = latest(step);
-    return part.kind === "thought" || part.kind === "subagent";
-  }).at(-1);
-  const part = pending && latest(pending);
-  if (part?.kind === "subagent") {
-    const target = part.text.trim().split("\n", 1)[0];
-    return { kind: "subagent" as const, label: target ? "Delegating " + target : "Running subagent", excerpt: "" };
+  const pending = parts.filter(part => part.kind === "subagent").at(-1);
+  if (pending) {
+    const target = pending.text.trim().split("\n", 1)[0];
+    return { kind: "subagent" as const, label: target ? "Delegating " + target : "Running subagent", active: pending };
   }
-  const excerpt = pending?.flatMap(part => part.kind === "thought" ? part.text.trim().split("\n") : [])
-    .filter(line => line.trim()).slice(-4).join("\n") ?? "";
-  return { kind: "thought" as const, label: "Thinking", excerpt };
+  const last = parts.at(-1);
+  return { kind: "thought" as const, label: last?.kind === "progress" ? "Updating progress" : "Thinking",
+    active: last?.kind === "thought" || last?.kind === "progress" ? last : undefined };
 }
 
 function toolTimes(part: Command) {
@@ -103,37 +97,30 @@ function Output({ part }: { part: Extract<StepPart, { head: string }> }) {
     {part.truncated && <><p className="conversation-omitted">Omitted ~{Math.max(1, Math.round(part.omittedBytes / 1024))} KB</p><pre>{part.tail}</pre></>}</>;
 }
 
-function StepRow({ step }: { step: StepPart[] }) {
+function StepRow({ command }: { command: Command }) {
   const [open, setOpen] = useState(false);
   const detail = useId();
-  const part = latest(step);
-  const kind = kindOf(part);
-  const state = stateOf(part);
-  const command = part.kind === "command" ? part : undefined;
-  const times = command && toolTimes(command);
-  const target = command ? briefTarget(command) : kind === "subagent" && "text" in step[0] ? step[0].text.split("\n", 1)[0] : "";
-  let label = kind === "thought" ? "Thinking" : "Subagent";
-  if (command) {
-    if (command.running) label = tools[kind].active;
-    else if (kind === "search") label = "Searched for";
-    else if (kind === "mcp") label = "Called";
-    else label = tools[kind].past;
-  }
+  const kind = kindOf(command);
+  const state = stateOf(command);
+  const times = toolTimes(command);
+  const target = briefTarget(command);
+  let label = tools[kind].past;
+  if (command.running) label = tools[kind].active;
+  else if (kind === "search") label = "Searched for";
+  else if (kind === "mcp") label = "Called";
   return <li className="conversation-step"><button type="button" aria-expanded={open} aria-controls={detail} onClick={() => setOpen(!open)}>
     <StepIcon kind={kind} /><span className="step-label">{label}{target && <> <code title={target}>{target}</code></>}</span>
     {times && <span className="step-duration">{duration(times.finish - times.start)}</span>}
-    {command?.running && !times && Number.isFinite(Date.parse(command.startedAt ?? "")) &&
+    {command.running && !times && Number.isFinite(Date.parse(command.startedAt ?? "")) &&
       <span className="step-duration"><ElapsedTime startedAt={command.startedAt} /></span>}
     {state && <span className="step-state" data-state={state}>{state}</span>}<Chevron />
   </button>{open && <div className="step-detail" id={detail}>
-    {command ? <><pre>{command.command}</pre>{command.target && !command.command.includes(command.target) && <pre>{command.target}</pre>}<Output part={command} /></> : <>
-      {step.map((part, index) => "text" in part && <p key={index}>{part.text}</p>)}
-      {part.kind === "subagentResult" && <Output part={part} />}
-    </>}
+    <pre>{command.command}</pre>{command.target && !command.command.includes(command.target) && <pre>{command.target}</pre>}
+    <Output part={command} />
   </div>}</li>;
 }
 
-export function StepList({ steps, id, live = false }: { steps: StepPart[][]; id: string; live?: boolean }) {
+function StepList({ commands, id, live }: { commands: Command[]; id: string; live: boolean }) {
   const panel = useRef<HTMLOListElement>(null);
   const follow = useRef<boolean | null>(null);
   useLayoutEffect(() => {
@@ -141,11 +128,11 @@ export function StepList({ steps, id, live = false }: { steps: StepPart[][]; id:
     if (!list) return;
     follow.current ??= live || list.scrollHeight - list.clientHeight <= 16;
     if (follow.current) list.scrollTop = list.scrollHeight;
-  }, [steps, live]);
+  }, [commands, live]);
   return <ol className="step-list" id={id} aria-label="Conversation steps" ref={panel} onScroll={event => {
     const list = event.currentTarget;
     follow.current = list.scrollHeight - list.clientHeight - list.scrollTop <= 16;
-  }}>{steps.map(step => <StepRow key={step[0].kind + ":" + step[0].stepId} step={step} />)}</ol>;
+  }}>{commands.map(command => <StepRow key={command.stepId} command={command} />)}</ol>;
 }
 
 export function duration(milliseconds: number) {
@@ -166,40 +153,104 @@ export function ElapsedTime({ startedAt }: { startedAt?: string | null }) {
   return <>{duration(now - (Number.isFinite(start) ? start : fallback))}</>;
 }
 
-export function StepSummary({ steps }: { steps: StepPart[][] }) {
-  const counts = new Map<Kind, number>();
-  let failed = 0, interrupted = 0, start = Infinity, finish = -Infinity;
-  for (const step of steps) {
-    const part = latest(step);
-    const kind = kindOf(part);
-    counts.set(kind, (counts.get(kind) ?? 0) + 1);
-    if (part.kind === "command") {
-      const state = stateOf(part);
-      if (state === "Failed" || state === "Not executed") failed++;
-      else if (state === "Interrupted") interrupted++;
-      const times = toolTimes(part);
-      if (times) {
-        start = Math.min(start, times.start);
-        finish = Math.max(finish, times.finish);
-      }
-    }
+function countLabel(count: number, noun: string) {
+  return count + " " + noun + (count === 1 ? "" : "s");
+}
+
+function CommandBadges({ commands }: { commands: Command[] }) {
+  let failed = 0, interrupted = 0;
+  for (const command of commands) {
+    const state = stateOf(command);
+    if (state === "Failed" || state === "Not executed") failed++;
+    else if (state === "Interrupted") interrupted++;
   }
-  const summary = [...counts].map(([kind, count]) => {
-    const { past, noun } = tools[kind];
-    if (!noun) return past;
-    const plural = kind === "search" ? "searches" : noun + "s";
-    return past + " " + count + " " + (count === 1 ? noun : plural);
-  }).join(" · ");
-  return <><span className="step-summary">{summary}</span>
-    {finish >= start && <span className="step-duration">{duration(finish - start)}</span>}
-    {failed > 0 && <span className="step-state" data-state="Failed">{failed} failed</span>}
+  return <>{failed > 0 && <span className="step-state" data-state="Failed">{failed} failed</span>}
     {interrupted > 0 && <span className="step-state" data-state="Interrupted">{interrupted} interrupted</span>}</>;
 }
 
-export function FlowSteps({ steps }: { steps: StepPart[][] }) {
+export function StepSummary({ steps }: { steps: StepPart[][] }) {
+  const parts = steps.map(latest);
+  const commands = parts.filter(part => part.kind === "command");
+  const thoughts = parts.filter(part => part.kind === "thought").length;
+  const updates = parts.filter(part => part.kind === "progress").length;
+  const agents = parts.filter(part => part.kind === "subagent" || part.kind === "subagentResult").length;
+  const summary = [
+    thoughts && (thoughts === 1 ? "Thought" : countLabel(thoughts, "thought")),
+    updates && countLabel(updates, "update"),
+    commands.length && "Ran " + countLabel(commands.length, "command"),
+    agents && countLabel(agents, "subagent"),
+  ].filter(Boolean).join(" · ");
+  return <><span className="step-summary">{summary}</span><CommandBadges commands={commands} /></>;
+}
+
+function CommandSummary({ commands }: { commands: Command[] }) {
+  let start = Infinity, finish = -Infinity;
+  for (const command of commands) {
+    const times = toolTimes(command);
+    if (times) {
+      start = Math.min(start, times.start);
+      finish = Math.max(finish, times.finish);
+    }
+  }
+  const running = commands.find(command => command.running && Number.isFinite(Date.parse(command.startedAt ?? "")));
+  return <><StepIcon kind="command" />Ran {countLabel(commands.length, "command")}
+    {running ? <span className="step-duration"><ElapsedTime startedAt={running.startedAt} /></span>
+      : finish >= start && <span className="step-duration">{duration(finish - start)}</span>}
+    <CommandBadges commands={commands} /></>;
+}
+
+function TraceNode({ group, active, live }: { group: StepPart[][]; active: boolean; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const first = group[0][0];
+  const last = latest(group[0]);
+  const commands = group.map(latest).filter(part => part.kind === "command");
+  const report = last.kind === "subagentResult" ? last : undefined;
+  return <li className="trace-node" data-kind={first.kind}>
+    <span className={active ? "trace-dot reply-pulse" : "trace-dot"} aria-hidden="true" />
+    {first.kind === "progress" ? <div className="trace-update">
+      <span>Progress update</span>
+      {group[0].map((part, index) => part.kind === "progress" && <p key={index}>{part.text}</p>)}
+    </div> : <>
+      <button type="button" aria-controls={id} aria-expanded={open} onClick={() => setOpen(!open)}>
+        {first.kind === "thought" && <><StepIcon kind="thought" />Thought</>}
+        {first.kind === "command" && <CommandSummary commands={commands} />}
+        {first.kind === "subagent" && <><StepIcon kind="subagent" />
+          <span className="step-label">Subagent <strong title={first.text}>{first.text.split("\n", 1)[0]}</strong></span>
+          {report?.durationMs != null && <span className="step-duration">{duration(report.durationMs)}</span>}
+          {report ? <span className="badge badge-violet">View report</span> : live && <span className="badge badge-blue">Running</span>}
+        </>}
+        <Chevron />
+      </button>
+      {open && (first.kind === "command" ? <StepList commands={commands} live={live} id={id} /> :
+        <div className="step-detail" id={id}>
+          {group[0].map((part, index) => "text" in part && <p key={index}>{part.text}</p>)}
+          {report && <Output part={report} />}
+        </div>)}
+    </>}
+  </li>;
+}
+
+export function TraceRail({ steps, id, live = false }: { steps: StepPart[][]; id: string; live?: boolean }) {
+  const groups: StepPart[][][] = [];
+  for (const step of steps) {
+    const previous = groups.at(-1);
+    if (step[0].kind === "command" && previous?.[0][0].kind === "command") previous.push(step);
+    else groups.push([step]);
+  }
+  const active = live && currentAction(steps).active;
+  return <ol className="trace-rail" id={id} aria-label="Manager work trace">
+    {groups.map((group, index) => <TraceNode key={group[0][0].kind === "progress" ? "progress:" + index : group[0][0].kind + ":" + group[0][0].stepId} group={group} live={live}
+      active={group.some(step => latest(step) === active)} />)}
+  </ol>;
+}
+
+export function FlowSteps({ steps, durationMs }: { steps: StepPart[][]; durationMs?: number }) {
   const [open, setOpen] = useState(false);
   const panel = useId();
   return <div className="conversation-steps"><button type="button" aria-expanded={open} aria-controls={panel} onClick={() => setOpen(!open)}>
-    <StepIcon kind={kindOf(steps[0][0])} /><StepSummary steps={steps} />
-    <Chevron /></button>{open && <StepList steps={steps} id={panel} />}</div>;
+    <Icon name="layers" size={14} />
+    {durationMs != null && <><strong>Worked for {duration(durationMs)}</strong>{" · "}</>}
+    <StepSummary steps={steps} />
+    <Chevron /></button>{open && <TraceRail steps={steps} id={panel} />}</div>;
 }

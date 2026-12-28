@@ -1,5 +1,5 @@
-import type { BoardRead, BoardReadResult, ConversationPage, ResumeData, ResumePage } from "./generated/contract";
-import { applyEvent, initialDomain, type DomainState } from "./domain-state";
+import type { BoardRead, BoardReadResult, ConversationPage, ResumeData, ResumePage, Session } from "./generated/contract";
+import { applyEvent, initialDomain, waitingHistory, type DomainState } from "./domain-state";
 import type { RpcSession } from "./rpc-session";
 
 async function readChunks<T>(first: string, read: (cursor: string) => Promise<ResumePage>): Promise<T> {
@@ -22,11 +22,27 @@ async function readChunks<T>(first: string, read: (cursor: string) => Promise<Re
   return JSON.parse(text.join(""));
 }
 
-export async function readHistoryPage(session: RpcSession, sessionId: string, cursor: string | null): Promise<ConversationPage> {
-  const result = await session.call("conversation.read", { sessionId, limit: 100, cursor });
-  return "mode" in result
-    ? readChunks(result.cursor, cursor => session.call("conversation.readChunk", { cursor }))
-    : result;
+export const historyPageSize = 100;
+
+export function byRecentActivity(a: Session, b: Session) {
+  const time = (s: Session) => {
+    const ms = Date.parse(s.lastActivityAt ?? "");
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
+  return time(b) - time(a) || a.id.localeCompare(b.id);
+}
+
+export class HistoryPaused extends Error {}
+
+export async function readHistoryPage(
+  session: RpcSession, sessionId: string, cursor: string | null, canContinue: () => boolean,
+): Promise<ConversationPage> {
+  const result = await session.call("conversation.read", { sessionId, limit: historyPageSize, cursor });
+  if (!("mode" in result)) return result;
+  return readChunks(result.cursor, cursor => {
+    if (!canContinue()) throw new HistoryPaused();
+    return session.call("conversation.readChunk", { cursor });
+  });
 }
 
 export type DecodedBoardReadResult = Exclude<BoardReadResult, { mode: "paged" }>;
@@ -63,6 +79,12 @@ export async function resume(session: RpcSession, previous: DomainState): Promis
     importLinksProblem: data.importLinksProblem ?? null,
     controlMachineId: data.controlMachineId ?? null,
   };
-  for (const item of data.snapshot.sessions) next.historyCursors[item.id] = null;
+  for (const item of data.snapshot.sessions) {
+    if (item.phase === "archived") next.historyProgress[item.id] = { ...waitingHistory, status: "idle" };
+    else {
+      next.historyCursors[item.id] = null;
+      next.historyProgress[item.id] = waitingHistory;
+    }
+  }
   return next;
 }

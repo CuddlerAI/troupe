@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ModalDialog } from "./modal-dialog";
 
@@ -55,8 +55,8 @@ function ConfirmDialog({ options, action, close }: { options: ConfirmOptions; ac
 export function useConfirmDialog() {
   const nextId = useRef(0);
   const [request, setRequest] = useState<{ id: number; options: ConfirmOptions; action: Action } | null>(null);
+  const clear = useCallback(() => setRequest(current => current === request ? null : current), [request]);
   const confirm: ConfirmAction = (options, action) => setRequest({ id: ++nextId.current, options, action });
-  const dialog = request && <ConfirmDialog key={request.id} options={request.options} action={request.action}
-    close={() => setRequest(current => current === request ? null : current)} />;
-  return { confirm, dialog };
+  const dialog = request && <ConfirmDialog key={request.id} options={request.options} action={request.action} close={clear} />;
+  return { confirm, dialog, clear };
 }

@@ -96,7 +96,13 @@ fn github_rows(
     query(fields)
 }
 
-fn by_number(tool: Tool, host: &str, path: &str, number: &str) -> io::Result<Result<Value>> {
+fn by_number(
+    tool: Tool,
+    host: &str,
+    path: &str,
+    number: &str,
+    closing: bool,
+) -> io::Result<Result<Value>> {
     let query = |args: &[String]| {
         Ok(list_json(tool, args)?.and_then(|row| {
             ensure!(row.is_object(), "Cannot verify delivery PR #{number}");
@@ -104,7 +110,7 @@ fn by_number(tool: Tool, host: &str, path: &str, number: &str) -> io::Result<Res
         }))
     };
     match tool {
-        Tool::Gh => github_rows(FIELDS, true, |fields| {
+        Tool::Gh => github_rows(FIELDS, !closing, |fields| {
             query(&[
                 "pr".into(),
                 "view".into(),
@@ -358,8 +364,8 @@ fn logged_out(tool: Tool, host: &str, gh_command: &Path) -> bool {
 }
 
 pub fn delivery(host: &str, path: &str, branches: &[&str], action: &str) -> Result<()> {
-    let close = action == "close-delivery";
-    let numbers = action == "probe-delivery-prs";
+    let close = matches!(action, "close-delivery" | "close-delivery-prs");
+    let numbers = matches!(action, "probe-delivery-prs" | "close-delivery-prs");
     if numbers {
         ensure!(
             !branches.is_empty()
@@ -393,7 +399,7 @@ pub fn delivery(host: &str, path: &str, branches: &[&str], action: &str) -> Resu
                         .map(|branch| {
                             scope.spawn(move || {
                                 if numbers {
-                                    by_number(tool, host, path, branch)
+                                    by_number(tool, host, path, branch, close)
                                 } else {
                                     list(tool, host, path, Some(branch), close, 50)
                                 }

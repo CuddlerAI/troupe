@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
-import type { ControlProfile, ControlState } from "../../src/control-profiles";
+import type { ControlProfile, ControlState, LocalStatus } from "../../src/control-profiles";
 import type { Entity, Machine, Plugin, SkillPack } from "../../src/generated/contract";
 import { sessionScenario } from "../session-scenario";
 import { checkEqualRowCards, checkSidebarFooter, checkUiBaseline, eachWindow } from "./browser";
@@ -10,6 +10,7 @@ import { installUpdateFixture } from "./desktop-updates";
 declare const window: Window & {
   controlProfiles?: {
     getState(): Promise<ControlState>;
+    getLocalStatus(): Promise<LocalStatus>;
     listLocalSshHosts(): Promise<never[]>;
     listTailscalePeers(): Promise<{ status: "notInstalled" }>;
     saveProfile(): Promise<ControlState>;
@@ -35,6 +36,10 @@ function setupControlAndUpdates() {
   });
   window.controlProfiles = {
     getState: async () => makeState(activeId),
+    getLocalStatus: async () => ({
+      host: "Desktop", installed: false, running: false, hcRunning: false,
+      serviceManager: "launchd", serviceName: "ai.troupe.control", trpVersion: "0.14.2",
+    }),
     listLocalSshHosts: async () => [],
     listTailscalePeers: async () => ({ status: "notInstalled" }),
     saveProfile: async () => makeState(activeId),

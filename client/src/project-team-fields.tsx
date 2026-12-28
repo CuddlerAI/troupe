@@ -1,6 +1,6 @@
 import type { useFormValidation } from "./form-validation";
 import type { Snapshot, TeamConfig, TeamRole } from "./generated/contract";
-import { buildCliOrder, buildModelOptions, resolveProfileId } from "./model-spec";
+import { buildCliOrder, closestModel, type ModelOption, resolveProfileId } from "./model-spec";
 import { ProjectRolePicker } from "./project-role-picker";
 import { SkillPicker } from "./skill-packs";
 
@@ -12,23 +12,23 @@ export function resolveTeamRoles(roles: TeamRole[], profileIds: Set<string>, rol
   });
 }
 
-export function ProjectTeamFields({ validation, snapshot, config, onChange, controlId, roleDefaultModels, profileIds, primaryMachineId }: {
+export function ProjectTeamFields({ validation, snapshot, config, onChange, options, roleDefaultModels, profileIds, primaryMachineId }: {
   validation: Pick<ReturnType<typeof useFormValidation<string>>, "field" | "error" | "errorId">;
   snapshot: Snapshot;
   config: TeamConfig;
   onChange(config: TeamConfig): void;
-  controlId: string | null;
-  primaryMachineId: string;
+  options: ModelOption[];
+  primaryMachineId?: string;
   roleDefaultModels: Record<string, string>;
   profileIds: Set<string>;
 }) {
-  const options = buildModelOptions(snapshot, controlId, primaryMachineId);
   const changeRoles = (roles: TeamRole[]) => onChange({ ...config, roles });
   function toggleRole(roleId: string) {
     if (config.roles.some(member => member.roleId === roleId)) {
       return changeRoles(config.roles.filter(member => member.roleId !== roleId));
     }
-    const model = resolveProfileId([roleDefaultModels[roleId], options[0]?.id], profileIds);
+    const preferred = resolveProfileId([roleDefaultModels[roleId], options[0]?.id], profileIds);
+    const model = options.find(option => option.id === preferred)?.lockReason ? closestModel(options, preferred)?.id ?? preferred : preferred;
     changeRoles([...config.roles, { roleId, count: 0, cliOrder: [model], overrides: "", skills: [] }]);
   }
 
@@ -43,7 +43,7 @@ export function ProjectTeamFields({ validation, snapshot, config, onChange, cont
         onChange={event => onChange({ ...config, name: event.currentTarget.value })} />
       {validation.error("teamName") && <span className="field-error" id={validation.errorId("teamName")}>{validation.error("teamName")}</span>}
     </div>
-    <ProjectRolePicker roles={snapshot.roles} members={config.roles} options={options}
+    <ProjectRolePicker roles={snapshot.roles} members={config.roles} options={options} preferredMachineId={primaryMachineId}
       action={<button type="button" className="btn btn-ghost btn-xs" disabled={!config.roles.some(member => member.count > 0)}
         onClick={() => changeRoles(config.roles.map(member => ({ ...member, count: 0 })))}>Set all to on-demand</button>}
       onToggle={toggleRole} modelId={member => member.cliOrder[0]}

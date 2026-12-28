@@ -704,6 +704,8 @@ pub struct Session {
     pub quota_limit: Option<QuotaLimitNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
     pub manager_state: PaneState,
     pub current_profile_id: Option<CliProfileId>,
     pub cli_sessions: Vec<CliSession>,

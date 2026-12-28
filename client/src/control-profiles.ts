@@ -13,12 +13,17 @@ export interface ControlProfile extends ControlProfileInput {
   lastConnectedAt?: string;
 }
 
+export type ControlTarget = ControlProfileInput & (
+  | { kind?: "ssh" }
+  | { kind: "local"; id: "local"; name: "This machine" }
+);
+
 export interface ControlState {
   scope: string;
   profiles: ControlProfile[];
   activeProfileId: string | null;
   override: "TROUPE_CONTROL_COMMAND" | "TROUPE_CONTROL_HOST" | null;
-  target: ControlProfileInput | null;
+  target: ControlTarget | null;
   warning?: string;
 }
 
@@ -57,7 +62,38 @@ export function canSignInInteractively(diagnostic?: ControlDiagnosticKind) {
   return diagnostic === "authFailed" || diagnostic === "hostKeyUnknown" || diagnostic === "tailscaleAuthCheck";
 }
 
-export interface ControlApi {
+export interface LocalStatus {
+  host: string;
+  installed: boolean;
+  running: boolean;
+  hcRunning: boolean;
+  hcVersion?: string | null;
+  serviceManager: "launchd" | "systemd" | "none";
+  serviceName: string;
+  trpVersion: string;
+}
+
+export interface LocalFailure {
+  ok: false;
+  message: string;
+  command: string;
+  missingHc?: boolean;
+  notInstalled?: boolean;
+}
+
+export type LocalResult = { ok: true; state: ControlState } | LocalFailure;
+export type LocalStep = 1 | 2 | 3;
+
+export interface LocalControlApi {
+  getLocalStatus(): Promise<LocalStatus>;
+  setupLocalControl(progress: (step: LocalStep) => void): Promise<LocalResult>;
+  selectLocal(): Promise<LocalResult>;
+  restartLocalControl(): Promise<LocalResult>;
+  uninstallLocalControl(): Promise<LocalResult>;
+  installLocalHc(): Promise<LocalResult>;
+}
+
+export interface ControlApi extends LocalControlApi {
   getState(): Promise<ControlState>;
   listLocalSshHosts(): Promise<LocalSshHost[]>;
   listTailscalePeers(): Promise<TailscaleDiscovery>;
@@ -153,7 +189,7 @@ export function sshVerificationCommand(profile: ControlProfileInput, mode: "batc
   return args.map(arg => arg.includes("[") ? "'" + arg + "'" : arg).join(" ");
 }
 
-export function resolveControlTarget(env: Record<string, string | undefined>, active?: ControlProfileInput): Pick<ControlState, "override" | "target"> {
+export function resolveControlTarget(env: Record<string, string | undefined>, active?: ControlTarget): Pick<ControlState, "override" | "target"> {
   if (env.TROUPE_CONTROL_COMMAND) return { override: "TROUPE_CONTROL_COMMAND", target: null };
   const destination = env.TROUPE_CONTROL_HOST;
   if (destination) {
@@ -162,8 +198,13 @@ export function resolveControlTarget(env: Record<string, string | undefined>, ac
     const user = separator < 0 ? undefined : checkSshUser(destination.slice(0, separator));
     return { override: "TROUPE_CONTROL_HOST", target: { name: host, host, ...(user && { user }) } };
   }
+  if (active?.kind === "local") return { target: active, override: null };
   const { lastConnectedAt, ...input } = (active ?? { name: "troupe-control", host: "troupe-control" }) as ControlProfile;
   return { target: validateProfileInput(input), override: null };
+}
+
+export function isDirectLocal(env: Record<string, string | undefined>, active?: ControlTarget) {
+  return active?.kind === "local" && !env.TROUPE_CONTROL_COMMAND && !env.TROUPE_CONTROL_HOST;
 }
 
 const pairingPrefix = "troupe-pair:v1:";
@@ -184,6 +225,7 @@ export function encodePairingCode(state: ControlState, controlHostName?: string,
   if (state.override === "TROUPE_CONTROL_COMMAND" || !state.target) {
     throw Error("A custom control command has no SSH address to share.");
   }
+  if (state.target.kind === "local") throw Error("Direct local connections have no pairing code. Share via Tailscale or SSH.");
   const profile = validateProfileInput(state.target);
   const alias = hosts.find(entry => entry.host.toLowerCase() === profile.host.toLowerCase());
   const jumps = profile.proxyJump ?? alias?.proxyJump;

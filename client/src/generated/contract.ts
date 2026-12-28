@@ -134,6 +134,7 @@ export type WidgetMode = "kpi" | "progress" | "line" | "bar" | "table" | "heatma
 export type CollectorFailure = "timeout" | "non_zero_exit" | "invalid_json" | "schema_mismatch" | "credential_blocked";
 export type BoardChangeKind = "layout" | "branch" | "team";
 export type HealthStatus = "ok" | "warn" | "error" | "neutral";
+export type RepoConfigState = "missing" | "available" | "same" | "changed" | "invalid" | "unavailable";
 export type ResolveRepoRoleAction = "createGlobal" | "bindExisting" | "projectOnly";
 export type TemplateWidget = CustomWidget | BoardWidget;
 export type TemplateConflict = "skip" | "overwrite" | "copy";
@@ -593,11 +594,17 @@ export type ConversationContent =
       text: string;
     }
   | {
+      kind: "progress";
+      stepId: string;
+      text: string;
+    }
+  | {
       kind: "subagent";
       stepId: string;
       text: string;
     }
   | {
+      durationMs?: number | null;
       head: string;
       kind: "subagentResult";
       omittedBytes: number;
@@ -963,6 +970,12 @@ export interface RpcMethods {
       input: ReloadRepoConfig;
     };
     result: Project;
+  };
+  "project.repoConfigStatus": {
+    params: {
+      input: RepoConfigTarget;
+    };
+    result: RepoConfigStatus;
   };
   "project.attachRepoConfig": {
     params: {
@@ -2252,6 +2265,10 @@ export interface ReloadRepoConfig {
 export interface RepoConfigTarget {
   projectId: ProjectId;
 }
+export interface RepoConfigStatus {
+  changedFiles: number;
+  state: RepoConfigState;
+}
 export interface InitRepoConfig {
   confirmRepoConfigPaths?: boolean;
   projectId: ProjectId;
@@ -2449,6 +2466,7 @@ export interface Session {
   conversationState: ConversationState;
   currentProfileId?: CliProfileId | null;
   id: SessionId;
+  lastActivityAt?: string | null;
   managerId: ManagerId;
   managerMachineId?: MachineId | null;
   managerShortId: ShortId;
@@ -3006,6 +3024,7 @@ export interface ConversationEntry {
   content: ConversationContent;
   createdAt: string;
   id: string;
+  replyDurationMs?: number | null;
   sessionId: SessionId;
   turnId: string;
 }
@@ -3133,6 +3152,7 @@ export interface ConversationRead {
 export interface ConversationPage {
   entries: ConversationEntry[];
   nextCursor: string | null;
+  totalEntries?: number | null;
 }
 export interface BeginAttachment {
   mimeType: string;
@@ -3641,4 +3661,4 @@ export interface RpcNotifications {
   };
 }
 
-export const CONTRACT_VERSION = "sha256:063fbbfa10a437aa" as const;
+export const CONTRACT_VERSION = "sha256:71843f0f51079c92" as const;

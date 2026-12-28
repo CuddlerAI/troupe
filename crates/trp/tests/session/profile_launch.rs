@@ -1541,3 +1541,413 @@ fn paused_writer_selection(selection: PausedWriterSelection) -> Result<()> {
     }
     Ok(())
 }
+
+fn assert_plain_rejection(reply: Value, primary: &str) {
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Cross-Machine execution requires a Git repository"),
+        "{message}"
+    );
+    assert!(message.contains(primary), "{message}");
+}
+
+#[test]
+fn plain_folder_rejects_cross_machine_orders_before_saving() -> Result<()> {
+    let local = HcSession::start()?;
+    install(&local)?;
+    let (_server, mut c) = control(&local);
+    let primary = core_id(&local);
+    let folder = local.root().join("notes");
+    fs::create_dir(&folder)?;
+    let manager = setup_with_repository(&mut c, &local, &folder, "notes", "", json!([]));
+    let project = &manager["projectId"];
+    assert_eq!(
+        call(&mut c, "project.get", json!({"id":project}))["directoryKind"],
+        "plain"
+    );
+    let db = rusqlite::Connection::open(local.root().join("data/state.sqlite3"))?;
+    let alias = "machine:00000000000000000000000000000001";
+    add_panes::insert_ssh_machine(&db, alias, "source")?;
+    db.execute(
+        "UPDATE ssh_machines SET machine=json_set(machine,'$.hcMachineId',?) WHERE id=?",
+        [primary.trim_start_matches("machine:"), alias],
+    )?;
+    let mut profile = |name, machine| {
+        call(
+            &mut c,
+            "cliProfile.create",
+            json!({
+                "name":name,"cli":"codex","model":"fixture","flags":[],"machineId":machine
+            }),
+        )["id"]
+            .clone()
+    };
+    let same = profile("same", alias);
+    let other = profile("other", "machine:other");
+    let mut good = manager["config"].clone();
+    good["cliOrder"].as_array_mut().unwrap().push(same);
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":good}),
+    );
+    let teams = call(&mut c, "team.list", json!({}));
+    let managers = call(&mut c, "manager.list", json!({}));
+    let team = &teams[0];
+    let mut bad_team = team["config"].clone();
+    bad_team["roles"][0]["cliOrder"]
+        .as_array_mut()
+        .unwrap()
+        .push(other.clone());
+    let mut bad_manager = good;
+    bad_manager["cliOrder"].as_array_mut().unwrap().push(other);
+    let events = || {
+        db.query_row("SELECT count(*) FROM events WHERE json_extract(event,'$.change.entity.value.projectId')=?",
+        [project.as_str().unwrap()], |row| row.get::<_, i64>(0))
+    };
+    let before = events()?;
+    for (method, args) in [
+        (
+            "manager.create",
+            json!({"projectId":project,"config":bad_manager}),
+        ),
+        (
+            "manager.update",
+            json!({"id":manager["id"],"config":bad_manager}),
+        ),
+        (
+            "team.create",
+            json!({"projectId":project,"config":bad_team}),
+        ),
+        ("team.update", json!({"id":team["id"],"config":bad_team})),
+        (
+            "project.updateTeam",
+            json!({"projectId":project,"managerId":manager["id"],"expectedRevision":0,"roles":bad_team["roles"]}),
+        ),
+    ] {
+        assert_plain_rejection(c.rpc(method, args), &primary);
+    }
+    assert_eq!(call(&mut c, "team.list", json!({})), teams);
+    assert_eq!(call(&mut c, "manager.list", json!({})), managers);
+    assert_eq!(events()?, before);
+    Ok(())
+}
+
+#[test]
+fn plain_folder_rejects_switch_before_touching_terminals_or_remote_directories() -> Result<()> {
+    let local = HcSession::start()?;
+    let remote = HcSession::start()?;
+    let _route = local.add_remote("worker", &remote)?;
+    install(&local)?;
+    install(&remote)?;
+    let (_server, mut c) = control(&local);
+    let db = rusqlite::Connection::open(local.root().join("data/state.sqlite3"))?;
+    let primary = core_id(&local);
+    let worker = core_id(&remote);
+    add_panes::insert_ssh_machine(&db, &worker, "worker")?;
+    let folder = local.root().join("notes");
+    fs::create_dir(&folder)?;
+    let manager = setup_with_repository(&mut c, &local, &folder, "notes", "", json!([]));
+    let other = call(
+        &mut c,
+        "cliProfile.create",
+        json!({
+            "name":"Other","cli":"codex","model":"fixture","flags":[],"machineId":worker
+        }),
+    );
+    let team = call(
+        &mut c,
+        "team.get",
+        json!({"id":manager["config"]["defaultTeamId"]}),
+    );
+    start_session(&mut c, &local, &manager, &team, "notes")?;
+    let pane = launched_panes(&mut c, 2).remove(0);
+    let id = &pane["sessionId"];
+    let session = call(&mut c, "session.get", json!({"id":id}));
+    assert!(session["managerTerminal"].is_object());
+    let assert_live = || {
+        for terminal in [&session["managerTerminal"], &pane["terminal"]] {
+            let address = terminal["hcTerminalId"].as_str().unwrap();
+            assert_eq!(add_panes::hc_get(&local, address)["state"], "live");
+        }
+    };
+    assert_live();
+    for target in [
+        json!({"kind":"manager","sessionId":id}),
+        json!({"kind":"pane","paneId":pane["id"]}),
+    ] {
+        assert_plain_rejection(
+            c.rpc(
+                "cliProfile.switch",
+                json!({"target":target,"profileId":other["id"]}),
+            ),
+            &primary,
+        );
+    }
+    let current = call(&mut c, "session.get", json!({"id":id}));
+    let role = call(&mut c, "pane.get", json!({"id":pane["id"]}));
+    assert_eq!(current["managerTerminal"], session["managerTerminal"]);
+    assert_eq!(current["manualProfileId"], Value::Null);
+    assert_eq!(role["terminal"], pane["terminal"]);
+    assert_eq!(role["automaticModel"], true);
+    assert_live();
+    assert!(!remote.root().join(c.project_runs("sample")).exists());
+    Ok(())
+}
+
+fn reprobe_as_plain(c: &mut Client, local: &HcSession) -> Result<()> {
+    let repo = local.root().join("repo");
+    fs::rename(repo.join(".git"), local.root().join("saved-git"))?;
+    let probe = call(
+        c,
+        "project.probeDirectory",
+        json!({"machineId":core_id(local),"path":repo}),
+    );
+    assert_eq!(probe["kind"], "plain");
+    Ok(())
+}
+
+fn worker_profile(c: &mut Client, db: &rusqlite::Connection, worker: &str) -> Result<Value> {
+    add_panes::insert_ssh_machine(db, worker, "worker")?;
+    Ok(call(
+        c,
+        "cliProfile.create",
+        json!({"name":"Worker","cli":"codex","model":"fixture","flags":[],"machineId":worker}),
+    ))
+}
+
+#[test]
+fn plain_folder_rejects_automatic_manager_switch_before_unpinning() -> Result<()> {
+    let local = HcSession::start()?;
+    let remote = HcSession::start()?;
+    let _route = local.add_remote("worker", &remote)?;
+    install(&local)?;
+    install(&remote)?;
+    let (_server, mut c) = control(&local);
+    let db = rusqlite::Connection::open(local.root().join("data/state.sqlite3"))?;
+    let manager = setup(&mut c, &local, "", json!([]));
+    let other = worker_profile(&mut c, &db, &core_id(&remote))?;
+    let draft = call(
+        &mut c,
+        "session.create",
+        json!({"managerId":manager["id"],"name":"one-time recovery"}),
+    );
+    let mut config = manager["config"].clone();
+    config["cliOrder"] = json!([other["id"]]);
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":config}),
+    );
+    reprobe_as_plain(&mut c, &local)?;
+    let id = &draft["id"];
+    let pinned = &manager["config"]["cliOrder"][0];
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"manager","sessionId":id},"profileId":pinned}),
+    );
+    let before = call(&mut c, "session.get", json!({"id":id}));
+    assert_eq!(before["manualProfileId"], *pinned);
+    let terminal = before["managerTerminal"]["hcTerminalId"].as_str().unwrap();
+    assert_plain_rejection(
+        c.rpc("session.resumeAutomatic", json!({"id":id})),
+        &core_id(&local),
+    );
+    let after = call(&mut c, "session.get", json!({"id":id}));
+    assert_eq!(after["manualProfileId"], *pinned);
+    assert_eq!(after["managerTerminal"], before["managerTerminal"]);
+    assert_eq!(after["currentProfileId"], *pinned);
+    assert_eq!(add_panes::hc_get(&local, terminal)["state"], "live");
+    assert!(!remote.root().join(c.project_runs("sample")).exists());
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":manager["config"]}),
+    );
+    let resumed = call(&mut c, "session.resumeAutomatic", json!({"id":id}));
+    assert!(resumed["manualProfileId"].is_null());
+    assert_eq!(resumed["managerTerminal"], before["managerTerminal"]);
+    Ok(())
+}
+
+fn hold_codex_turn(core: &HcSession) -> Result<()> {
+    fallback::script(
+        core,
+        "codex",
+        json!([{"state":"idle"},{"wait_input":true},{"state":"working"},{"await_file":"hold"}]),
+        0,
+    )
+}
+
+#[test]
+fn plain_folder_rejects_automatic_pane_move_before_unpinning() -> Result<()> {
+    let local = HcSession::start()?;
+    let remote = HcSession::start()?;
+    let _route = local.add_remote("worker", &remote)?;
+    install(&local)?;
+    install(&remote)?;
+    let (_server, mut c) = control_with(&local, SHORT_STARTUP_WATCH);
+    let db = rusqlite::Connection::open(local.root().join("data/state.sqlite3"))?;
+    let worker = core_id(&remote);
+    let manager = setup(&mut c, &local, "", json!([]));
+    let other = worker_profile(&mut c, &db, &worker)?;
+    let pinned = &manager["config"]["cliOrder"][0];
+    let team_id = &manager["config"]["defaultTeamId"];
+    let mut config = call(&mut c, "team.get", json!({"id":team_id}))["config"].clone();
+    config["roles"][0]["cliOrder"] = json!([other["id"], pinned]);
+    config["roles"][0]["count"] = json!(1);
+    let team = call(&mut c, "team.update", json!({"id":team_id,"config":config}));
+    let missing = json!([{"cli":"codex","versionStatus":"missing","login":"unknown"}]);
+    add_panes::set_ssh_cli_health(&db, &worker, missing.clone())?;
+    hold_codex_turn(&local)?;
+    start_session(&mut c, &local, &manager, &team, "pinned")?;
+    let pane = launched_panes(&mut c, 1).remove(0);
+    let id = &pane["id"];
+    add_panes::wait_delivery(&db, "pinned Pane received its task", id);
+    assert_eq!(pane["currentProfileId"], *pinned);
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"pane","paneId":id},"profileId":pinned}),
+    );
+    let before = call(&mut c, "pane.get", json!({"id":id}));
+    assert_eq!(before["automaticModel"], false);
+    let terminal = before["terminal"]["hcTerminalId"].as_str().unwrap();
+    reprobe_as_plain(&mut c, &local)?;
+    add_panes::set_ssh_cli_health(&db, &worker, json!([]))?;
+    assert_plain_rejection(
+        c.rpc("pane.resumeAutomatic", json!({"id":id})),
+        &core_id(&local),
+    );
+    let after = call(&mut c, "pane.get", json!({"id":id}));
+    assert_eq!(after["automaticModel"], false);
+    assert_eq!(after["terminal"], before["terminal"]);
+    assert_eq!(after["currentProfileId"], *pinned);
+    assert_eq!(after["transferProgress"], Value::Null);
+    assert_eq!(add_panes::hc_get(&local, terminal)["state"], "live");
+    assert!(!remote.root().join(c.project_runs("sample")).exists());
+    add_panes::set_ssh_cli_health(&db, &worker, missing)?;
+    let resumed = call(&mut c, "pane.resumeAutomatic", json!({"id":id}));
+    assert_eq!(resumed["automaticModel"], true);
+    assert_eq!(resumed["terminal"], before["terminal"]);
+    Ok(())
+}
+
+#[test]
+fn plain_folder_recovers_legacy_git_orders_through_the_primary_alias() -> Result<()> {
+    let local = HcSession::start()?;
+    let source = HcSession::start()?;
+    let _route = local.add_remote("source", &source)?;
+    install(&local)?;
+    install(&source)?;
+    let (_server, mut c) = control_with(&local, SHORT_STARTUP_WATCH);
+    let db = rusqlite::Connection::open(local.root().join("data/state.sqlite3"))?;
+    let alias = "machine:00000000000000000000000000000002";
+    add_panes::insert_ssh_machine(&db, alias, "source")?;
+    db.execute(
+        "UPDATE ssh_machines SET machine=json_set(machine,'$.hcMachineId',?) WHERE id=?",
+        [core_id(&source).trim_start_matches("machine:"), alias],
+    )?;
+    let manager = setup(&mut c, &source, "", json!([]));
+    let remote = call(
+        &mut c,
+        "cliProfile.create",
+        json!({
+            "name":"Elsewhere","cli":"codex","model":"fixture","flags":[],"machineId":core_id(&local)
+        }),
+    );
+    let same = call(
+        &mut c,
+        "cliProfile.create",
+        json!({
+            "name":"Source","cli":"codex","model":"fixture","flags":[],"machineId":alias
+        }),
+    );
+    let mut config = manager["config"].clone();
+    config["cliOrder"] = json!([remote["id"]]);
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":config}),
+    );
+    let team_id = &manager["config"]["defaultTeamId"];
+    let mut team = call(&mut c, "team.get", json!({"id":team_id}))["config"].clone();
+    team["roles"][0]["cliOrder"] = json!([remote["id"]]);
+    call(&mut c, "team.update", json!({"id":team_id,"config":team}));
+    let repo = source.root().join("repo");
+    fs::rename(repo.join(".git"), source.root().join("saved-git"))?;
+    let probe = call(
+        &mut c,
+        "project.probeDirectory",
+        json!({"machineId":alias,"path":repo}),
+    );
+    assert_eq!(probe["kind"], "plain");
+    assert_eq!(
+        call(&mut c, "manager.get", json!({"id":manager["id"]}))["config"],
+        config
+    );
+    assert_eq!(
+        call(&mut c, "team.get", json!({"id":team_id}))["config"],
+        team
+    );
+    let draft = call(
+        &mut c,
+        "session.create",
+        json!({"managerId":manager["id"],"name":"legacy"}),
+    );
+    assert!(
+        draft["managerState"]["activity"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cross-Machine execution requires a Git repository"),
+        "{draft}"
+    );
+    config["cliOrder"] = json!([same["id"]]);
+    call(
+        &mut c,
+        "manager.update",
+        json!({"id":manager["id"],"config":config}),
+    );
+    call(
+        &mut c,
+        "cliProfile.switch",
+        json!({"target":{"kind":"manager","sessionId":draft["id"]},"profileId":same["id"]}),
+    );
+    let restored = call(&mut c, "session.get", json!({"id":draft["id"]}));
+    assert_eq!(restored["currentProfileId"], same["id"]);
+    assert_eq!(restored["conversationState"]["kind"], "ready", "{restored}");
+    assert!(restored["managerTerminal"].is_object());
+    let automatic = call(&mut c, "session.resumeAutomatic", json!({"id":draft["id"]}));
+    assert!(automatic["manualProfileId"].is_null());
+    assert_eq!(automatic["managerTerminal"], restored["managerTerminal"]);
+    let next = call(
+        &mut c,
+        "session.create",
+        json!({"managerId":manager["id"],"name":"next"}),
+    );
+    assert_eq!(next["conversationState"]["kind"], "ready", "{next}");
+    hold_codex_turn(&source)?;
+    team["roles"][0]["cliOrder"] = json!([same["id"]]);
+    call(&mut c, "team.update", json!({"id":team_id,"config":team}));
+    call(
+        &mut c,
+        "worktree.create",
+        json!({"sessionId":next["id"],"name":"aligned"}),
+    );
+    for pane in launched_panes(&mut c, 2) {
+        add_panes::wait_delivery(&db, "aligned Pane received its task", &pane["id"]);
+        assert_eq!(pane["machineId"], core_id(&source));
+        assert_eq!(pane["currentProfileId"], same["id"]);
+        call(
+            &mut c,
+            "cliProfile.switch",
+            json!({"target":{"kind":"pane","paneId":pane["id"]},"profileId":same["id"]}),
+        );
+        let automatic = call(&mut c, "pane.resumeAutomatic", json!({"id":pane["id"]}));
+        assert_eq!(automatic["automaticModel"], true);
+        assert_eq!(automatic["terminal"], pane["terminal"]);
+    }
+    Ok(())
+}

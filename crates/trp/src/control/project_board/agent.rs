@@ -127,12 +127,30 @@ pub(in crate::control) async fn manager_command(
     method: &str,
     input: &Value,
 ) -> Result<Value, Fault> {
+    let config_command = matches!(method, "project.exportConfig" | "project.checkConfig");
     let manager = {
         let mut s = state.borrow_mut();
-        s.read_config()?;
+        if !config_command {
+            s.read_config()?;
+        }
         let session: Session = crate::runtime_store::get(&s.store.db, "session", &session_id.0)?;
         s.accepted.manager(&session.manager_id.0)?
     };
+    if config_command {
+        let project = state
+            .borrow()
+            .accepted
+            .require_open_project(&manager.project_id.0)?;
+        if !super::is_git(&project) {
+            return Err(Fault::invalid(
+                "Sharing .troupe requires a Git Project".into(),
+            ));
+        }
+        if method == "project.checkConfig" {
+            return Ok(Value::Null);
+        }
+        return crate::control::repo_config::export::request(state, &manager, input).await;
+    }
     let project = manager.project_id;
     if method == "widget.schema" {
         return Ok(schema());

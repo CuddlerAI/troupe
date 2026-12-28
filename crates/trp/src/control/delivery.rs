@@ -409,6 +409,7 @@ pub(super) async fn verify_missing(
     preferred: Option<&MachineId>,
     probe: &mut Value,
     numbers: BTreeSet<u64>,
+    close: bool,
 ) -> bool {
     if probe["access"] != "ready" || !probe["allPullRequests"].is_array() {
         return false;
@@ -423,9 +424,12 @@ pub(super) async fn verify_missing(
     if missing.is_empty() {
         return true;
     }
-    let Ok(Some(direct)) =
-        probe_action(state, project, preferred, &missing, "probe-delivery-prs").await
-    else {
+    let action = if close {
+        "close-delivery-prs"
+    } else {
+        "probe-delivery-prs"
+    };
+    let Ok(Some(direct)) = probe_action(state, project, preferred, &missing, action).await else {
         return false;
     };
     let Some(found) = direct["allPullRequests"].as_array() else {
@@ -762,7 +766,15 @@ async fn refresh(state: &Shared, only: Option<&ProjectId>) -> Result<(), Fault> 
                         &project.config.hosting_url,
                     )?);
                 }
-                verify_missing(state, &project, preferred.as_ref(), &mut probe, numbers).await;
+                verify_missing(
+                    state,
+                    &project,
+                    preferred.as_ref(),
+                    &mut probe,
+                    numbers,
+                    false,
+                )
+                .await;
                 apply(state, &project, &bound, &probe)?;
             }
             Ok(None) => {}

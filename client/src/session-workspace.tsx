@@ -1,7 +1,8 @@
-import { useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Component, useId, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useStore } from "zustand";
 import { requiredText, useFormValidation } from "./form-validation";
 import { Icon } from "./icons";
+import { HistoryRail, HistorySkeleton, HistoryStatus } from "./history-loading";
 import { BrandMark } from "./brand-mark";
 import { ContextMenu, type ContextMenuEntry } from "./context-menu";
 import { sessionActions } from "./session-actions";
@@ -58,7 +59,7 @@ import { renderImportLinkNotice } from "./import-links";
 import type { DesktopFiles } from "./import-wizard";
 import { leaves } from "./layout";
 import type { MachineApi } from "./machine-api";
-import { useControlMachineId } from "./machine-label";
+import { machineLabel, useControlMachineId } from "./machine-label";
 import { MachineSleepWarning } from "./machine-sleep-warning";
 import { useMachineRoutes } from "./machine-routes";
 import { SessionCollectorApprovals } from "./collector-approvals";
@@ -67,7 +68,8 @@ import { useProjectActions } from "./project-actions";
 import { loadRecentSessions, rememberSession, resolveProjectSwitchTarget, saveRecentSessions } from "./project-navigation";
 import { closedManagerIds, isManagerStarting, resolveSessionTeam } from "./project-sessions";
 import { HandoffProgress, ProfileSwitcher } from "./profile-switcher";
-import { buildModelOptions, formatModelOptionText, profileMachine, profileToOption, type ModelVerification } from "./model-spec";
+import { ManagerRecovery } from "./plain-folder-models";
+import { buildCliOrder, buildModelOptions, formatModelOptionText, profileMachine, profileToOption, type ModelVerification } from "./model-spec";
 import { focusOfflineMove, OfflineMachineBanner } from "./offline-machine-banner";
 import { Onboarding } from "./onboarding";
 import { OverlayGuardContext } from "./overlay-guard";
@@ -131,6 +133,10 @@ import {
 
 const openModal = 'dialog[open], :is(.modal-backdrop, .ob-overlay, [role="dialog"][aria-modal="true"]):not(dialog):not([hidden])';
 
+function abandonmentPending(session: Session, progress?: Worktree["archiveProgress"]) {
+  return session.phase === "abandoning" && (!progress || progress.status === "notStarted");
+}
+
 function managerStatus(session: Session, worktree?: Worktree): ManagerStatus {
   const { managerState: state, managerTerminal, conversationState } = session;
   const progress = worktree?.archiveProgress;
@@ -138,7 +144,9 @@ function managerStatus(session: Session, worktree?: Worktree): ManagerStatus {
     text: session.phase === "abandoning" ? "Abandoning task" : "Archiving task",
     detail: archiveSteps[progress.step], canSend: false,
   };
-  if (progress?.status === "blocked" && archiving(progress)) return {
+  if (abandonmentPending(session, progress)) return { text: "Abandoning task", canSend: false };
+  if (progress?.status === "blocked" && (archiving(progress) || !managerTerminal
+    || conversationState.kind === "stopped" || state.kind === "closed")) return {
     text: "Archive paused", detail: "Resolve the blocker above, then click Retry archive", canSend: false,
   };
   if (state.kind === "known" && state.activity.kind === "blocked") {
@@ -263,7 +271,7 @@ function NewProjectModal({
   const [busy, setBusy] = useState(false);
 
   const controlMachineId = useControlMachineId(client);
-  const { manager, machineId } = projectTarget(snapshot, draft, controlMachineId);
+  const { manager, machineId, plain } = projectTarget(snapshot, draft, controlMachineId);
   const option = manager && profileToOption(manager, snapshot.machines, controlMachineId, machineId);
   const name = draft.name.trim();
   const summary = !draft.dirPath.trim() ? "Choose a folder to continue"
@@ -293,7 +301,7 @@ function NewProjectModal({
     <div className="modal-foot">
       <span className="project-summary" title={summary}>{summary}</span>
       <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
-      <button type="submit" form={formId} className="btn btn-primary" disabled={busy}>
+      <button type="submit" form={formId} className="btn btn-primary" disabled={busy || (plain && !manager)}>
         {busy ? "Creating..." : "Create & Start Chat"}
       </button>
     </div>
@@ -398,6 +406,49 @@ function TaskMenuButton({ items }: { items: ContextMenuEntry[] }) {
   </>;
 }
 
+type ReadingAnchor = { element: Element; top: number };
+type ChatHistoryProps = {
+  entries: ConversationEntry[];
+  scroll: RefObject<HTMLElement | null>;
+  beforePrepend: RefObject<ReadingAnchor[] | null>;
+  children: ReactNode;
+};
+
+class ChatHistory extends Component<ChatHistoryProps> {
+  override getSnapshotBeforeUpdate(previous: ChatHistoryProps) {
+    const first = previous.entries[0]?.id;
+    const { entries, scroll } = this.props;
+    const view = scroll.current;
+    if (!view || !first || first === entries[0]?.id || !entries.some(entry => entry.id === first)) return null;
+    const bounds = view.getBoundingClientRect();
+    const rows = view.firstElementChild!.children;
+    let low = 0, high = rows.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (rows[middle].getBoundingClientRect().bottom <= bounds.top) low = middle + 1;
+      else high = middle;
+    }
+    const anchors: ReadingAnchor[] = [];
+    for (let i = low; i < rows.length; ++i) {
+      const element = rows[i];
+      const rect = element.getBoundingClientRect();
+      if (rect.top >= bounds.bottom) break;
+      if (rect.height && !element.matches(".history-skeleton, .reply-progress")) {
+        anchors.push({ element, top: rect.top - bounds.top });
+      }
+    }
+    return anchors;
+  }
+
+  override componentDidUpdate(_previous: ChatHistoryProps, _state: unknown, anchors: ReadingAnchor[] | null) {
+    this.props.beforePrepend.current = anchors;
+  }
+
+  override render() {
+    return <div className="chat-inner">{this.props.children}</div>;
+  }
+}
+
 function SessionDetail({
   connected,
   sidebarToggle,
@@ -411,7 +462,6 @@ function SessionDetail({
   archive,
   readTerminal,
   readManagerTerminal,
-  entries,
   storage,
   unsent,
   pendingRewinds,
@@ -467,7 +517,6 @@ function SessionDetail({
   archive?: ArchiveRecord;
   readTerminal: ReadTerminal;
   readManagerTerminal: ReadManagerTerminal;
-  entries?: ConversationEntry[];
   storage?: WorkspaceStorage;
   unsent?: UnsentMessage;
   pendingRewinds: ReturnType<typeof createPendingRewinds>;
@@ -520,23 +569,23 @@ function SessionDetail({
   const [draftTeamBusy, setDraftTeamBusy] = useState(false);
   const [draftTeamError, setDraftTeamError] = useState("");
   const [terminalOpened, setTerminalOpened] = useState(false);
-  const [fileLinkGuard] = useState(() => {
+  const [sessionGuard] = useState(() => {
     const guard = {
-      seq: 0,
+      fileLinkSeq: 0,
       active: false,
       sessionId: session.id,
       subscribe: () => {
         guard.active = true;
         return () => {
           guard.active = false;
-          guard.seq++;
+          guard.fileLinkSeq++;
         };
       },
       snapshot: () => 0,
     };
     return guard;
   });
-  useSyncExternalStore(fileLinkGuard.subscribe, fileLinkGuard.snapshot, fileLinkGuard.snapshot);
+  useSyncExternalStore(sessionGuard.subscribe, sessionGuard.snapshot, sessionGuard.snapshot);
   const needsBoardItems = activeView === "board" || (splitTarget?.kind === "browser" && !!splitTarget.itemId);
 
   useEffect(() => {
@@ -575,14 +624,20 @@ function SessionDetail({
 
   const draft = session.phase === "draft" && !session.worktreeId;
   const archived = session.phase === "archived";
+  const readEntries = () => client.store.getState().conversations[session.id];
+  const entries = useSyncExternalStore(client.store.subscribe, readEntries, readEntries);
+  const readProgress = () => client.store.getState().historyProgress[session.id];
+  const history = useSyncExternalStore(client.store.subscribe, readProgress, readProgress);
+  const loadingHistory = history?.status === "loading" || history?.status === "idle";
   const progress = archived ? undefined : worktree?.archiveProgress;
-  const archiveFrozen = !!progress && archiving(progress);
+  const conversationFrozen = archived || (!!progress && archiving(progress)) || abandonmentPending(session, progress);
   const frozen = isSessionFrozen(session, worktree);
   const active = !!worktree && !frozen;
   const resolvedDraftTeam = resolveSessionTeam(snapshot, session);
   const scroll = useRef<HTMLElement>(null);
   const atEnd = useRef(true);
-  const lastScroll = useRef({ top: 0, height: 0, viewport: 0 });
+  const beforePrepend = useRef<ReadingAnchor[] | null>(null);
+  const lastScroll = useRef({ top: 0, height: 0, viewport: 0, contentHeight: 0 });
   const scrollInputUntil = useRef(0);
   const [leftAt, setLeftAt] = useState<{ message?: string } | null>(null);
   const replying = session.conversationState.kind === "replying";
@@ -592,7 +647,7 @@ function SessionDetail({
   }, [session.managerTerminal]);
   const terminal = session.managerTerminal && (terminalOpened || fallbackReason !== undefined) ? session.managerTerminal : undefined;
   const chatVisible = connected && activeView === "chat" && !terminal;
-  const { items, steps, compacting } = useMemo(
+  const { items, steps, compacting, answered } = useMemo(
     () => conversationFlow(entries ?? [], replying, session.replyStartedAt),
     [entries, replying, session.replyStartedAt],
   );
@@ -602,10 +657,14 @@ function SessionDetail({
   const authBlock = !isSessionFrozen(session, worktree) && session.managerState.kind === "known"
     && session.managerState.activity.kind === "blocked" && session.managerState.activity.reason === "auth"
     ? session.managerState.activity : undefined;
-  const recovery = session.phase !== "archived" && !archiveFrozen
+  const recovery = !conversationFrozen
     && session.managerState.kind === "known" && session.managerState.activity.kind === "blocked"
     ? session.managerState.activity.actions.find(action => action === "resume" || action === "relaunch") : undefined;
 
+  const plainRecovery = project?.directoryKind === "plain" && manager && !frozen
+    && session.managerState.kind === "known" && session.managerState.activity.kind === "blocked"
+    && session.managerState.activity.reason === "error"
+    && session.managerState.activity.message.includes("Cross-Machine execution requires a Git repository");
   const status = managerStatus(session, worktree);
   const [editor] = useState(createMessageEditor);
   const draftId = useStore(editor, state => state.draft?.entryId);
@@ -627,7 +686,7 @@ function SessionDetail({
     setDraftQuote(session.id, quote);
     stage.current?.querySelector<HTMLTextAreaElement>("[data-manager-input]")?.focus();
   }, [session.id, stage]);
-  const canWrite = connected && !frozen && status.canSend && !rewinding;
+  const canWrite = connected && !conversationFrozen && status.canSend && !rewinding;
   const canEditDraft = canWrite && !unsent?.sending;
   const onQuote = chatVisible && canEditDraft ? replyToEntry : undefined;
   const onMention = canEditDraft
@@ -644,15 +703,15 @@ function SessionDetail({
     : undefined;
 
   async function handleOpenFileLink(link: ParsedFileLink) {
-    if (!fileLinkGuard.active || fileLinkGuard.sessionId !== session.id) return;
+    if (!sessionGuard.active || sessionGuard.sessionId !== session.id) return;
     const targetSessionId = session.id;
-    const seq = ++fileLinkGuard.seq;
+    const seq = ++sessionGuard.fileLinkSeq;
     try {
       const resolved = await client.call("explorer.resolvePath", {
         sessionId: targetSessionId,
         target: link.target,
       });
-      if (!fileLinkGuard.active || fileLinkGuard.sessionId !== targetSessionId || seq !== fileLinkGuard.seq) return;
+      if (!sessionGuard.active || sessionGuard.sessionId !== targetSessionId || seq !== sessionGuard.fileLinkSeq) return;
       if (resolved.status === "file" || resolved.status === "directory" || resolved.status === "archiveFile") {
         let target: ExplorerNavigationTarget;
         if (resolved.status === "file") {
@@ -686,7 +745,7 @@ function SessionDetail({
         () => { void handleOpenFileLink(link); },
       );
     } catch (err) {
-      if (!fileLinkGuard.active || fileLinkGuard.sessionId !== targetSessionId || seq !== fileLinkGuard.seq) return;
+      if (!sessionGuard.active || sessionGuard.sessionId !== targetSessionId || seq !== sessionGuard.fileLinkSeq) return;
       onNotify(err instanceof Error ? err.message : "Could not open path.", "error", undefined, {
         copyPath: link.target,
       });
@@ -695,7 +754,8 @@ function SessionDetail({
 
   function syncScroll(view: HTMLElement, top?: number) {
     if (top !== undefined) view.scrollTop = top;
-    lastScroll.current = { top: view.scrollTop, height: view.scrollHeight, viewport: view.clientHeight };
+    lastScroll.current = { top: view.scrollTop, height: view.scrollHeight, viewport: view.clientHeight,
+      contentHeight: view.firstElementChild?.getBoundingClientRect().height ?? 0 };
   }
 
   function markScrollInput(event: { target: EventTarget }) {
@@ -713,13 +773,28 @@ function SessionDetail({
 
   useLayoutEffect(() => {
     const view = scroll.current;
+    const anchors = beforePrepend.current;
+    beforePrepend.current = null;
     if (!view || !chatVisible) {
       scrollInputUntil.current = 0;
       setLeftAt(null);
       return;
     }
-    if (editingId || userScrollPending(view) || findingConversation(view)) return;
-    syncScroll(view, atEnd.current ? view.scrollHeight : lastScroll.current.top);
+    if (editingId || findingConversation(view)) return;
+    const pending = userScrollPending(view);
+    if (anchors && (!atEnd.current || pending)) {
+      const content = view.firstElementChild as HTMLElement;
+      const remaining = anchors.filter(anchor => content.contains(anchor.element));
+      const anchor = remaining.find(anchor => anchor.element.hasAttribute("data-entry-id")) ?? remaining[0];
+      const padding = parseFloat(content.style.paddingTop) || 0;
+      const delta = anchor
+        ? anchor.element.getBoundingClientRect().top - view.getBoundingClientRect().top - anchor.top - padding
+        : content.getBoundingClientRect().height - padding - lastScroll.current.contentHeight;
+      content.style.paddingTop = (Math.ceil(delta) - delta) + "px";
+      syncScroll(view, view.scrollTop + (anchor ? Math.ceil(delta) : view.scrollHeight - lastScroll.current.height));
+    } else if (!pending) {
+      syncScroll(view, atEnd.current ? view.scrollHeight : lastScroll.current.top);
+    }
     if (!atEnd.current) setLeftAt(previous => previous ?? { message: lastMessage });
   }, [entries, replying, chatVisible, recovery, lastMessage, editingId]);
 
@@ -727,13 +802,18 @@ function SessionDetail({
     const view = scroll.current;
     const content = view?.firstElementChild;
     if (!view || !content || !chatVisible || !window.ResizeObserver) return;
+    let topEdge = Math.round(view.getBoundingClientRect().top);
     const observer = new window.ResizeObserver(() => {
+      const nextEdge = Math.round(view.getBoundingClientRect().top);
+      const shift = nextEdge - topEdge;
+      topEdge = nextEdge;
       if (editingId || userScrollPending(view) || findingConversation(view)) return;
-      if (!atEnd.current && view.scrollHeight - view.clientHeight - view.scrollTop <= 64) {
+      const targetTop = Math.max(0, view.scrollTop + shift);
+      if (!atEnd.current && view.scrollHeight - view.clientHeight - targetTop <= 64) {
         atEnd.current = true;
         setLeftAt(null);
       }
-      syncScroll(view, atEnd.current ? view.scrollHeight : undefined);
+      syncScroll(view, atEnd.current ? view.scrollHeight : shift ? targetTop : undefined);
     });
     observer.observe(view);
     observer.observe(content);
@@ -764,7 +844,7 @@ function SessionDetail({
   const activeManagerProfileId = session.currentProfileId ?? manager?.config.cliOrder[0] ?? "";
   const localSuggestions = useMemo(() => localConversationSuggestions(snapshot, session, activeManagerProfileId, controlMachineId),
     [snapshot, session, activeManagerProfileId, controlMachineId]);
-  const modelOptions = buildModelOptions(snapshot, controlMachineId, project?.config.primaryMachineId);
+  const modelOptions = buildModelOptions(snapshot, controlMachineId, project?.config.primaryMachineId, project?.directoryKind);
 
   async function handleChangeDraftTeam(teamId: string) {
     if (draftTeamBusy) return;
@@ -798,18 +878,25 @@ function SessionDetail({
     }
   }
 
-  async function handleSwitchManagerModel(targetProfileId: string) {
+  async function handleSwitchManagerModel(targetProfileId: string, updateDefault = false, signal?: AbortSignal) {
     if (!manager || switchingModel || status.starting) return;
     setSwitchingModel(true);
     setSwitchError("");
     try {
-      await client.call("cliProfile.switch", { target: { kind: "manager", sessionId: session.id }, profileId: targetProfileId });
       const chosen = modelOptions.find(o => o.id === targetProfileId);
-      onNotify(chosen ? `Manager switched to ${formatModelOptionText(chosen)}` : "Updated Manager model", "success");
+      if (!chosen || chosen.lockReason) throw Error(chosen?.lockReason ?? "This CLI Profile is no longer available.");
+      if (updateDefault) {
+        const allowed = new Set(modelOptions.filter(option => !option.lockReason).map(option => option.id));
+        const cliOrder = buildCliOrder(targetProfileId, manager.config.cliOrder, allowed);
+        await client.call("manager.update", { id: manager.id, config: { ...manager.config, cliOrder } });
+        if (signal?.aborted) return;
+      }
+      await client.call("cliProfile.switch", { target: { kind: "manager", sessionId: session.id }, profileId: targetProfileId });
+      if (sessionGuard.active) onNotify(`Manager switched to ${formatModelOptionText(chosen)}`, "success");
     } catch (err) {
-      setSwitchError(err instanceof Error ? err.message : String(err));
+      if (sessionGuard.active) setSwitchError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSwitchingModel(false);
+      if (sessionGuard.active) setSwitchingModel(false);
     }
   }
 
@@ -856,6 +943,7 @@ function SessionDetail({
     ?? modelOptions.find(option => option.id === activeManagerProfileId)?.machineId ?? project?.config.primaryMachineId;
   if (!connected && splitTarget?.kind !== "browser") return null;
   const header = <header className="topbar session-topbar">
+    {chatVisible && history && <HistoryRail progress={history} />}
     <div className="topbar-left">
       {sidebarToggle}
       <div className="topbar-crumb">
@@ -889,9 +977,9 @@ function SessionDetail({
             next?.focus();
           }}>{view === "board" ? "Board" : "Chat"}</button>)}
       </div>}
-      {managerMachineId && <ProfileSwitcher client={client} owner="Manager" target={{ kind: "manager", sessionId: session.id }}
+      {managerMachineId && <ProfileSwitcher project={project} client={client} owner="Manager" target={{ kind: "manager", sessionId: session.id }}
         machineId={managerMachineId} fallbackMachineId={project?.config.primaryMachineId} machines={snapshot.machines}
-        profiles={snapshot.cliProfiles} current={activeManagerProfileId} manual={!!session.manualProfileId} disabled={frozen || status.starting} />}
+        profiles={snapshot.cliProfiles} current={activeManagerProfileId} manual={!!session.manualProfileId} disabled={frozen || status.starting || switchingModel} />}
       {!showClosureStrip && (archived ? <span className="badge">{phaseLabels.archived}</span>
         : progress?.status === "blocked" ? <span className="badge badge-amber">Archive paused</span>
         : progress?.status === "running" ? <span className="badge badge-blue">{session.phase === "abandoning" ? "Abandoning" : "Archiving"}</span>
@@ -973,8 +1061,10 @@ function SessionDetail({
           </div>}
           {archive && <ArchiveSummaryBar session={session} record={archive} archiveSplitOpen={archiveSplitOpen} onToggle={toggleArchive} />}
 
+          {chatVisible && history && <HistoryStatus progress={history} archived={archived} retry={() => client.retryHistory(session.id)} />}
           {!terminal && <FindSlot area="conversation" />}
           <section className={terminal ? "conversation-scroll showing-terminal" : "conversation-scroll"} aria-label="Manager conversation" ref={scroll}
+            aria-busy={chatVisible && loadingHistory}
             onScroll={event => onConversationScroll(event.currentTarget)}
             onWheel={event => { if (!event.ctrlKey && event.deltaY !== 0) markScrollInput(event); }}
             onTouchMove={markScrollInput}
@@ -996,10 +1086,11 @@ function SessionDetail({
               terminals={managerTerminals}
               notice={fallbackReason}
               close={fallbackReason === undefined ? () => setTerminalOpened(false) : undefined}
-            /> : <div className="chat-inner">
-              {draft && !replying && arrived.length === 0 && <p className="conversation-empty">Tell Manager what you want to work on.</p>}
+            /> : <ChatHistory entries={arrived} scroll={scroll} beforePrepend={beforePrepend}>
+              {loadingHistory && !history.pages && <HistorySkeleton />}
+              {history?.status === "synced" && draft && !replying && arrived.length === 0 && <p className="conversation-empty">Tell Manager what you want to work on.</p>}
               {items.map(item => {
-                if ("steps" in item) return <FlowSteps key={item.key} steps={item.steps} />;
+                if ("steps" in item) return <FlowSteps key={item.key} steps={item.steps} durationMs={item.durationMs} />;
                 const { content } = item.entry;
                 if (content.kind === "skillsUnavailable")
                   return <SkillsUnavailable key={item.key} content={content} roles={worktree?.frozenTeam.roles ?? []} packs={snapshot.skillPacks} />;
@@ -1063,18 +1154,22 @@ function SessionDetail({
                 />;
               })}
               {project && !archived && <SessionCollectorApprovals client={client} projectId={project.id} sessionId={session.id} />}
-              {recovery && !(authBlock && !session.managerTerminal) && <div className="manager-relaunch">
+              {plainRecovery && project ? <ManagerRecovery key={project.config.primaryMachineId + (session.currentProfileId ?? "")}
+                machineName={machineLabel(snapshot.machines, controlMachineId, project.config.primaryMachineId)}
+                options={modelOptions} current={activeManagerProfileId} onOpenModels={onOpenModels}
+                busy={switchingModel} onRecover={handleSwitchManagerModel} />
+                : recovery && !(authBlock && !session.managerTerminal) && <div className="manager-relaunch">
                 <button type="button" className="btn btn-primary btn-sm"
                   onClick={() => void run(() => client.call(recovery === "resume" ? "session.resume" : "session.relaunch", { id: session.id }))}>
                   {recovery === "resume" ? "Resume conversation" : "Relaunch Manager"}
                 </button>
               </div>}
-              {replying && !archived && <ReplyProgress key={session.replyStartedAt ?? session.id} terminal={session.managerTerminal?.hcTerminalId}
+              {replying && !answered && !archived && <ReplyProgress key={session.replyStartedAt ?? session.id} terminal={session.managerTerminal?.hcTerminalId}
                 sessionId={session.id} read={readManagerTerminal} steps={steps} compacting={compacting}
                 replyStartedAt={session.replyStartedAt ?? observedReplyStart} />}
-            </div>}
+            </ChatHistory>}
           </section>
-          <SelectionQuote scroll={scroll} onQuote={overlayCount === 0 ? onQuote : undefined} />
+          <SelectionQuote scroll={scroll} syncedScroll={lastScroll} onQuote={overlayCount === 0 ? onQuote : undefined} />
         </fieldset>
 
         {chatVisible && leftAt && <div className="jump-dock">
@@ -1101,10 +1196,12 @@ function SessionDetail({
           quotaLimit={session.quotaLimit}
           onOpenManagerTerminal={session.managerTerminal ? () => setTerminalOpened(true) : undefined}
           onInterrupt={() => client.call("conversation.interrupt", { sessionId: session.id })}
-          status={status}
-          frozen={archiveFrozen || rewinding}
-          placeholder={archiveFrozen ? progress?.status === "blocked"
-            ? "Archive paused — resolve the blocker above, then click Retry archive." : "Archiving in progress..." : undefined}
+          status={plainRecovery ? { ...status, detail: undefined } : status}
+          frozen={conversationFrozen || rewinding}
+          disableModelSwitch={frozen}
+          placeholder={progress?.status === "blocked" && !status.canSend
+            ? "Archive paused — resolve the blocker above, then click Retry archive."
+            : conversationFrozen ? "Archiving in progress..." : undefined}
           managerModelId={activeManagerProfileId}
           localSuggestions={localSuggestions}
           modelOptions={modelOptions}
@@ -1181,7 +1278,6 @@ type WorkspaceSelection =
 export function SessionWorkspace({
   client,
   snapshot,
-  conversations,
   unsentMessages,
   readTerminal,
   readManagerTerminal,
@@ -1189,6 +1285,7 @@ export function SessionWorkspace({
   projectTerminals,
   managerTerminals,
   initialSessionId,
+  savedSessionId,
   storage = typeof window === "undefined" ? undefined : window.localStorage,
   windowStorage = storage,
   windowChrome,
@@ -1201,7 +1298,6 @@ export function SessionWorkspace({
 }: {
   client: ControlClient;
   snapshot: Snapshot;
-  conversations: Record<string, ConversationEntry[]>;
   unsentMessages: Record<string, UnsentMessage>;
   readTerminal: ReadTerminal;
   readManagerTerminal: ReadManagerTerminal;
@@ -1209,6 +1305,7 @@ export function SessionWorkspace({
   projectTerminals?: Terminals;
   managerTerminals?: Terminals;
   initialSessionId?: string | null;
+  savedSessionId?: string | null;
   storage?: WorkspaceStorage;
   windowStorage?: WorkspaceStorage;
   windowChrome?: WindowChrome;
@@ -1253,7 +1350,7 @@ export function SessionWorkspace({
   settingsOpenRef.current = settings !== null;
   const recentByProject = useRef<ReturnType<typeof loadRecentSessions>>(null);
   const getRecent = useCallback(() => recentByProject.current ??= loadRecentSessions(storage), [storage]);
-  const [selected, setSelected] = useState<WorkspaceSelection>({ kind: "initial", id: initialSessionId ?? null });
+  const [selected, setSelected] = useState<WorkspaceSelection>({ kind: "initial", id: initialSessionId ?? savedSessionId ?? null });
   const homeProject = selected.kind === "project" ? snapshot.projects.find(project => project.id === selected.id && !project.closed) : undefined;
   const mode = settings ? "settings" : homeProject ? "project" : "session";
   const [viewBySession, setViewBySession] = useState<Record<string, SessionView>>({});
@@ -1347,14 +1444,14 @@ export function SessionWorkspace({
   let candidate = selected.kind === "project" || selected.kind === "empty"
     ? undefined
     : snapshot.sessions.find(item => item.id === selected.id);
+  if (selected.kind === "initial" && !initialSessionId && candidate?.phase === "archived") candidate = undefined;
   const missingInitialId = selected.kind === "initial" && !candidate ? selected.id : null;
   const rememberedProject = missingInitialId
     ? snapshot.projects.find(project => !project.closed && getRecent()[project.id]?.includes(missingInitialId))
     : undefined;
   const useInitialDefault = selected.kind === "initial" && !candidate && !rememberedProject;
   if (useInitialDefault) {
-    candidate = snapshot.sessions.find(item => item.phase !== "archived" && !closedManagers.has(item.managerId))
-      ?? snapshot.sessions.find(item => !closedManagers.has(item.managerId));
+    candidate = snapshot.sessions.find(item => item.phase !== "archived" && !closedManagers.has(item.managerId));
   }
   const owner = snapshot.managers.find(item => item.id === candidate?.managerId);
   const activeProject = snapshot.projects.find(item => item.id === owner?.projectId);
@@ -1391,6 +1488,8 @@ export function SessionWorkspace({
     : rawActiveView;
 
   const activeSessionId = activeSession?.id;
+  const initialTarget = !connected && selected.kind === "initial" ? selected.id ?? undefined : undefined;
+  const historyTarget = mode === "session" ? activeSessionId ?? initialTarget : undefined;
   const rememberBrowserTab = useCallback((tabId: string, url: string) => {
     if (!activeSessionId || selectedSplit?.kind !== "browser") return;
     setLastBrowserSplitBySession(previous => previous[activeSessionId]?.tabId === tabId && previous[activeSessionId].url === url
@@ -1403,20 +1502,20 @@ export function SessionWorkspace({
     setViewBySession({ ...viewBySession, [activeSessionId]: activeView });
   }
   useEffect(() => {
-    if (!connected || !openProjectId || !activeSessionId) return;
+    client.prioritizeHistory(historyTarget);
+    if (!connected || !openProjectId || !activeSessionId || activeSessionPhase === "archived") return;
     try {
       const key = "troupe.selectedSession";
       if (storage && storage.getItem(key) !== activeSessionId) storage.setItem(key, activeSessionId);
     } catch {
     }
-    if (activeSessionPhase === "archived") return;
     const recent = getRecent();
     const next = rememberSession(recent, openProjectId, activeSessionId);
     if (next !== recent) {
       recentByProject.current = next;
       saveRecentSessions(storage, next);
     }
-  }, [connected, openProjectId, activeSessionId, activeSessionPhase, getRecent, storage]);
+  }, [client, connected, historyTarget, snapshotVersion, openProjectId, activeSessionId, activeSessionPhase, getRecent, storage]);
   const newTaskManager = homeProject ? availableManagers.find(manager => manager.projectId === homeProject.id)
     : availableManagers.find(manager => manager.id === owner?.id) ?? availableManagers[0];
   const activeArchive = snapshot.archives.find(item => item.sessionId === activeSessionId);
@@ -1617,6 +1716,7 @@ export function SessionWorkspace({
     const targetHasTeam = targetSession ? sessionRolesAndPanes(snapshot, targetSession).hasTeam : true;
     const closed = targetSession && closedManagers.has(targetSession.managerId);
     if (closed && (targetSession.phase !== "archived" || (source !== "sidebar" && !sameSession))) return;
+    client.prioritizeHistory(target.id);
     const projectId = snapshot.managers.find(manager => manager.id === targetSession?.managerId)?.projectId ?? target.projectId;
     setSelected(closed ? { kind: "closedArchive", id: target.id }
       : { kind: "session", id: target.id, projectId: projectId && openProjects.has(projectId) ? projectId : undefined });
@@ -1887,7 +1987,6 @@ export function SessionWorkspace({
             readTerminal={readTerminal}
             readManagerTerminal={readManagerTerminal}
             storage={storage}
-            entries={conversations[activeSession.id]}
             unsent={unsentMessages[activeSession.id]}
             pendingRewinds={pendingRewinds}
             terminals={terminals}

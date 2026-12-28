@@ -56,7 +56,9 @@ mod projects;
 mod review;
 #[path = "takeover.rs"]
 mod takeover;
-pub(super) use projects::{ensure_board_directory, probe_project_change};
+pub(super) use projects::{
+    check_profile_edit, check_profile_order, ensure_board_directory, probe_project_change,
+};
 #[path = "repository_sync.rs"]
 pub(super) mod repository_sync;
 #[path = "task_checkouts.rs"]
@@ -456,6 +458,7 @@ async fn create(state: &Shared, input: NewSession) -> Result<Value, Fault> {
             context_usage: None,
             quota_limit: None,
             reply_started_at: None,
+            last_activity_at: Some(crate::board::timestamp(&tx)?),
             manager_state: PaneState::Unknown {
                 reason: UnknownReason::Startup,
                 last_lines: Vec::new(),
@@ -2045,37 +2048,98 @@ fn save_session(state: &Shared, session: &mut Session, update: ManagerUpdate) ->
     tx.commit()?;
     publish(&s)
 }
+
+async fn fetch_draft_archive(
+    peer: &mut Peer,
+    on: &str,
+    dir: &str,
+    file: &mut std::fs::File,
+) -> Result<()> {
+    use std::io::Write;
+
+    const MAX_DRAFT_TAR_BYTES: u64 = 128 * 1024 * 1024;
+    let on = Some(on);
+    let temp = exec(peer, on, json!(["mktemp", "-d"])).await?;
+    let temp = temp.trim_end();
+    ensure!(
+        Path::new(temp).is_absolute() && Path::new(temp).file_name().is_some(),
+        "Invalid remote archive directory"
+    );
+    let tar = format!("{temp}/draft.tar");
+    let transfer = async {
+        let size = exec(peer, on, json!(["trp", "archive-draft", dir, tar]))
+            .await?
+            .trim()
+            .parse::<u64>()
+            .context("Invalid draft archive size")?;
+        ensure!(
+            (1024..=MAX_DRAFT_TAR_BYTES).contains(&size) && size.is_multiple_of(512),
+            "Invalid draft archive size"
+        );
+        let mut offset = 0;
+        while offset < size {
+            let result = peer
+                .call(
+                    "machine.exec",
+                    json!({
+                        "on": on,
+                        "argv": ["trp", "transcript", "read", tar, "--from", offset.to_string(),
+                            "--max", archive::COPY_CHUNK.to_string()]
+                    }),
+                )
+                .await?;
+            let chunk = artifacts::exec_output_bytes(&result)?;
+            ensure!(
+                chunk.len() as u64 == (size - offset).min(archive::COPY_CHUNK as u64),
+                "Incomplete draft archive"
+            );
+            file.write_all(&chunk)?;
+            offset += chunk.len() as u64;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = async {
+        let remove = json!(["rm", "-rf", "--", temp]);
+        if exec(peer, on, remove.clone()).await.is_err() {
+            let mut fresh = Peer::bounded(Duration::from_secs(5)).await?;
+            exec(&mut fresh, on, remove).await?;
+        }
+        Ok(())
+    }
+    .await;
+    transfer.and(cleanup)
+}
+
 async fn archive_draft(
     peer: &mut Peer,
     on: Option<&str>,
     dir: &str,
     destination: &Path,
 ) -> Result<()> {
-    use std::io::Write;
-    let parent = destination.parent().context("archive directory")?;
-    crate::private_dir(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    let temp = exec(peer, on, json!(["mktemp", "-d"]))
-        .await?
-        .trim_end()
+    let parent = destination
+        .parent()
+        .context("archive directory")?
         .to_owned();
-    let tar = format!("{temp}/draft.tar");
-    let result=async {
-        exec(peer,on,json!(["tar","--exclude=./attachments","-C",dir,"-cf",tar,"."])).await?;
-        for index in 0u64.. {
-            let output=peer.call("machine.exec",json!({"on":on,"argv":["dd",format!("if={tar}"),"bs=65536",format!("skip={index}"),"count=1"]})).await?;
-            ensure!(output["code"]==0 && output["truncated"]==false,"Cannot read draft archive");
-            let chunk=STANDARD.decode(output["stdout"].as_str().context("missing archive chunk")?)?;
-            file.write_all(&chunk)?;
-            if chunk.len()<65536{break}
+    crate::private_dir(&parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(&parent)?;
+    let source = if let Some(on) = on {
+        fetch_draft_archive(peer, on, dir, file.as_file_mut()).await?;
+        None
+    } else {
+        Some(Path::new(dir).to_owned())
+    };
+    let destination = destination.to_owned();
+    tokio::task::spawn_blocking(move || {
+        if let Some(source) = source {
+            crate::archive::draft(&source, &mut file)?;
         }
         file.as_file().sync_all()?;
         file.persist(destination)?;
         std::fs::File::open(parent)?.sync_all()?;
-        Ok::<_,anyhow::Error>(())
-    }.await;
-    exec(peer, on, json!(["rm", "-rf", "--", temp])).await?;
-    result
+        Ok(())
+    })
+    .await?
 }
 
 async fn delete_archived_session(
@@ -2132,7 +2196,7 @@ async fn finish_draft(state: &Shared, mut session: Session, archive: bool) -> Re
     if matches!(session.phase, SessionPhase::Draft)
         && let Some((core, dir)) = location
     {
-        let mut peer = Peer::bounded(Duration::from_secs(5)).await?;
+        let mut peer = Peer::bounded(Duration::from_secs(60)).await?;
         let on = route(&mut peer, &core).await?;
         let inventory = peer
             .call(
@@ -2761,6 +2825,7 @@ fn test_session(id: &SessionId, worktree_id: &WorktreeId) -> Session {
         context_usage: None,
         quota_limit: None,
         reply_started_at: None,
+        last_activity_at: None,
         manager_state: PaneState::Known {
             activity: Activity::Idle,
         },

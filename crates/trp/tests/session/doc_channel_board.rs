@@ -1,6 +1,9 @@
 use super::*;
 use std::process::{Output, Stdio};
 
+#[path = "repo_config_export.rs"]
+mod repo_config_export;
+
 const WIDGET: &str = "-quality";
 
 struct ManagerCli<'a> {

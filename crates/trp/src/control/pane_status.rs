@@ -193,8 +193,15 @@ fn known_activity(state: &Value) -> Option<&Value> {
         .filter(|value| !value.is_null())
 }
 
-fn auth_blocked(state: &Value) -> bool {
+pub(super) fn auth_blocked(state: &Value) -> bool {
     known_activity(state).is_some_and(|a| a["kind"] == "blocked" && a["reason"] == "auth")
+}
+
+pub(super) fn initial_auth(record: &Value) -> bool {
+    record["state"] == "live"
+        && record["turn"] == 0
+        && record["status"]["state"] == "blocked"
+        && record["status"]["kind"] == "auth"
 }
 
 pub(super) fn board_block_edge(
@@ -1034,18 +1041,21 @@ pub(super) async fn source_activity(id: &PaneId, terminal: &Terminal) -> Result<
         .context("The source terminal has no activity status")
 }
 
-fn observed(record: &Value) -> Option<Activity> {
+pub(super) fn blocking_status(record: &Value) -> Option<&Value> {
     let root = &record["status"];
     if root["state"] == "blocked" || root["state"] == "error" {
-        return Some(blocked(root));
+        return Some(root);
     }
-    if let Some(child) = record["records"]
+    record["records"]
         .as_object()
         .and_then(|rows| rows.values().find(|row| row["state"] == "blocked"))
-    {
-        return Some(blocked(child));
+}
+
+fn observed(record: &Value) -> Option<Activity> {
+    if let Some(status) = blocking_status(record) {
+        return Some(blocked(status));
     }
-    match root["state"].as_str()? {
+    match record["status"]["state"].as_str()? {
         "working" => Some(Activity::Working),
         "idle" => Some(Activity::Idle),
         _ => None,
@@ -1067,7 +1077,7 @@ fn stalled_limit() -> Duration {
         .unwrap_or(STALLED)
 }
 
-fn startup_auth_grace() -> Duration {
+pub(super) fn startup_auth_grace() -> Duration {
     std::env::var("TROUPE_STARTUP_AUTH_GRACE_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
@@ -1172,6 +1182,7 @@ pub(super) fn recover(state: &Shared) -> Result<()> {
 enum StartupAuth {
     Initial,
     Pending(Instant),
+    Confirmed,
     Settled,
 }
 
@@ -1660,6 +1671,7 @@ impl Watch {
                             fresh=true;
                         }
                         (Some("event"),Some("turn"))=>{
+                            record["turn"]=p["data"]["turn"].clone();
                             turn=p["data"]["turn"].as_u64();
                             fresh=true;
                         }
@@ -1704,12 +1716,19 @@ impl Watch {
             .trim_end_matches('\n')
             .to_owned())
     }
-    fn is_agy(&self, state: &State, record: &Value, current: &Value) -> Result<bool> {
-        if record["app"] == "antigravity" || record["status"]["app"] == "antigravity" {
+}
+
+pub(super) fn agy_app(record: &Value) -> bool {
+    record["app"] == "antigravity" || record["status"]["app"] == "antigravity"
+}
+
+impl Owner {
+    pub(super) fn is_agy(&self, state: &State, record: &Value, current: &Value) -> Result<bool> {
+        if agy_app(record) {
             return Ok(true);
         }
         let db = &state.store.db;
-        match &self.owner {
+        match self {
             Owner::Role(id) => {
                 let pane: Pane = serde_json::from_value(current.clone())?;
                 if let Some(cli) = hot_switch::pane_cli(db, &id.0, &pane) {
@@ -1729,13 +1748,23 @@ impl Watch {
                 }
             }
         }
-        Ok(current["currentCliSession"]["cli"] == "agy"
-            || current["currentProfileId"]
-                .as_str()
-                .and_then(|id| state.accepted.profile(id).ok())
-                .is_some_and(|profile| profile.config.cli == Cli::Agy))
+        if let Some(cli) = current["currentCliSession"]["cli"].as_str() {
+            return Ok(cli == "agy");
+        }
+        if let Some(profile) = current["currentProfileId"]
+            .as_str()
+            .and_then(|id| state.accepted.profile(id).ok())
+        {
+            return Ok(profile.config.cli == Cli::Agy);
+        }
+        Ok(current["cliSessions"]
+            .as_array()
+            .and_then(|sessions| sessions.last())
+            .is_some_and(|cli| cli["cli"] == "agy"))
     }
+}
 
+impl Watch {
     fn defer_startup_auth(
         &mut self,
         state: &Shared,
@@ -1761,10 +1790,13 @@ impl Watch {
             self.startup_auth.cancel_pending();
             return Ok(true);
         }
-        if matches!(self.startup_auth, StartupAuth::Settled)
+        if matches!(
+            self.startup_auth,
+            StartupAuth::Settled | StartupAuth::Confirmed
+        ) || (matches!(self.owner, Owner::Manager(_)) && !initial_auth(record))
             || auth_blocked(prior)
             || (matches!(self.startup_auth, StartupAuth::Initial)
-                && !self.is_agy(&state.borrow(), record, current)?)
+                && !self.owner.is_agy(&state.borrow(), record, current)?)
         {
             self.startup_auth = StartupAuth::Settled;
             return Ok(false);
@@ -1777,7 +1809,7 @@ impl Watch {
             self.startup_auth = StartupAuth::Pending(now + startup_auth_grace());
         }
         if self.startup_auth.due_at(now) {
-            self.startup_auth = StartupAuth::Settled;
+            self.startup_auth = StartupAuth::Confirmed;
             return Ok(false);
         }
         Ok(true)
@@ -1835,6 +1867,9 @@ impl Watch {
             return Ok(());
         }
         self.known(state, next)?;
+        if matches!(self.startup_auth, StartupAuth::Confirmed) {
+            self.startup_auth = StartupAuth::Settled;
+        }
         Ok(())
     }
     async fn check_quota(&mut self, record: &Value) {
@@ -2176,6 +2211,12 @@ impl Watch {
             }
         }
         if resource == "session" {
+            if matches!(self.startup_auth, StartupAuth::Confirmed)
+                && next["kind"] == "known"
+                && auth_blocked(&next)
+            {
+                queue::expect_startup_auth(&tx, id)?;
+            }
             if activity["quotaExhausted"].is_object() {
                 let notice = observed_quota_notice(
                     activity["message"]
@@ -2733,7 +2774,7 @@ mod tests {
     }
 
     fn auth_record() -> Value {
-        json!({"reported":true,"status":{"state":"blocked","kind":"auth","msg":"Sign in required"}})
+        json!({"state":"live","turn":0,"reported":true,"status":{"state":"blocked","kind":"auth","msg":"Sign in required"}})
     }
 
     fn emit(watch: &mut Watch, state: &Shared, record: &Value) -> Result<Value> {
@@ -2880,6 +2921,35 @@ mod tests {
         let before = state.borrow().store.latest()?;
         watch.signal(&state, &auth_record(), &current)?;
         assert_eq!(state.borrow().store.latest()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn manager_startup_auth_prefers_the_current_profile_over_older_cli_sessions() -> Result<()> {
+        for has_profile in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let state = crate::control::test_state(dir.path())?;
+            let mut watch = startup_watch(&state, Cli::Codex, true)?;
+            let mut current = watch.current(&state)?.unwrap();
+            if !has_profile {
+                current["currentProfileId"] = Value::Null;
+            }
+            current["cliSessions"] = json!([{"cli":"agy","sessionId":"old"}]);
+            watch.signal(&state, &auth_record(), &current)?;
+            let next = watch.current(&state)?.unwrap();
+            let activity = &next["managerState"]["activity"];
+            if has_profile {
+                assert_eq!(
+                    activity["reason"], "auth",
+                    "Prefer the current Codex profile"
+                );
+            } else {
+                assert_eq!(
+                    activity["kind"], "idle",
+                    "Fall back to the last agy session only without a profile"
+                );
+            }
+        }
         Ok(())
     }
 

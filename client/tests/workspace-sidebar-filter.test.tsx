@@ -262,7 +262,7 @@ test("sidebar text matches Projects or their Tasks without expanding a Team or c
   assert.deepEqual(names(sidebar, ".tree-project-name"), ["Troupe"]);
 });
 
-test("Waiting includes blocked and idle tasks, updates dot state, allows zero, and clears both filters", async t => {
+test("Wait stays selected as blocked tasks become idle, dims at zero and clears both filters", async t => {
   const scenario = sessionScenario();
   const session = scenario.update({ name: "Review interface", managerState: { kind: "known",
     activity: { kind: "blocked", reason: "question", message: "Approve changes?", actions: ["openTerminal"] } } });
@@ -273,7 +273,9 @@ test("Waiting includes blocked and idle tasks, updates dot state, allows zero, a
   const sidebar = view.querySelector("aside.sidebar")!;
   await press(sidebar, "Wait 2");
   assert.equal(button(sidebar, "Wait 2").getAttribute("aria-pressed"), "true");
-  assert.ok(button(sidebar, "Wait 2").querySelector(".wait-alert-dot"));
+  assert.equal(button(sidebar, "Wait 2").title, "Wait: 2");
+  assert.equal(button(sidebar, "Wait 2").querySelector("strong.progress-wait")?.childElementCount, 0);
+  assert.equal(sidebar.querySelector(".pending-pill")?.textContent, "1 waiting");
   assert.deepEqual(names(sidebar, ".tree-task-name"), ["Review interface", "Inspect focus"]);
   await filterText(sidebar, "focus");
   assert.deepEqual(names(sidebar, ".tree-task-name"), ["Inspect focus"]);
@@ -289,7 +291,9 @@ test("Waiting includes blocked and idle tasks, updates dot state, allows zero, a
     });
   });
   assert.equal(button(sidebar, "Wait 2").getAttribute("aria-pressed"), "true");
-  assert.equal(button(sidebar, "Wait 2").querySelector(".wait-alert-dot"), null);
+  assert.equal(button(sidebar, "Wait 2").title, "Wait: 2");
+  assert.ok(button(sidebar, "Wait 2").querySelector("strong.progress-wait"));
+  assert.equal(sidebar.querySelectorAll(".rail-blocked, .pending-pill, .task-reason-chip, .row-blocked-tint").length, 0);
   await act(async () => {
     scenario.update({ conversationState: { kind: "replying" } });
     scenario.control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "session",
@@ -297,6 +301,8 @@ test("Waiting includes blocked and idle tasks, updates dot state, allows zero, a
     await scenario.control.until(() => client.store.getState().snapshot.sessions.every(item => item.conversationState.kind === "replying"));
   });
   assert.equal(button(sidebar, "Wait 0").getAttribute("aria-pressed"), "true");
+  assert.ok(button(sidebar, "Wait 0").querySelector("strong.progress-zero"));
+  assert.ok(button(sidebar, "Run 2").querySelector("strong.progress-working"));
   assert.equal(sidebar.querySelector(".tree-filter-empty [role='status']")?.textContent, "No waiting tasks.");
   await press(sidebar, "Wait 0");
   assert.equal(button(sidebar, "All 2").getAttribute("aria-pressed"), "true");

@@ -3559,7 +3559,10 @@ fn conversation_send_delivers_user_text_to_the_remote_manager_and_records_it() -
         "conversation.read",
         json!({"sessionId":id,"limit":20}),
     );
-    assert_eq!(page, json!({"entries":[event["entry"]],"nextCursor":null}));
+    assert_eq!(
+        page,
+        json!({"entries":[event["entry"]],"nextCursor":null,"totalEntries":1})
+    );
     Ok(())
 }
 
@@ -8351,6 +8354,8 @@ mod dispatch;
 mod on_demand;
 #[path = "session/repo_config.rs"]
 mod repo_config;
+#[path = "session/repo_config_status.rs"]
+mod repo_config_status;
 #[path = "session/review_ledger.rs"]
 mod review_ledger;
 
@@ -8746,5 +8751,227 @@ fn private_team_migration_preserves_references_when_the_project_file_is_missing(
         json!({"projectId":manager["projectId"]}),
     );
     assert_eq!(board["teams"], json!([team]));
+    Ok(())
+}
+
+#[test]
+fn codex_rollout_startup_precedes_the_first_write_but_permission_and_stop_wait() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let owner = "11111111-1111-4111-8111-111111111111";
+    let path = core.root().join(format!("rollout-{owner}.jsonl"));
+    fs::write(&path, "")?;
+    let fields = json!({"session_id":owner,"transcript_path":path});
+    let child = "22222222-2222-4222-8222-222222222222";
+    let child_path = core.root().join(format!("rollout-{child}.jsonl"));
+    let other = json!({"session_id":child,"transcript_path":child_path});
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "codex",
+        json!([
+            {"state":"idle"},{"hook":"SessionStart","fields":fields},
+            {"state":"working"},{"hook":"UserPromptSubmit","fields":fields},
+            {"hook":"SessionStart","fields":other},{"hook":"UserPromptSubmit","fields":other},
+            {"hook":"PermissionRequest","fields":fields},
+            {"hook":"Stop","fields":fields},{"await_file":"hold"}
+        ]),
+    )?;
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    wait_for(
+        || {
+            json!(
+                db.query_row("SELECT max(hook_seq) FROM doc_routes", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap()
+            )
+        },
+        |seq| seq.as_i64().unwrap() >= 6,
+    );
+    let live = call(&mut c, "session.get", json!({"id":session["id"]}));
+    assert_eq!(live["cliSessions"].as_array().unwrap().len(), 1);
+    assert_eq!(live["cliSessions"][0]["sessionId"], owner);
+    assert_eq!(live["conversationState"]["kind"], "replying");
+    assert!(history(&mut c, &session, 0).is_empty());
+
+    fs::write(
+        child_path,
+        include_str!("fixtures/codex/child-rollout.jsonl"),
+    )?;
+    let header = include_str!("fixtures/codex/parent-rollout.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    fs::write(&path, format!("{header}\n"))?;
+    assert_eq!(
+        history(&mut c, &session, 1)[0]["content"]["promptKind"],
+        "permission"
+    );
+    session_state(&mut c, &session, "ready");
+    Ok(())
+}
+
+#[test]
+fn codex_rollout_late_header_replays_callbacks_in_source_order() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let owner = "11111111-1111-4111-8111-111111111111";
+    let path = core.root().join(format!("rollout-{owner}.jsonl"));
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "codex",
+        json!([
+            {"state":"idle"},
+            {"hook":"SessionStart","fields":{"session_id":owner,"transcript_path":null}},
+            {"hook":"UserPromptSubmit","fields":{"session_id":null,"transcript_path":path}},
+            {"hook":"PermissionRequest","fields":{"session_id":null,"transcript_path":path}},
+            {"await_file":"hold"}
+        ]),
+    )?;
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    wait_within(
+        std::time::Duration::from_secs(8),
+        || {
+            json!(
+                db.query_row("SELECT max(hook_seq) FROM doc_routes", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap()
+            )
+        },
+        |v| v.as_i64().unwrap() >= 3,
+    );
+    assert_eq!(
+        call(&mut c, "session.get", json!({"id":session["id"]}))["conversationState"]["kind"],
+        "ready"
+    );
+    let header = include_str!("fixtures/codex/parent-rollout.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    fs::write(path, format!("{header}\n"))?;
+    wait_within(
+        std::time::Duration::from_secs(8),
+        || {
+            call(&mut c, "session.get", json!({"id":session["id"]}))["conversationState"]["kind"]
+                .clone()
+        },
+        |state| state == "replying",
+    );
+    let entries = history(&mut c, &session, 1);
+    assert_eq!(entries[0]["content"]["promptKind"], "permission");
+    let events = db.prepare("SELECT json_extract(data,'$.hook_event_name') FROM doc_reports WHERE kind='hook' ORDER BY seq")?
+        .query_map([], |r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        events,
+        ["SessionStart", "UserPromptSubmit", "PermissionRequest"]
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_rollout_unreadable_and_corrupt_paths_do_not_block_the_main_stop() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let directory = core
+        .root()
+        .join("rollout-11111111-1111-4111-8111-111111111111.jsonl");
+    let corrupt = core
+        .root()
+        .join("rollout-22222222-2222-4222-8222-222222222222.jsonl");
+    fs::create_dir(&directory)?;
+    fs::write(&corrupt, "{broken\n")?;
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "codex",
+        json!([
+            {"state":"idle"},{"user":"work"},{"hook":"SessionStart"},{"hook":"UserPromptSubmit"},
+            {"hook":"PreToolUse","fields":{"session_id":null,"transcript_path":directory}},
+            {"hook":"PermissionRequest","fields":{"session_id":null,"transcript_path":corrupt}},
+            {"assistant":"Fixture reply"},{"hook":"Stop"},{"await_file":"hold"}
+        ]),
+    )?;
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    wait_within(
+        std::time::Duration::from_secs(8),
+        || {
+            json!(db.query_row("SELECT count(*) FROM doc_reports WHERE json_extract(data,'$.hook_event_name')='Stop'",[],|r|r.get::<_,i64>(0)).unwrap())
+        },
+        |v| v == 1,
+    );
+    wait_for(
+        || call(&mut c, "session.get", json!({"id":session["id"]})),
+        |s| s["conversationState"]["kind"] == "ready",
+    );
+    assert_eq!(
+        contents(&history(&mut c, &session, 2)),
+        [said("user", "work"), said("manager", "Fixture reply")]
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_rollout_rejects_an_unregistered_child_even_when_it_claims_its_own_uuid() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let child = "22222222-2222-4222-8222-222222222222";
+    let path = core.root().join(format!("rollout-{child}.jsonl"));
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "codex",
+        json!([
+            {"state":"idle"},{"user":"work"},{"hook":"SessionStart"},{"hook":"UserPromptSubmit"},
+            {"hook":"Stop","fields":{"session_id":child,"transcript_path":path}},
+            {"await_file":"hold"}
+        ]),
+    )?;
+    let db = rusqlite::Connection::open(core.root().join("data/state.sqlite3"))?;
+    wait_within(
+        std::time::Duration::from_secs(8),
+        || {
+            json!(
+                db.query_row("SELECT max(hook_seq) FROM doc_routes", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap()
+            )
+        },
+        |v| v.as_i64().unwrap() >= 3,
+    );
+    let no_stop = || -> Result<()> {
+        assert_eq!(db.query_row("SELECT count(*) FROM doc_reports WHERE json_extract(data,'$.hook_event_name')='Stop'",[],|r|r.get::<_,u64>(0))?,0);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM transcript_cursors WHERE path=?",
+                [path.to_str().unwrap()],
+                |r| r.get::<_, u64>(0)
+            )?,
+            0
+        );
+        Ok(())
+    };
+    no_stop()?;
+    fs::write(&path, include_str!("fixtures/codex/child-rollout.jsonl"))?;
+    wait_within(
+        std::time::Duration::from_secs(8),
+        || {
+            json!(
+                db.query_row("SELECT count(*) FROM pending_codex_hooks", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap()
+            )
+        },
+        |v| v == 0,
+    );
+    no_stop()?;
+    assert_eq!(
+        call(&mut c, "session.get", json!({"id":session["id"]}))["conversationState"]["kind"],
+        "replying"
+    );
     Ok(())
 }

@@ -27,6 +27,7 @@ export class FakeRpcError extends Error {
 }
 
 export type TranscriptRecord = { user: string } | { toolUse: string } |
+  { reply: string; replyDurationMs: number } |
   Exclude<ConversationContent, { kind: "user" | "hcNotice" | "forwarded" }>;
 
 export interface FakeBoardData {
@@ -141,9 +142,11 @@ export class FakeControl {
           content = { kind: /^<hc[ >]/.test(tag) ? "hcNotice" : /^<troupe[ >]/.test(tag) ? "forwarded" : "user", text: record.user };
         }
       } else if ("toolUse" in record) this.toolTurns.set(record.toolUse, this.turns.get(sessionId));
+      else if ("reply" in record) content = { kind: "manager", text: record.reply, options: [] };
       else content = record;
       const started = content?.kind === "command" ? this.toolTurns.get(content.stepId) : undefined;
       if (content) this.emit({ kind: "conversationAppended", entry: { id: `entry:record:${++this.transcribed}`,
+        ...("reply" in record ? { replyDurationMs: record.replyDurationMs } : {}),
         turnId: started ?? this.turns.get(sessionId) ?? `turn:record:${this.transcribed}`, sessionId, createdAt: new Date().toISOString(), content } });
     }
   }
@@ -379,7 +382,7 @@ export class FakeControl {
           const end = cursor == null ? entries.length : entries.findIndex(entry => entry.id === cursor);
           if (end < 0 || limit < 1) return reject(-32602, "Invalid history page parameters");
           const start = Math.max(0, end - limit);
-          const page = { entries: entries.slice(start, end), nextCursor: start > 0 ? entries[start].id : null };
+          const page = { entries: entries.slice(start, end), nextCursor: start > 0 ? entries[start].id : null, totalEntries: entries.length };
           const bytesCursor = this.download(page, incoming.id, historyPages);
           return reply(bytesCursor ? { mode: "paged", cursor: bytesCursor } : page);
         }

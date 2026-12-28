@@ -4,7 +4,7 @@ export interface DesktopRelease {
   readonly tag: string;
   readonly publishedAt: string;
   readonly notes: string;
-  readonly contractVersion: string;
+  readonly contractVersion?: string;
   readonly asset: Readonly<{ filename: string; sha256: string; size: number }>;
   readonly downloadUrl: string;
   readonly releaseUrl: string;

@@ -32,7 +32,7 @@
   "client/tests/project-terminal-panel.test.tsx": 1,
   "client/tests/session-ui.test.tsx": 2,
   "client/tests/settings-overview-ui.test.tsx": 7,
-  "client/tests/sidebar-rail-progress.test.tsx": 24,
+  "client/tests/sidebar-rail-progress.test.tsx": 16,
   "client/tests/sidebar-window.test.tsx": 13,
   "client/tests/skill-ui.test.tsx": 9,
   "client/tests/task-board-view.test.tsx": 5,
@@ -41,5 +41,5 @@
   "client/tests/toast-stack.test.tsx": 4,
   "client/tests/v2-orca-ui.test.tsx": 48,
   "client/tests/widget-chart.test.tsx": 7,
-  "client/tests/workspace-sidebar-filter.test.tsx": 12
+  "client/tests/workspace-sidebar-filter.test.tsx": 11
 }

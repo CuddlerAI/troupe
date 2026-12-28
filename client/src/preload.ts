@@ -1,7 +1,7 @@
 import type { BrowserPreferenceApi, OpenResult } from "./browser-preference-api";
 import type { AppearanceApi } from "./appearance-api";
 import { browserOpenOptions, type BrowserApi, type BrowserFindShortcut, type BrowserFindResult, type BrowserShortcut, type BrowserSnapshot } from "./browser-api";
-import type { ControlDiagnosticKind, ControlApi } from "./control-profiles";
+import type { ControlDiagnosticKind, ControlApi, LocalStep } from "./control-profiles";
 import { externalClickAction } from "./external-link";
 import type { TrpTarget } from "./machine-api";
 import { machines, loginChannel } from "./machine-preload";
@@ -61,7 +61,22 @@ const panes: PaneApi = {
     };
   },
 };
+let localRequest = 0;
 const control: ControlApi = {
+  getLocalStatus: () => ipcRenderer.invoke("control:getLocalStatus"),
+  selectLocal: () => ipcRenderer.invoke("control:selectLocal"),
+  restartLocalControl: () => ipcRenderer.invoke("control:restartLocalControl"),
+  uninstallLocalControl: () => ipcRenderer.invoke("control:uninstallLocalControl"),
+  installLocalHc: () => ipcRenderer.invoke("control:installLocalHc"),
+  async setupLocalControl(progress) {
+    const id = ++localRequest;
+    const receive = (_event: Electron.IpcRendererEvent, current: number, step: LocalStep) => {
+      if (current === id) progress(step);
+    };
+    ipcRenderer.on("control:localStep", receive);
+    try { return await ipcRenderer.invoke("control:setupLocalControl", id); }
+    finally { ipcRenderer.off("control:localStep", receive); }
+  },
   getState: () => ipcRenderer.invoke("control:getState"),
   listLocalSshHosts: () => ipcRenderer.invoke("control:listLocalSshHosts"),
   listTailscalePeers: () => ipcRenderer.invoke("control:listTailscalePeers"),

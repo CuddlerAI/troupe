@@ -10,6 +10,7 @@ import { answerConfirmation } from "./confirm-dialog";
 import { FakeRpcError } from "./fake-control";
 import { offlineScenario } from "./offline-scenario";
 import { sessionScenario } from "./session-scenario";
+import { pane } from "./terminal-scenario";
 import { button, openWorkspace, press } from "./workspace-dom";
 
 const blocker = { status: "blocked", step: "checkDirectories", reason: "/w/rd (process 123: sleep 300)", waitingMachineId: null } as const;
@@ -211,6 +212,96 @@ test("changing worktrees closes process confirmation and replacing the client cl
   assert.match(view.textContent!, /attempt 1/);
 });
 
+function addModel({ control }: ReturnType<typeof sessionScenario>) {
+  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "cliProfile", value: {
+    id: "cli-profile:dev", config: { name: "Dev", cli: "codex", model: "test-model", reasoning: "high", flags: [] },
+  } } } });
+}
+
+test("early abandonment blockers keep live Manager replies and attachments available without model switching", async t => {
+  const scenario = delivered({ ...blocker, step: "preflight" });
+  addModel(scenario);
+  scenario.update({ managerState: { kind: "known", activity: { kind: "idle" } } });
+  scenario.transcribe({ kind: "manager", text: "Check delivery PRs?", options: ["Check PRs"] });
+  const { control } = scenario;
+  control.handle("conversation.send", () => null);
+  const { view } = await openWorkspace(t, control, undefined, "session:demo");
+  const composer = view.querySelector(".conversation-input")!;
+  assert.equal(button(composer, "Manager model").disabled, false);
+  await act(async () => scenario.update({ phase: "abandoning" }));
+  for (const step of ["preflight", "copyFiles", "stopManager"] as const) {
+    await act(async () => scenario.updateWorktree({ archiveProgress: { ...blocker, step } }));
+    assert.equal(composer.querySelector("textarea")!.disabled, false, step);
+    assert.equal(button(composer, "Attach file").disabled, false, step);
+    assert.equal(button(view, "Check PRs").disabled, false, step);
+    assert.equal(button(composer, "Manager model").disabled, true, step);
+  }
+  await press(view, "Check PRs");
+  assert.deepEqual(control.requests.filter(r => r.method === "conversation.send").map(r => r.params.input),
+    [{ sessionId: "session:demo", text: "Check PRs" }]);
+  await act(async () => scenario.updateWorktree({ archiveProgress: { ...blocker, step: "readConversation" } }));
+  assert.equal(composer.querySelector("textarea")!.disabled, true);
+  assert.equal(button(view, "Check PRs").disabled, true);
+});
+
+test("early abandonment freezes standby dispatch and spawning even with a live Manager", async t => {
+  const scenario = delivered({ ...blocker, step: "preflight" });
+  addModel(scenario);
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  await press(view, "Toggle Workspace team");
+  await press(view, "On call (1)");
+  await press(view, "RD frontend");
+  const dispatch = view.querySelector(".dispatch-form")!;
+  assert.equal(dispatch.querySelector("input")!.disabled, false);
+  assert.equal(button(dispatch, "Spawn RD frontend pane directly").disabled, false);
+  await act(async () => scenario.update({ phase: "abandoning" }));
+  assert.equal(dispatch.querySelector("input")!.disabled, true);
+  assert.equal(dispatch.querySelector("input")!.placeholder, "Dispatch paused");
+  assert.equal(button(dispatch, "Dispatch").disabled, true);
+  assert.equal(button(view, "Default model for RD frontend").disabled, true);
+  assert.doesNotMatch(dispatch.textContent!, /Spawn/);
+  assert.match(dispatch.textContent!, /Archive paused/);
+});
+
+test("early abandonment leaves the Role grid and Pane available for inspection only", async t => {
+  const scenario = delivered({ ...blocker, step: "preflight" });
+  addModel(scenario);
+  const rd = { ...pane("pane:rd", "rd", null), role: { roleId: "role:rd", agent: "rd" }, automaticModel: false };
+  const other = { ...pane("pane:rd2", "rd2", "primary/t2"), role: { roleId: "role:rd", agent: "rd2" } };
+  scenario.arrange([{ ...rd, state: { kind: "known", activity: { kind: "blocked", reason: "error", message: "Exited",
+    actions: ["resume", "relaunch", "nextLevel"] } } }, other], {
+    kind: "split", direction: "horizontal", ratio: 0.5, first: { kind: "leaf", paneId: rd.id }, second: { kind: "leaf", paneId: other.id },
+  });
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  await press(view, "Toggle Workspace team");
+  await press(view, "Open RD frontend terminals grid");
+  const grid = view.querySelector(".right-split")!;
+  assert.equal(button(grid, "+ Add").disabled, false);
+  assert.equal(button(grid, "Switch CLI Profile for rd").disabled, false);
+  await act(async () => scenario.update({ phase: "abandoning" }));
+  assert.doesNotMatch(grid.textContent!, /\+ Add/);
+  assert.equal(button(grid, "Switch CLI Profile for rd").disabled, true);
+  await press(grid, "Focus");
+  const instance = view.querySelector('[aria-label="Pane rd"]')!;
+  assert.equal(button(instance, "Switch CLI Profile for rd").disabled, true);
+  assert.doesNotMatch(instance.textContent!, /\+ Add|Resume|Relaunch|Return to auto|Close/);
+  await press(instance, "Model");
+  assert.doesNotMatch(instance.textContent!, /Switch to next tier|Return to automatic/);
+});
+
+test("early abandonment blockers explain paused chat when the Manager is missing or stopped", async t => {
+  const scenario = delivered({ ...blocker, step: "preflight" });
+  const live = scenario.update({ phase: "abandoning", managerState: { kind: "known", activity: { kind: "idle" } } });
+  const { view } = await openWorkspace(t, scenario.control, undefined, "session:demo");
+  const composer = view.querySelector(".conversation-input")!;
+  for (const change of [{ managerTerminal: null }, { managerState: { kind: "closed" } }, { conversationState: { kind: "stopped" } }] as const) {
+    await act(async () => scenario.update({ ...live, ...change }));
+    assert.equal(composer.querySelector("textarea")!.disabled, true);
+    assert.equal(composer.querySelector("textarea")!.placeholder, "Archive paused — resolve the blocker above, then click Retry archive.");
+    assert.equal(composer.querySelector(".manager-status")?.textContent, "Archive paused · Resolve the blocker above, then click Retry archive");
+  }
+});
+
 test("abandonment waiting to start shows progress without an action", async t => {
   const scenario = delivered({ status: "notStarted" });
   scenario.update({ phase: "abandoning" });
@@ -218,6 +309,10 @@ test("abandonment waiting to start shows progress without an action", async t =>
   const banner = view.querySelector(".archive-progress");
   assert.equal(banner?.textContent, "Abandoning task");
   assert.equal(banner.querySelector("button"), null);
+  const composer = view.querySelector(".conversation-input")!;
+  assert.equal(composer.querySelector(".manager-status")?.textContent, "Abandoning task");
+  assert.equal(composer.querySelector("textarea")!.disabled, true);
+  assert.equal(composer.querySelector("textarea")!.placeholder, "Archiving in progress...");
 });
 
 test("Archive acknowledges a direct preflight block and displays a later RPC failure below the blocker", async t => {
@@ -244,9 +339,7 @@ test("Archive acknowledges a direct preflight block and displays a later RPC fai
 test("frozen archive state explains disabled Manager and standby inputs, and updates the task badges", async t => {
   const scenario = delivered({ status: "notStarted" });
   const { control } = scenario;
-  control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "cliProfile", value: {
-    id: "cli-profile:dev", config: { name: "Dev", cli: "codex", model: "test-model", reasoning: "high", flags: [] },
-  } } } });
+  addModel(scenario);
   const { view } = await openWorkspace(t, control, undefined, "session:demo");
   const composer = view.querySelector(".conversation-input")!;
   const managerModel = button(composer, "Manager model");

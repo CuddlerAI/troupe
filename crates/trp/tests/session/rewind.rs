@@ -109,6 +109,72 @@ fn assert_live_context(context: &str, panes: &[Value]) {
 }
 
 #[test]
+fn agy_startup_auth_waits_for_the_replacement_before_committing_the_edit() -> Result<()> {
+    edit_during_sign_in(false)
+}
+
+#[test]
+fn agy_keeps_the_replacement_when_login_finishes_before_the_recheck() -> Result<()> {
+    edit_during_sign_in(true)
+}
+
+fn edit_during_sign_in(login_before_recheck: bool) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "hold-manager-start");
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "agy",
+        json!([{"state":"idle"},{"capture_input":"original"},{"state":"working"},{"wait_input":true}]),
+    )?;
+    send(&mut c, &session, "original");
+    let original = history(&mut c, &session, 1).remove(0);
+    fallback::script(
+        &core,
+        "agy",
+        json!([
+            {"state":"blocked","kind":"auth","msg":"Sign in required"},
+            {"run":["sh","-c","touch \"$HOME/sign-in\""]},{"await_file":"login"},
+            {"state":"idle"},{"capture_input":"edited","through":"replacement"},
+            {"state":"working"},{"await_file":"hold"}
+        ]),
+        0,
+    )?;
+    if login_before_recheck {
+        fs::write(core.root().join("proxy.sock.race"), "clear")?;
+    }
+    c.send(
+        "conversation.editAndResend",
+        json!({"sessionId":session["id"],"entryId":original["id"],"text":"replacement"}),
+    );
+    if login_before_recheck {
+        startup::login_before_recheck(&core)?;
+    } else {
+        wait_within(
+            support::RPC_TIMEOUT,
+            || json!(core.root().join("sign-in").exists()),
+            |v| v == true,
+        );
+        let early = c.try_receive(std::time::Duration::from_millis(1500));
+        assert!(early.is_none(), "{early:?}");
+        fs::write(core.root().join("login"), "")?;
+    }
+    let reply = c.receive();
+    assert_eq!(reply["result"]["content"]["text"], "replacement", "{reply}");
+    assert_eq!(history(&mut c, &session, 1), [reply["result"].clone()]);
+    assert!(
+        fallback::capture(&core, "edited")
+            .trim()
+            .ends_with("replacement")
+    );
+    let current = call(&mut c, "session.get", json!({"id":session["id"]}));
+    assert_ne!(current["managerTerminal"], session["managerTerminal"]);
+    Ok(())
+}
+
+#[test]
 fn rewind_retries_unsettled_input_before_committing_the_replacement() -> Result<()> {
     let core = HcSession::start()?;
     install(&core)?;
@@ -165,6 +231,11 @@ fn rewind_first_message_starts_empty_and_only_appends_the_replacement() -> Resul
             {"state":"idle"},{"capture_input":"original"},{"wait_input":true}
         ]),
     )?;
+    assert!(
+        session["lastActivityAt"]
+            .as_str()
+            .is_some_and(|at| at.ends_with('Z'))
+    );
     send(&mut client, &session, "original");
     let first = history(&mut client, &session, 1).remove(0);
     next_launch(&core, "codex", false)?;
@@ -172,6 +243,8 @@ fn rewind_first_message_starts_empty_and_only_appends_the_replacement() -> Resul
         json!({"sessionId":session["id"],"entryId":first["id"],"text":"replacement","attachmentIds":[]}), MANAGER_LAUNCH_TIMEOUT);
     assert_ne!(first["id"], edited["id"]);
     assert_eq!(edited["content"]["text"], "replacement");
+    let current = call(&mut client, "session.get", json!({"id":session["id"]}));
+    assert_eq!(current["lastActivityAt"], edited["createdAt"]);
     assert_eq!(history(&mut client, &session, 1), [edited]);
     wait_until("edited message", || core.root().join("edited").exists());
     assert_eq!(
@@ -204,6 +277,72 @@ fn edit(core: &HcSession, client: &mut Client, session: &Value, entry: &Value) -
     );
     wait_until("replacement input", || core.root().join("edited").exists());
     edited
+}
+
+fn update_handbook(c: &mut Client, session: &Value, handbook: &str) {
+    let manager = call(c, "manager.get", json!({"id":session["managerId"]}));
+    let mut config = manager["config"].clone();
+    config["handbook"] = json!(handbook);
+    call(
+        c,
+        "manager.update",
+        json!({"id":manager["id"],"config":config}),
+    );
+}
+
+fn assert_agy_handbook(core: &HcSession, dir: &Path, handbook: &str) -> Result<()> {
+    let launch: Value = serde_json::from_str(&fallback::capture(core, "relaunch"))?;
+    let installed = fs::read_to_string(dir.join(".agents/AGENTS.md"))?;
+    assert!(installed.contains(handbook));
+    assert_eq!(installed, fs::read_to_string(dir.join("manager/role.md"))?);
+    assert_eq!(launch["instructions"], installed);
+    Ok(())
+}
+
+#[test]
+fn agy_rewind_reads_the_updated_manager_handbook() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let (session, entries) = two_turns(&core, &mut c, "agy")?;
+    let dir = session_dir(&core, &c, &session);
+    let rules = dir.join(".agents/AGENTS.md");
+    let handbook = "Verify the replacement before delivery.";
+    assert!(!fs::read_to_string(&rules)?.contains(handbook));
+    update_handbook(&mut c, &session, handbook);
+    next_launch(&core, "agy", false)?;
+    let edited = edit(&core, &mut c, &session, &entries[2]);
+    assert_agy_handbook(&core, &dir, handbook)?;
+    assert_reply(&core, &mut c, &session, &entries[..2], &edited)
+}
+
+#[test]
+fn agy_resume_reads_the_updated_manager_handbook() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_server, mut c) = control(&core);
+    let (session, _) = two_turns(&core, &mut c, "agy")?;
+    let dir = session_dir(&core, &c, &session);
+    let addr = session["managerTerminal"]["hcTerminalId"].as_str().unwrap();
+    assert!(core.hc().args(["kill", addr]).output()?.status.success());
+    let stopped = session_state(&mut c, &session, "stopped");
+    let saved = stopped["cliSessions"][0]["sessionId"].as_str().unwrap();
+    let handbook = "Check the results after resuming.";
+    update_handbook(&mut c, &session, handbook);
+    fallback::script(
+        &core,
+        "agy",
+        json!([{"capture_launch":"relaunch"},{"state":"idle"},{"wait_input":true}]),
+        0,
+    )?;
+    let resumed = call(&mut c, "session.resume", json!({"id":session["id"]}));
+    assert_eq!(
+        resumed["conversationState"]["kind"], "ready",
+        "{}",
+        resumed["managerState"]["activity"]["message"]
+    );
+    fallback::launched_with(&core, "relaunch", "--conversation", saved);
+    assert_agy_handbook(&core, &dir, handbook)
 }
 
 #[test]

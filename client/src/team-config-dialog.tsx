@@ -12,8 +12,12 @@ import type {
   TeamRole,
 } from "./generated/contract";
 import { Icon } from "./icons";
+import { machineLabel } from "./machine-label";
+import { alignedOrder, alignedRoles, AlignmentAlert, alignManagerModels, hasLockedModel, modelConflicts } from "./plain-folder-models";
 import { ModalDialog } from "./modal-dialog";
 import {
+  buildModelOptions,
+  closestModel,
   customProfileName,
   ModelCombobox,
   ProfileModelSpec,
@@ -379,6 +383,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
   const idPrefix = useId();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const savingRef = useRef(false);
+  const [alignManager, setAlignManager] = useState(false);
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(() => initialRoleId ?? null);
   const [activeTab, setActiveTab] = useState<DetailTab>("instructions");
   const [activeStep, setActiveStep] = useState<InstructionStep>("projectRole");
@@ -547,7 +552,10 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
   const missingRole = roles.some(item => !catalogMap.has(item.roleId) && !repoRoleForMember(currentProject, item.roleId));
   const missingProfile = roles.some(item => item.cliOrder.some(id => !profileIds.has(id)));
   const deletedSkillPack = roles.some(item => item.skills.some(sel => !packIds.has(sel.packId)));
-  const invalid = missingRole || missingProfile || deletedSkillPack;
+  const manager = snapshot.managers.find(item => item.id === selectedManagerId) ?? managers.find(item => item.id === selectedManagerId);
+  const managerOrder = alignManager && manager ? alignedOrder(profiles, manager.config.cliOrder) : manager?.config.cliOrder;
+  const { managerLocked, teamLocked, subject } = modelConflicts(profiles, managerOrder, roles);
+  const invalid = missingRole || missingProfile || deletedSkillPack || managerLocked || teamLocked;
   const validationIssue = missingProfile ? "Replace unavailable profiles before saving."
     : deletedSkillPack ? "Remove skills from deleted packs before saving."
     : missingRole ? "Remove deleted roles before saving."
@@ -556,7 +564,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
   const dirtyRoles = catalog.filter(role => isRoleInlineDirty(role.id));
   const teamDirty = roles.length !== savedRoles.length || roles.some(isMemberRowDirty);
   const projectRulesDirty = Boolean(projectRulesEdit && projectRulesEdit.draft !== projectRulesEdit.baseline);
-  const anyDirty = dirtyRoles.length > 0 || teamDirty || projectRulesDirty;
+  const anyDirty = dirtyRoles.length > 0 || teamDirty || projectRulesDirty || alignManager;
 
   const selectedRoleDirty = memberRole ? isRoleInlineDirty(memberRole.id) : false;
   const selectedMemberSavedOverrides = member ? (savedRoleMap.get(member.roleId)?.overrides ?? "") : "";
@@ -594,7 +602,8 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
     if (busy || !profiles.length) return;
     setInlineError(null);
     const preferredDefault = roleDrafts[roleId]?.draft.defaultModel ?? roleDefaultModels[roleId];
-    const primary = resolveProfileId([preferredDefault, profiles[0]?.id], profileIds);
+    const preferred = resolveProfileId([preferredDefault, profiles[0]?.id], profileIds);
+    const primary = profileMap.get(preferred)?.lockReason ? closestModel(profiles, preferred)?.id ?? preferred : preferred;
     onChangeRoles([...roles, { roleId, count: 0, overrides: "", skills: [], cliOrder: [primary] }]);
     setSelectedRoleId(roleId);
     setAddOpen(false);
@@ -618,6 +627,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
   }
 
   function handleDiscard() {
+    setAlignManager(false);
     setAddOpen(false);
     setInlineError(null);
     setRoleDrafts(prev => {
@@ -640,6 +650,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
     setSelectedRoleId(null);
     setAddOpen(false);
     setInlineError(null);
+    setAlignManager(false);
     onSelectManager(nextId);
   }
 
@@ -699,6 +710,11 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
         const ok = await onSaveTeam(confirmPaths);
         if (!ok) return;
         savedTeam = true;
+      }
+
+      if (alignManager) {
+        await alignManagerModels(client, selectedManagerId, profiles);
+        setAlignManager(false);
       }
 
       if (projectRulesDirty) {
@@ -835,6 +851,12 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
         </header>
 
         <div className="home-team-scroll-area">
+          {subject && <AlignmentAlert options={profiles} subject={subject} busy={busy}
+            machineName={machineLabel(snapshot.machines, controlMachineId, currentProject.config.primaryMachineId)}
+            onAlign={() => {
+              if (managerLocked) setAlignManager(true);
+              if (teamLocked) onChangeRoles(alignedRoles(profiles, roles));
+            }} />}
           {currentProject.repoConfigMode === "repo" && <RepoConfigStatus
             client={client}
             project={currentProject}
@@ -887,6 +909,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
                 const itemDeletedPack = item.skills.some(sel => !packIds.has(sel.packId));
                 const itemMissingRole = !role && !repoRole;
                 const issueLabel = itemMissingPrimary ? "Unavailable profile"
+                  : hasLockedModel(profiles, item.cliOrder) ? "Requires Git"
                   : itemMissingFallback ? "Fallback unavailable"
                   : itemDeletedPack ? "Deleted skill pack"
                   : itemMissingRole ? "Role removed"
@@ -1164,7 +1187,7 @@ export function TeamConfigDialog(props: TeamConfigDialogProps) {
                           compact
                           preferredMachineId={preferredMachineId}
                           ariaLabel={`Default model for ${memberName}`}
-                          options={profiles}
+                          options={buildModelOptions(snapshot, controlMachineId)}
                           value={memberRoleState.defaultModel}
                           disabled={busy || !onRoleDefaultModelChange}
                           onChange={nextId => updateRoleDraft(memberRole, { defaultModel: nextId })}

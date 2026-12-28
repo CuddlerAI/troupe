@@ -9,12 +9,23 @@ export function emptySnapshot(): Snapshot {
   };
 }
 
+export interface HistoryProgress {
+  status: "idle" | "loading" | "synced" | "failed" | "timeout";
+  pages: number;
+  loaded: number;
+  totalEntries?: number;
+  promoted?: boolean;
+}
+
+export const waitingHistory: HistoryProgress = { status: "loading", pages: 0, loaded: 0 };
+
 export interface DomainState {
   sequence?: string;
   snapshotVersion: number;
   snapshot: Snapshot;
   historyCursors: Record<string, string | null>;
   historyGenerations: Record<string, string>;
+  historyProgress: Record<string, HistoryProgress>;
   conversations: Record<string, ConversationEntry[]>;
   boardSummaries: Record<string, BoardSummaryRecord>;
   projectWidgetSequences: Record<string, string>;
@@ -32,6 +43,7 @@ export function initialDomain(snapshotVersion = 0): DomainState {
     snapshot: emptySnapshot(),
     historyCursors: {},
     historyGenerations: {},
+    historyProgress: {},
     conversations: {},
     boardSummaries: {},
     projectBoardRevisions: {},
@@ -92,6 +104,12 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
     }
     case "domainChanged":
       next.snapshot = changeEntity(snapshot, event.change);
+      if (event.change.operation === "upsert" && event.change.entity.resource === "session") {
+        const { id, phase } = event.change.entity.value;
+        if (!state.historyProgress[id]) next.historyProgress = {
+          ...state.historyProgress, [id]: { ...waitingHistory, status: phase === "archived" ? "idle" : "synced" },
+        };
+      }
       if (event.change.operation === "delete" && event.change.key.resource === "project") {
         next.projectBoardRevisions = { ...state.projectBoardRevisions };
         delete next.projectBoardRevisions[event.change.key.id];
@@ -105,6 +123,8 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
         delete next.historyCursors[event.change.key.id];
         next.historyGenerations = { ...state.historyGenerations };
         delete next.historyGenerations[event.change.key.id];
+        next.historyProgress = { ...state.historyProgress };
+        delete next.historyProgress[event.change.key.id];
         if (event.change.key.id in state.boardSummaries) {
           next.boardSummaries = { ...state.boardSummaries };
           delete next.boardSummaries[event.change.key.id];
@@ -142,6 +162,7 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
       if (reload) {
         next.historyCursors = { ...state.historyCursors, [sessionId]: null };
         next.historyGenerations = { ...state.historyGenerations, [sessionId]: sequence };
+        next.historyProgress = { ...state.historyProgress, [sessionId]: waitingHistory };
       }
       break;
     }
@@ -150,6 +171,8 @@ export function applyEvent(state: DomainState, { sequence, event }: EventRecord)
       const entries = state.conversations[entry.sessionId] ?? [];
       if (!entries.some(e => e.id === entry.id))
         next.conversations = { ...state.conversations, [entry.sessionId]: [...entries, entry] };
+      next.snapshot = { ...snapshot, sessions: snapshot.sessions.map(session =>
+        session.id === entry.sessionId ? { ...session, lastActivityAt: entry.createdAt } : session) };
       break;
     }
     case "notification":

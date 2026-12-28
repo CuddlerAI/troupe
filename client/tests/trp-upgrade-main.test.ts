@@ -70,6 +70,20 @@ test("a confirmed Desktop Machine installs the matching app binary offline and p
   assert.equal(await readFile(installed, "utf8"), candidate);
 });
 
+test("a local profile switch cancels an in-flight Machine binary install before replacing the executable", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "troupe-switch-control-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const binary = join(dir, "trp");
+  const previous = "#!/bin/sh\necho 'trp 0.1.1'\n";
+  await writeFile(binary, previous, { mode: 0o755 });
+  const connection = new AbortController();
+  await assert.rejects(installDesktopTrp(binary, binary, "0.1.2", async () => {
+    connection.abort();
+    return Buffer.from("#!/bin/sh\necho 'trp 0.1.2'\n");
+  }, { signal: connection.signal }), { name: "AbortError" });
+  assert.equal(await readFile(binary, "utf8"), previous);
+});
+
 test("the desktop handshake upgrades a legacy control plane, asks before crossing channels and directs older clients to update", async t => {
   const dir = await mkdtemp(join(tmpdir(), "troupe-control-upgrade-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -112,7 +126,7 @@ esac
 });
 
 test("a newer dev desktop needs consent even when the control plane also uses dev", async t => {
-  const dir = await mkdtemp(join(tmpdir(), "troupe-dev-upgrade-"));
+  const dir = await mkdtemp(join(tmpdir(), "troupe-upgrade-dev-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const bundled = join(dir, "trp"), upgraded = join(dir, "upgraded");
   const local = { controlVersion: "1.2.0", buildCommit: "001122334455", buildChannel: "dev", contractVersion: CONTRACT_VERSION };
@@ -369,5 +383,22 @@ test("cache relay discards a failed or interrupted download before opening SSH",
   await t.waitFor(() => read("started"), { timeout: 3000 });
   controller.abort();
   await interrupted;
+  await assert.rejects(read("route"), { code: "ENOENT" });
+});
+
+test("a local profile uses the bundled upgrade and local cache without a control SSH hop", async t => {
+  const { env, bundled, read } = await relayFixture(t);
+  const profile = { kind: "local", id: "local", name: "This machine", host: "studio" } as const;
+  const target = desktopTarget("darwin");
+  await warmControlTrpCache(bundled, env, { ...connection, profile, desktopPlatform: "darwin" }, 7, target);
+  assert.equal(await read("received"), await readFile(bundled, "utf8"));
+  await writeFile(bundled, `#!/bin/sh
+case "$1" in
+--build-info) echo '${JSON.stringify({ ...build, controlVersion: "2.0.0", buildChannel: "stable" })}';;
+control) echo "$*" > "$HOME/upgraded";;
+esac
+`);
+  await upgradeControl(bundled, { ...build, controlVersion: "1.0.0", buildChannel: "stable" }, env, profile, async () => assert.fail("Unexpected prompt"));
+  assert.equal((await read("upgraded")).trim(), "control upgrade");
   await assert.rejects(read("route"), { code: "ENOENT" });
 });

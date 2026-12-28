@@ -41,6 +41,13 @@ async fn exec(peer: &mut Peer, on: &str, argv: Value) -> Result<String> {
     output(invoke(peer, on, argv).await?)
 }
 
+pub(super) async fn require_uninitialized(peer: &mut Peer, on: &str, root: &str) -> Result<()> {
+    let check = r#"test -d "$1" && test -x "$1" &&
+test ! -e "$1/.troupe" && test ! -L "$1/.troupe""#;
+    exec(peer, on, json!(["sh", "-c", check, "trp", root])).await?;
+    Ok(())
+}
+
 async fn require_absent(peer: &mut Peer, on: &str, root: &str) -> Result<()> {
     let check = r#"set -eu
 entry="$1/.troupe"

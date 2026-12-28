@@ -7,12 +7,12 @@ import { promisify } from "node:util";
 import { app, type BrowserWindow, type WebContents } from "electron";
 import { checkHost, fingerprint, loginCommand, type DesktopRegistration, type MachineLogin } from "./machine-api";
 
-import type { ControlInfo } from "./generated/contract";
 import { desktopTarget, installDesktopTrp, matchesTrpVersion, maxBinaryBytes, warmControlTrpCache, type RelayConnection } from "./trp-upgrade-main";
-import type { ControlProfileInput } from "./control-profiles";
-import { binaryCommand } from "./process-pipe";
+import { isDirectLocal, type ControlTarget } from "./control-profiles";
+import { binaryCommand, localControlTrp } from "./process-pipe";
 import { registerLogin } from "./login-ipc";
-import { desktopHcEnv } from "./hc-session";
+import { probeLocalHc } from "./local-control-main";
+import { desktopHcEnv, localControlEnv } from "./hc-session";
 
 const exec = promisify(execFile);
 const env = desktopHcEnv(process.env);
@@ -21,19 +21,9 @@ export const hcEnv: NodeJS.ProcessEnv = env;
 const options = { env, timeout: 35_000, maxBuffer: 1024 * 1024 };
 const hc = (...args: string[]) => exec("herdr-core", args, options);
 
-async function localHc() {
-  try {
-    const { stdout } = await hc("--version");
-    const version = stdout.trim().split(/\s+/).pop();
-    const parts = version?.match(/^(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/);
-    const supported = !!parts && (+parts[1] > 0 || +parts[2] > 1 || (+parts[2] === 1 && +parts[3] >= 22));
-    return { supported, version };
-  } catch {
-    return { supported: false };
-  }
-}
+const localHc = () => probeLocalHc(env);
 
-async function installLocalHc() {
+export async function installLocalHc() {
   const dir = await mkdtemp(join(tmpdir(), "troupe-hc-"));
   try {
     const file = join(dir, "install.sh");
@@ -109,20 +99,20 @@ async function localName() {
 export const bundledTrp = app.isPackaged ? join(process.resourcesPath, "trp") :
   env.PATH?.split(":").map(dir => join(dir, "trp")).find(path => existsSync(path)) ?? join(process.resourcesPath, "trp");
 
-async function localTrp(destination: string, version: string, active?: ControlProfileInput) {
+async function localTrp(destination: string, version: string, active: RelayConnection, childEnv: NodeJS.ProcessEnv = env) {
   return installDesktopTrp(destination, bundledTrp, version, async () => {
-    const [program, ...args] = binaryCommand(desktopTarget(), process.env, active);
-    return (await exec(program, args, { env, encoding: "buffer", maxBuffer: maxBinaryBytes, timeout: 180_000 })).stdout;
-  });
+    const [program, ...args] = binaryCommand(desktopTarget(), childEnv, active.profile);
+    return (await exec(program, args, { env: childEnv, signal: active.signal, encoding: "buffer", maxBuffer: maxBinaryBytes, timeout: 180_000 })).stdout;
+  }, { signal: active.signal });
 }
 
-type ConnectedBuild = () => ControlInfo | undefined;
+type Connection = () => RelayConnection | undefined;
 
-export function machineIpc(view: WebContents, connection: () => RelayConnection | undefined) {
+export function machineIpc(view: WebContents, connection: Connection) {
   async function installLocalTrp(version: string) {
     const active = connection();
     if (!active || !version || fingerprint(active.info) !== version) throw Error("The control plane changed. Retry the install.");
-    await localTrp(join(homedir(), ".local/bin/trp"), version, active.profile);
+    await localTrp(join(homedir(), ".local/bin/trp"), version, active);
   }
   const functions = {
     localHc, localName, installLocalHc, installLocalTrp, register, remove,
@@ -136,17 +126,21 @@ export function machineIpc(view: WebContents, connection: () => RelayConnection 
   }
 }
 
-export function loginTerminal(window: BrowserWindow, target: () => ControlProfileInput | undefined, build: ConnectedBuild) {
-  return registerLogin(window.webContents, "machine", (terminal: MachineLogin) => {
+export function loginTerminal(window: BrowserWindow, target: () => ControlTarget | undefined, connection: Connection) {
+  return registerLogin(window.webContents, "machine", async (terminal: MachineLogin) => {
     const active = target();
-    return loginCommand(terminal, async () => {
-      const info = build();
-      if (!info) throw Error("Control plane is not connected");
-      const installed = join(homedir(), ".local/bin/trp");
-      const version = fingerprint(info);
+    const loginEnv = terminal.kind === "controlSsh" && isDirectLocal(process.env, active)
+      ? localControlEnv(process.env) : env;
+    const args = await loginCommand(terminal, async () => {
+      const bound = connection();
+      if (!bound) throw Error("Control plane is not connected");
+      const installed = active?.kind === "local" ? localControlTrp(loginEnv, bundledTrp) : join(homedir(), ".local/bin/trp");
+      const version = fingerprint(bound.info);
       if (!version) throw Error("The connected control plane has no compatible build fingerprint.");
-      if (await matchesTrpVersion(installed, version)) return installed;
-      return localTrp(join(app.getPath("userData"), "trp"), version, active);
-    }, process.env, active);
-  }, env);
+      if (await matchesTrpVersion(installed, version, bound.signal)) return installed;
+      bound.signal.throwIfAborted();
+      return localTrp(join(app.getPath("userData"), "trp"), version, bound, loginEnv);
+    }, loginEnv, active);
+    return { args, env: loginEnv };
+  });
 }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
+import type { ControlApi } from "../../src/control-profiles";
+import type { WindowChrome } from "../../src/window-chrome";
 import { sessionScenario } from "../session-scenario";
 import { checkBrandMark, checkUiBaseline, eachWindow, usesColorToken } from "./browser";
 import { checkControlAhead, checkRequiredUpdate, installUpdateFixture } from "./desktop-updates";
@@ -497,6 +499,7 @@ async function setup(page: Page, loginRequired = true, profileName: string | nul
     browser.controlLoginRequired = loginRequired;
     if (profileName === null) return;
     browser.controlProfiles = {
+      getLocalStatus: async () => ({ host: "studio", serviceManager: "launchd", installed: false, running: false }),
       getState: async () => ({ scope: "dev", profiles: [profile, staging], activeProfileId: profile.id, target: profile, override: null }),
       listLocalSshHosts: async () => Array.from({ length: 16 }, (_, i) => ({ host: "host-" + i })),
       listTailscalePeers: async () => ({
@@ -565,12 +568,156 @@ async function checkBrokenImports(page: Page, size: string, count: number) {
   console.log(`${size} passed import notice with ${count} broken link${count === 1 ? "" : "s"}: ${JSON.stringify(metrics)}`);
 }
 
+const localHost = "research-studio-east-asia-build-machine-0123456789.example.internal";
+
+declare const window: Window & {
+  windowChrome: WindowChrome;
+  controlProfiles: Partial<ControlApi>;
+  controlLoginRequired: boolean;
+  localControlStopped: boolean;
+  completeSetup(): void;
+};
+
+function localFixture(host: string) {
+  window.windowChrome = { platform: "darwin", isFullScreen: async () => false, onFullScreenChange: () => () => {} };
+  const mode = sessionStorage.getItem("local-test");
+  const remote = { id: "studio", name: "Studio", host: "studio.example.org", user: "developer" };
+  const local = { id: "local", kind: "local", name: "This machine", host } as const;
+  const profiles = mode === "first" ? [] : [remote, { id: "lab", name: "Lab", host: "lab.example.org" }];
+  const state = (target: typeof remote | typeof local) => ({
+    profiles, activeProfileId: mode === "first" ? null : target.id, override: null, scope: target.id, target,
+  });
+  let installed = mode === "stopped";
+  let running = false;
+  let missing = true;
+  window.localControlStopped = installed;
+  window.controlLoginRequired = mode === "first";
+  window.controlProfiles = {
+    getState: async () => state(installed ? local : remote),
+    getLocalStatus: async () => ({ host, installed, running, hcRunning: running, hcVersion: running ? "0.1.22" : null, serviceManager: "launchd",
+      serviceName: "ai.troupe.control", trpVersion: "0.1.3" }),
+    selectLocal: async () => installed ? { ok: true, state: state(local) }
+      : { ok: false, notInstalled: true, message: "Set up the service first.", command: "trp control status --json" },
+    selectProfile: async () => state(remote),
+    installLocalHc: async () => { missing = false; return { ok: true, state: state(remote) }; },
+    setupLocalControl: async progress => {
+      if (missing) return { ok: false, missingHc: true, message: "Install herdr-core 0.1.22 or newer, then retry.",
+        command: "command -v herdr-core && herdr-core --version" };
+      progress(2);
+      await new Promise<void>(resolve => { window.completeSetup = resolve; });
+      progress(3);
+      installed = running = true;
+      return { ok: true, state: state(local) };
+    },
+    restartLocalControl: async () => {
+      running = true;
+      window.localControlStopped = false;
+      return { ok: true, state: state(local) };
+    },
+  };
+}
+
+async function checkLocal(page: Page, size: string, out: string) {
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const trigger = page.locator(".control-trigger");
+  const menu = page.getByRole("dialog", { name: "Control plane switcher" });
+  const manage = page.getByRole("dialog", { name: "Manage connections" });
+  const shot = async (scene: string) => {
+    await page.mouse.move(0, 0);
+    const label = "local-" + size + "-" + scene;
+    await checkOverflow(page);
+    const clipped = await page.evaluate(() => [...document.querySelectorAll(
+      ".local-panel, .local-heading, .local-heading code, .control-tabs, .control-tabs button, .local-issue, " +
+      ".local-progress, .local-service-actions, .local-trigger .control-labels, .local-trigger .control-host, .settings-meta-grid dd",
+    )].filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map(el => el.className || el.tagName));
+    assert.deepEqual(clipped, [], label);
+    await checkUiBaseline(page, label);
+    await page.screenshot({ path: join(out, label + ".png"), animations: "disabled" });
+  };
+  const both = async (scene: string) => {
+    for (const colorScheme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
+      await page.locator('html[data-theme="' + colorScheme + '"]').waitFor();
+      await shot(scene + "-" + colorScheme);
+    }
+  };
+  if (size === "800x600") await minimizeSidebar(page);
+  await trigger.click();
+  await button("Switch to This machine").click();
+  await visible(button("Set up & connect"));
+  assert.equal(await manage.getByRole("tab").count(), 5);
+  assert.equal(new Set(await manage.getByRole("tab").evaluateAll(tabs => tabs.map(tab => tab.getBoundingClientRect().top))).size, 1);
+  await both("manage");
+  await button("Set up & connect").click();
+  await both("confirm");
+  await button("Install & connect").click();
+  await visible(button("Install herdr-core & retry"));
+  await both("failure");
+  await button("Install herdr-core & retry").click();
+  await visible(manage.getByRole("progressbar"));
+  assert.ok(await button("Close").isDisabled());
+  await page.keyboard.press("Escape");
+  assert.ok(await manage.isVisible());
+  await both("progress");
+  await page.evaluate(() => window.completeSetup());
+  await trigger.getByText("This machine", { exact: true }).waitFor();
+  if (size === "800x600") {
+    await dragSidebar(page, [200, 220, 230, 238, 240, 246, 250, 260, 272, 300, 315], async () => {
+      await checkFullLabel(trigger.getByRole("status"));
+      await checkFullLabel(trigger.getByText("Local", { exact: true }));
+    });
+    await minimizeSidebar(page);
+  }
+  await checkFullLabel(trigger.getByRole("status"));
+  await checkFullLabel(trigger.getByText("Local", { exact: true }));
+  await trigger.click();
+  await visible(menu.getByText("Direct local", { exact: true }));
+  assert.equal(await menu.getByText("SSH", { exact: true }).count(), 0);
+  assert.equal(await menu.getByText("Copy pairing code").count(), 0);
+  await both("switcher");
+  await button("Switch to Studio").click();
+  await trigger.getByText("Studio", { exact: true }).waitFor();
+  await trigger.click();
+  await button("Switch to This machine").click();
+  await trigger.getByText("This machine", { exact: true }).waitFor();
+  if (size === "800x600") await minimizeSidebar(page);
+  await page.locator(".settings-trigger").click();
+  await page.locator('aside[aria-label="Settings navigation"]').getByRole("button", { name: /Control Plane/ }).click();
+  await page.getByText(/Running · macOS LaunchAgent/).waitFor();
+  await both("settings");
+  for (const action of ["Restart", "Uninstall"]) {
+    await button(action).click();
+    const dialog = page.locator(".confirm-dialog");
+    await visible(dialog);
+    if (action === "Uninstall") await visible(dialog.getByText(/Project and Session data/));
+    await both(action.toLowerCase());
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+  }
+  for (const mode of ["first", "stopped"]) {
+    await page.evaluate(mode => sessionStorage.setItem("local-test", mode), mode);
+    await page.reload();
+    await visible(button(mode === "first" ? "Set up & connect" : "Start & connect"));
+    if (mode === "first") await visible(page.getByText("Choose your first control plane"));
+    await both(mode);
+  }
+  await button("Start & reconnect").click();
+  await trigger.getByText("This machine", { exact: true }).waitFor();
+  console.log(size + " passed local setup, switch, service confirmations and recovery in dark and light");
+}
+
 async function main() {
   function workspace() {
     const task = sessionScenario();
     task.start();
     return showcaseScenario(task, { machine: "gpu-box-01-prod-01-accelerator-remote-machine", model: "gpt-5.4-codex-2026-03-05" });
   }
+  await eachWindow(() => {
+    const control = workspace();
+    control.controlHostName = localHost;
+    control.controlVersion = "0.1.3";
+    return control;
+  }, checkLocal, async page => { await page.addInitScript(localFixture, localHost); },
+  ["800x600", "1024x720", "1280x800", "1440x900"]);
   for (const count of [1, 10]) {
     await eachWindow(() => brokenImports(count), (page, size) => checkBrokenImports(page, size, count),
       undefined, ["800x600", "1280x800"]);

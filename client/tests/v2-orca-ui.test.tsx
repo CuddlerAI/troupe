@@ -357,8 +357,10 @@ async function mountWorkspace(
   scenario: ReturnType<typeof v2Scenario>,
   desktop = createDesktop(),
   terminals = createTerminals().terminals,
+  defaults?: Record<string, string>,
 ) {
   page.localStorage.clear();
+  if (defaults) page.localStorage.setItem("troupe.roleDefaultModels", JSON.stringify(defaults));
   const client = new ControlClient(scenario.control.open, "desk", 5);
   t.after(() => act(async () => client.stop()));
   client.start();
@@ -2073,6 +2075,7 @@ test("Project creation resolves stale Manager and Role selections against the la
   const scenario = v2Scenario();
   const legacy: CliProfile = { id: "legacy", config: { cli: "agy", name: "Legacy", model: "legacy", flags: [] } };
   const bound: CliProfile = { id: "bound", config: { cli: "codex", name: "Bound", model: "gpt", machineId: sshWorker.id, flags: [] } };
+  scenario.storeMachine(sshWorker);
   scenario.storeProfile(legacy);
   scenario.storeProfile(bound);
   scenario.storeRole({ id: "role:rd", config: { name: "RD", instructions: "", writesCode: true } });
@@ -2082,11 +2085,10 @@ test("Project creation resolves stale Manager and Role selections against the la
   await scenario.control.until(() => client.store.getState().status === "connected");
   const offline = { ...sshWorker, connection: "offline" as const };
   const cases = [
-    { machines: [offline], profiles: [legacy, bound], profile: bound.id, machineId: "machine:raw-control" },
+    { machines: [offline], profiles: [legacy, bound], profile: legacy.id, machineId: "machine:raw-control" },
     { machines: [sshWorker], profiles: [legacy], profile: legacy.id, machineId: sshWorker.id },
     { machines: [offline], profiles: [legacy], profile: legacy.id, machineId: "machine:raw-control" },
     { machines: [], profiles: [bound, legacy], profile: legacy.id, machineId: "machine:raw-control" },
-    { machines: [], profiles: [bound], profile: bound.id, machineId: "machine:raw-control" },
   ];
   for (const { machines, profiles, profile, machineId } of cases) {
     const snapshot = { ...client.store.getState().snapshot, machines, cliProfiles: profiles };
@@ -2104,6 +2106,12 @@ test("Project creation resolves stale Manager and Role selections against the la
     assert.deepEqual([...scenario.teams.values()].at(-1)!.config.roles[0].cliOrder, [profile]);
     assert.deepEqual([...scenario.managers.values()].at(-1)!.config.cliOrder, [profile]);
   }
+  const noLocal = { ...client.store.getState().snapshot, machines: [], cliProfiles: [bound] };
+  const before = scenario.requests("project.create").length;
+  await assert.rejects(submitCreateProject(client, noLocal, "machine:raw-control", {
+    ...initialProjectDraft(noLocal), dirPath: "/srv/notes",
+  }), /Cross-Machine|Machines & Models/);
+  assert.equal(scenario.requests("project.create").length, before);
 });
 
 test("Project Source stays on the chosen repository machine when the Manager selects a different CLI Profile", limit, async t => {
@@ -2123,7 +2131,7 @@ test("Project Source stays on the chosen repository machine when the Manager sel
   const sourceFields = picker.closest(".form-card")!;
   assert.match(sourceFields.textContent!, /This machine can sleep/);
   const manager = find(dialog, "button[aria-label='Manager model']");
-  assert.match(manager.textContent!, /server-model/);
+  assert.match(manager.textContent!, /desktop-model/);
   await click(manager);
   const groups = () => all(dialog, "[aria-label='Manager model'] [role='group']").map(group => group.getAttribute("aria-label"));
   assert.deepEqual(groups(), ["Remote Mac (Source)", "worker"]);
@@ -2756,7 +2764,7 @@ test("New Project summary prompts for missing fields and uses the Manager model 
   await type(folder, "/");
   assert.equal(summary(), "Enter a project name");
   await type(folder, "/srv/demo");
-  assert.equal(summary(), "demo · fast-model");
+  assert.equal(summary(), "demo · deep-model");
   await click(manager);
   await click(find(modal, "[role='option']", "-p custom"));
   assert.equal(find(manager, ".flag-chip").textContent, "-p custom");
@@ -6176,4 +6184,319 @@ test("Machines & Models appends launch flags in custom-named variant test toasts
   await click(find(sharedRow, "button", /^Remove$/));
   assert.ok(confirmationDialog().textContent?.includes('Remove "Shared Lab · --verbose" from the shared model list?'));
   await answerConfirmation(false);
+});
+
+function plainScenario() {
+  const scenario = v2Scenario();
+  scenario.storeMachine(sshWorker);
+  scenario.storeMachine({ ...sshWorker, id: "machine:source", hcMachineId: "alias", address: { kind: "control" }, config: { name: "Source", canSleep: false } });
+  for (const [id, machineId, model, reasoning] of [
+    ["worker-high", sshWorker.id, "gpt", "high"],
+    ["source-low", "machine:source", "gpt", "low"],
+    ["source-high", "machine:alias", "gpt", "high"],
+  ]) scenario.storeProfile({ id, config: { name: id, cli: "codex", flags: [], machineId, model, reasoning } });
+  scenario.storeRole({ id: "role:rd", config: { name: "RD", instructions: "" } });
+  return scenario;
+}
+
+test("Plain folder keeps locked models visible, explains rejected clicks and allows Git selection", limit, async t => {
+  const scenario = plainScenario();
+  scenario.control.handle("project.probeDirectory", ({ path }) => ({ exists: true, kind: path === "/git" ? "git" : "plain" }));
+  const { view } = await mountWorkspace(t, scenario);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  const folder = find(dialog, "#project-folder-input");
+  await type(folder, "/notes");
+  await until(view, () => dialog.textContent!.includes("Plain folder mode"));
+  const manager = find(dialog, "button[aria-label='Manager model']");
+  const original = manager.textContent;
+  await click(manager);
+  const group = find(dialog, "[role='group'][aria-label='worker']");
+  assert.match(group.textContent!, /Requires Git/);
+  assert.match(group.textContent!, /Plain folder on Source cannot run on worker\./);
+  const locked = find(group, "[role='option'][aria-disabled='true']");
+  assert.ok(locked.querySelector("svg"));
+  assert.equal(dialog.querySelectorAll("[role='option']:not([aria-disabled='true'])").length, 2);
+  await click(locked);
+  assert.equal(manager.textContent, original);
+  assert.equal(manager.getAttribute("aria-expanded"), "true");
+  assert.match(find(group, "[role='status']").textContent!, /Git/);
+  await click(manager);
+  await type(folder, "/git");
+  await until(view, () => dialog.textContent!.includes("Git repository detected"));
+  await click(manager);
+  assert.equal(dialog.querySelectorAll("[role='option'][aria-disabled='true']").length, 0);
+  await click(find(dialog, "[role='group'][aria-label='worker'] [role='option']"));
+  assert.match(manager.textContent!, /worker/);
+});
+
+test("Plain folder aligns Manager and selected Roles by model and tier on probe and source change", limit, async t => {
+  const scenario = plainScenario();
+  const { view } = await mountWorkspace(t, scenario);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  const manager = find(dialog, "button[aria-label='Manager model']");
+  assert.match(manager.textContent!, /Source/);
+  await click(find(dialog, ".role-toggle", "RD"));
+  const rd = find(dialog, "button[aria-label='RD model']");
+  for (const trigger of [manager, rd]) {
+    await click(trigger);
+    await click(find(dialog, "[role='group'][aria-label='worker'] [role='option']"));
+  }
+  await type(find(dialog, "#project-folder-input"), "/notes");
+  await until(view, () => dialog.textContent!.includes("Plain folder mode"));
+  for (const trigger of [manager, rd]) assert.match(trigger.textContent!, /high.*Source/);
+  assert.match(dialog.textContent!, /Locked to Source/);
+  const dismiss = () => find<HTMLButtonElement>(dialog, "button[aria-label='Dismiss alignment notice']");
+  await click(dismiss());
+  assert.equal(dismiss().closest("[role='status']")?.getAttribute("aria-hidden"), "true");
+  assert.equal(dismiss().disabled, true);
+  await type(find(dialog, "#run-machine-select"), sshWorker.id);
+  assert.equal(dismiss().disabled, false);
+  for (const trigger of [manager, rd]) assert.match(trigger.textContent!, /high.*worker/);
+  await click(find(dialog, "button", "Create & Start Chat"));
+  await until(view, () => scenario.requests("session.create").length === 1);
+  assert.deepEqual([...scenario.managers.values()][0].config.cliOrder, ["worker-high"]);
+  assert.deepEqual([...scenario.teams.values()][0].config.roles[0].cliOrder, ["worker-high"]);
+});
+
+test("Plain folder blocks both submit paths without a source model and recovers when one is enabled", limit, async t => {
+  const scenario = plainScenario();
+  const { view, client } = await mountWorkspace(t, scenario);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  await type(find(dialog, "#project-folder-input"), "/notes");
+  await until(view, () => dialog.textContent!.includes("Plain folder mode"));
+  const snapshot = client.store.getState().snapshot;
+  const draft = { ...initialProjectDraft(snapshot), dirPath: "/notes", useDefaultManagerModel: false, managerModelId: "worker-high" };
+  await assert.rejects(submitCreateProject(client, snapshot, null, draft), /Cross-Machine/);
+  await assert.rejects(submitCreateProject(client, snapshot, null, { ...draft, managerModelId: "source-low",
+    teamMembers: [{ roleId: "role:rd", modelId: "worker-high", count: 0 }] }), /Cross-Machine/);
+  await act(async () => {
+    for (const id of ["source-low", "source-high"]) await client.call("cliProfile.delete", { id });
+  });
+  const submit = find<HTMLButtonElement>(dialog, "button", "Create & Start Chat");
+  assert.equal(submit.disabled, true);
+  assert.match(dialog.textContent!, /No models enabled on Source/);
+  assert.ok(find(dialog, "button", "Configure models"));
+  const latest = client.store.getState().snapshot;
+  await assert.rejects(submitCreateProject(client, latest, null, draft), /Machines & Models/);
+  assert.deepEqual(scenario.requests("project.create"), []);
+  await act(async () => scenario.storeProfile({ id: "generic", config: { cli: "codex", name: "Generic", model: "any", flags: [] } }));
+  assert.equal(submit.disabled, false);
+  await click(submit);
+  await until(view, () => scenario.requests("session.create").length === 1);
+  assert.deepEqual([...scenario.managers.values()][0].config.cliOrder, ["generic"]);
+});
+
+test("Plain folder explains a matched global Role default without changing the global setting", limit, async t => {
+  const scenario = plainScenario();
+  const defaults = { "role:rd": "worker-high" };
+  const { view } = await mountWorkspace(t, scenario, undefined, undefined, defaults);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  await type(find(dialog, "#project-folder-input"), "/notes");
+  await until(view, () => dialog.textContent!.includes("Plain folder mode"));
+  await click(find(dialog, ".role-toggle", "RD"));
+  const row = find(dialog, ".project-team-role");
+  assert.match(row.textContent!, /Global default.*worker.*matched.*Source/);
+  const trigger = find(row, "button[aria-label='RD model']");
+  assert.match(trigger.textContent!, /high.*Source/);
+  await click(trigger);
+  await click(find(dialog, "[role='option']", "source-low"));
+  assert.doesNotMatch(row.textContent!, /Global default/);
+  assert.deepEqual(JSON.parse(page.localStorage.getItem("troupe.roleDefaultModels")!), defaults);
+});
+
+test("Plain folder settings block saving legacy Manager and Role fallback orders until aligned", limit, async t => {
+  const { scenario, project, manager, member, team, deep, fast, spare } = projectSettingsScenario();
+  scenario.storeProject({ ...project, directoryKind: "plain" });
+  scenario.control.handle("project.update", ({ config }) => ({ ...project, directoryKind: "plain", config }));
+  scenario.storeManager({ ...manager, config: { ...manager.config, cliOrder: [deep.id, spare.id] } });
+  const { dialog, tab, save } = await openProjectSettings(t, scenario);
+  const submit = find<HTMLButtonElement>(dialog, "button", "Save changes");
+  assert.equal(submit.disabled, true);
+  await type(find(dialog, "input[name='name']"), "Local");
+  await save();
+  assert.deepEqual(scenario.requests("project.update"), []);
+  assert.match(find(dialog, "[role='alert']").textContent!, /Manager.*Team/);
+  const trigger = find(dialog, "button[aria-label='Manager model']");
+  assert.equal(trigger.getAttribute("aria-invalid"), "true");
+  await click(trigger);
+  await click(find(dialog, "[role='option'][aria-disabled=true]"));
+  await click(trigger);
+  await click(find(dialog, "button", "Align models to worker"));
+  assert.equal(submit.disabled, false);
+  await tab("Team & roles");
+  const reviewer = find(dialog, "button[aria-label='Reviewer model']");
+  await click(reviewer);
+  assert.match(find(dialog, "[role='option'][aria-disabled=true]").textContent!, /deep-model/);
+  await click(reviewer);
+  await save();
+  assert.deepEqual(scenario.requests("team.update"), [{ id: team.id, config: { ...team.config,
+    roles: [{ ...member, cliOrder: [fast.id, spare.id] }] } }]);
+  assert.deepEqual(scenario.requests("manager.update"), [{ id: manager.id, config: { ...manager.config, cliOrder: [fast.id, spare.id] } }]);
+});
+
+function plainRecoveryScenario() {
+  const { scenario, session, project, team, deep, fast } = roleConfigScenario();
+  const match = { id: "profile:match", config: { ...deep.config, machineId: "machine:primary" } };
+  scenario.storeProfile(match);
+  scenario.storeProject({ ...project, directoryKind: "plain" });
+  const manager: Manager = { id: session.managerId, projectId: project.id, config: {
+    name: "Manager", defaultTeamId: team.id, cliOrder: [deep.id, fast.id], scope: "Review", handbook: "Read first",
+  } };
+  scenario.storeManager(manager);
+  const blocked = session.update({ currentProfileId: deep.id, managerMachineId: "machine:remote", managerTerminal: null,
+    conversationState: { kind: "stopped" }, managerState: { kind: "known", activity: { kind: "blocked", reason: "error",
+      message: "Startup failed: Cross-Machine execution requires a Git repository", actions: ["relaunch"] } } });
+  scenario.storeSession(blocked);
+  return { scenario, session, blocked, match, manager, fast, deep, project };
+}
+
+test("Plain folder Chat locks both switchers and updates the Manager before relaunching with the nearest model", limit, async t => {
+  const { scenario, blocked, match, manager, fast } = plainRecoveryScenario();
+  const { view } = await mountWorkspace(t, scenario);
+  assert.doesNotMatch(view.textContent!, /Relaunch Manager/);
+  const card = find(view, "[aria-label='Recover Manager']");
+  assert.match(find(card, "button[aria-label='Recovery model']").textContent!, /deep-model.*worker/);
+  assert.equal(find<HTMLInputElement>(card, "input[type=checkbox]").checked, true);
+  for (const label of ["Switch CLI Profile for Manager", "Manager model", "Recovery model"]) {
+    const trigger = find(view, "button[aria-label='" + label + "']");
+    await click(trigger);
+    const list = find(document.body, "[role='listbox'][aria-label='" + label + "']");
+    const locked = find(list, "[role='option'][aria-disabled=true]");
+    await click(locked);
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    await click(trigger);
+  }
+  assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+  const release = scenario.control.hold("manager.update");
+  const recover = find<HTMLButtonElement>(card, "button", "Switch to worker & Relaunch");
+  await click(recover);
+  assert.equal(recover.disabled, true);
+  assert.deepEqual(scenario.requests("manager.update"), [{ id: manager.id, config: { ...manager.config, cliOrder: [match.id, fast.id] } }]);
+  assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+  await act(async () => release());
+  await until(view, () => scenario.requests("cliProfile.switch").length > 0);
+  assert.deepEqual(scenario.requests("cliProfile.switch"), [{ target: { kind: "manager", sessionId: blocked.id }, profileId: match.id }]);
+  assert.deepEqual(scenario.requests("session.relaunch"), []);
+});
+
+test("Plain folder Chat allows a one-time model choice", limit, async t => {
+  const { scenario, fast, blocked } = plainRecoveryScenario();
+  const { view } = await mountWorkspace(t, scenario);
+  const card = find(view, "[aria-label='Recover Manager']");
+  const recover = find(card, "button", "Switch to worker & Relaunch");
+  const update = find(card, "input[type=checkbox]");
+  await click(find(card, "button[aria-label='Recovery model']"));
+  await click(find(document.body, "[role='option']", "fast-model"));
+  await click(update);
+  await click(recover);
+  assert.deepEqual(scenario.requests("manager.update"), []);
+  assert.deepEqual(scenario.requests("cliProfile.switch"), [{ target: { kind: "manager", sessionId: blocked.id }, profileId: fast.id }]);
+});
+
+test("Plain folder Chat handles failed updates and drops obsolete switches", limit, async t => {
+  const { scenario, session } = plainRecoveryScenario();
+  const { view } = await mountWorkspace(t, scenario);
+  const card = find(view, "[aria-label='Recover Manager']");
+  const recover = find(card, "button", "Switch to worker & Relaunch");
+  scenario.control.handle("manager.update", () => { throw new FakeRpcError("Configuration changed", -32602); });
+  await click(recover);
+  await until(view, () => view.textContent!.includes("Configuration changed"));
+  assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+  scenario.control.handle("manager.update", ({ id, config }) => ({ id, projectId: session.projectId, config }));
+  const release = scenario.control.hold("manager.update");
+  await click(recover);
+  await act(async () => session.update({ managerState: { kind: "known", activity: { kind: "idle" } } }));
+  assert.equal(card.isConnected, false);
+  await act(async () => release());
+  assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+});
+
+for (const outcome of ["success", "failure", "left Session"]) {
+  test(`Plain folder Chat reports a switch after the recovery card unmounts: ${outcome}`, limit, async t => {
+    const { scenario, session, blocked, deep, match } = plainRecoveryScenario();
+    if (outcome === "left Session") scenario.storeSession({ ...blocked, id: "session:other", name: "Other task" });
+    scenario.control.handle("cliProfile.switch", () => {
+      if (outcome === "failure") throw new FakeRpcError("Switch failed after launch", -32602);
+      return null;
+    });
+    const { view } = await mountWorkspace(t, scenario);
+    const card = find(view, "[aria-label='Recover Manager']");
+    const release = scenario.control.hold("cliProfile.switch");
+    await click(find(card, "button", "Switch to worker & Relaunch"));
+    await until(view, () => scenario.requests("cliProfile.switch").length === 1);
+    await act(async () => session.update({ managerState: { kind: "switching", cause: "manual", from: deep.id, to: match.id } }));
+    assert.equal(card.isConnected, false);
+    if (outcome === "left Session") await click(find(view, ".tree-task-row", "Other task"));
+    await act(async () => release());
+    if (outcome === "failure") assert.equal(find(view, ".inline-alert").textContent, "Switch failed after launch");
+    else if (outcome === "success") assert.match(find(view, ".toast-item").textContent!, /Manager switched to worker.*deep-model/);
+    else {
+      assert.ok(find(view, "[aria-label='Session Other task']"));
+      assert.doesNotMatch(view.textContent!, /Manager switched to/);
+    }
+  });
+}
+
+test("Plain folder Chat with no local models links to Machines & Models and never retries", limit, async t => {
+  const { scenario, match, fast } = plainRecoveryScenario();
+  for (const id of [match.id, fast.id]) scenario.publish({ resource: "cliProfile", value: {
+    id, config: { name: id, model: "test", flags: [], machineId: "machine:remote", cli: "codex" },
+  } });
+  const { view } = await mountWorkspace(t, scenario);
+  const card = find(view, "[aria-label='Recover Manager']");
+  assert.match(card.textContent!, /No models enabled on worker/);
+  assert.doesNotMatch(view.textContent!, /Relaunch Manager|& Relaunch/);
+  await click(find(card, "button", "Configure models"));
+  assert.ok(find(view, ".machines-models[aria-label='Machines & Models']"));
+  assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+});
+
+test("Plain folder Chat skips an unavailable CLI and can recover a Session with no current profile", limit, async t => {
+  const { scenario, session, match, fast } = plainRecoveryScenario();
+  const blocked = session.update({ currentProfileId: null });
+  scenario.storeSession(blocked);
+  scenario.storeProfile({ ...match, config: { ...match.config, cli: "claude" } });
+  scenario.storeMachine({ ...sshWorker, id: "machine:primary", hcMachineId: "primary",
+    cliHealth: [{ cli: "claude", versionStatus: "missing", login: "unknown" }] });
+  const { view } = await mountWorkspace(t, scenario);
+  const card = find(view, "[aria-label='Recover Manager']");
+  assert.match(find(card, "button[aria-label='Recovery model']").textContent!, /fast-model/);
+  await click(find(card, "button", "Switch to worker & Relaunch"));
+  await until(view, () => scenario.requests("cliProfile.switch").length > 0);
+  assert.deepEqual(scenario.requests("cliProfile.switch"), [{ target: { kind: "manager", sessionId: blocked.id }, profileId: fast.id }]);
+});
+
+test("Plain folder Pane switchers enforce the frozen profile binding in the grid and instance", limit, async t => {
+  const { scenario, project, deep } = startRoleConfigWorktree();
+  scenario.storeProject({ ...project, directoryKind: "plain" });
+  scenario.storeProfile({ ...deep, config: { ...deep.config, machineId: "machine:primary" } });
+  const { view } = await mountWorkspace(t, scenario);
+  await expandTeam(view);
+  await click(find(view, "button.tree-role-row", "Reviewer"));
+  async function checkSwitcher() {
+    const trigger = find(view, "button[aria-label='Switch CLI Profile for Reviewer-1']");
+    await click(trigger);
+    const list = find(document.body, "[role='listbox'][aria-label='Switch CLI Profile for Reviewer-1']");
+    await click(find(list, "[role='option'][aria-disabled=true]", "deep-model"));
+    assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(scenario.requests("cliProfile.switch"), []);
+    await click(trigger);
+  }
+  await checkSwitcher();
+  await click(find(view, ".mosaic-tile:first-child button", "Focus"));
+  await checkSwitcher();
+});
+
+test("Plain folder accepts profiles bound to the control Machine before its inventory arrives", limit, async t => {
+  const scenario = v2Scenario();
+  scenario.storeProfile({ id: "remote", config: { cli: "codex", name: "Remote", model: "remote", flags: [], machineId: "machine:other" } });
+  scenario.storeProfile({ id: "local", config: { cli: "codex", name: "Local", model: "local", flags: [], machineId: "machine:control" } });
+  const { view } = await mountWorkspace(t, scenario);
+  const dialog = find(view, "dialog.ob-dialog[open]");
+  await type(find(dialog, "#project-folder-input"), "/notes");
+  await until(view, () => dialog.textContent!.includes("Plain folder mode"));
+  assert.equal(find<HTMLButtonElement>(dialog, "button", "Create & Start Chat").disabled, false);
+  await click(find(dialog, "button", "Create & Start Chat"));
+  await until(view, () => scenario.requests("session.create").length === 1);
+  assert.deepEqual([...scenario.managers.values()][0].config.cliOrder, ["local"]);
 });

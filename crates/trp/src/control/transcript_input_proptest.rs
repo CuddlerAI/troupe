@@ -46,13 +46,16 @@ fn dirty_jsonl_recovers_at_newline_and_keeps_the_unfinished_record() {
                 let complete_lines = dirty.len() as u64;
                 dirty.extend_from_slice(&message.as_bytes()[..cut]);
                 let before = cursor(&tx, &transcript).unwrap();
-                let consumed = store_chunk(&tx, &transcript, &before, &dirty, false).unwrap();
+                let consumed = store_chunk(&tx, &transcript, &before, &dirty, false)
+                    .unwrap()
+                    .expect("active transcript");
                 prop_assert_eq!(consumed, complete_lines);
                 let after = cursor(&tx, &transcript).unwrap();
                 prop_assert_eq!(after.offset, complete_lines);
                 let valid = format!("{message}\n");
-                let consumed =
-                    store_chunk(&tx, &transcript, &after, valid.as_bytes(), false).unwrap();
+                let consumed = store_chunk(&tx, &transcript, &after, valid.as_bytes(), false)
+                    .unwrap()
+                    .expect("active transcript");
                 prop_assert_eq!(consumed, valid.len() as u64);
                 let content = entries(&tx);
                 prop_assert_eq!(
@@ -115,14 +118,18 @@ fn full_chunk_skips_oversized_line_through_the_next_newline() {
     let tx = store.db.transaction().unwrap();
     let before = cursor(&tx, &transcript).unwrap();
     let oversized = vec![b'x'; READ_LIMIT];
-    let consumed = store_chunk(&tx, &transcript, &before, &oversized, true).unwrap();
+    let consumed = store_chunk(&tx, &transcript, &before, &oversized, true)
+        .unwrap()
+        .expect("active transcript");
     assert_eq!(consumed, READ_LIMIT as u64);
     let after = cursor(&tx, &transcript).unwrap();
     assert!(after.skipping);
     assert_eq!(after.offset, consumed);
     let tail = b"{\"type\":\"assistant\",\"message\":{\"content\":\"still oversized\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":\"next\"}}\n";
     assert_eq!(
-        store_chunk(&tx, &transcript, &after, tail, false).unwrap(),
+        store_chunk(&tx, &transcript, &after, tail, false)
+            .unwrap()
+            .expect("active transcript"),
         tail.len() as u64
     );
     let recovered = cursor(&tx, &transcript).unwrap();

@@ -111,8 +111,8 @@ export function LivePaneScreen({
   </div>;
 }
 
-function PaneLeaf({ pane, profiles, machineName, roleName, switched, terminals, selected, zoomed, archived, parent, switcher, handoff, onSelect, onZoom, onEdit, onRelaunch, onNextLevel, onClose, onResume, onResumeAutomatic }: {
-  pane: Pane; profiles: CliProfile[]; machineName: string; roleName?: string; switched?: string; terminals: Terminals; selected: boolean; zoomed: boolean; archived: boolean; parent?: Path; switcher?: ReactNode; handoff?: ReactNode;
+function PaneLeaf({ pane, profiles, machineName, roleName, switched, terminals, selected, zoomed, archived, editable, parent, switcher, handoff, onSelect, onZoom, onEdit, onRelaunch, onNextLevel, onClose, onResume, onResumeAutomatic }: {
+  pane: Pane; profiles: CliProfile[]; machineName: string; roleName?: string; switched?: string; terminals: Terminals; selected: boolean; zoomed: boolean; archived: boolean; editable: boolean; parent?: Path; switcher?: ReactNode; handoff?: ReactNode;
   onClose?: () => void; onResume(): void; onResumeAutomatic(): void; onNextLevel(): void; onRelaunch(): void; onSelect(): void; onZoom(): void; onEdit(edit: (layout: Layout, path: Path) => Layout, path: Path): void;
 }) {
   const terminal = terminals.pool.terminal(pane.id);
@@ -137,11 +137,11 @@ function PaneLeaf({ pane, profiles, machineName, roleName, switched, terminals, 
       {size && <small>{size.cols}×{size.rows}</small>}
       {note && <span role="status">{note}</span>}
       <span className="pane-actions">
-        {manual && <button type="button" onClick={onResumeAutomatic}>Return to auto</button>}
+        {editable && manual && <button type="button" onClick={onResumeAutomatic}>Return to auto</button>}
         {onClose && <button type="button" onClick={onClose}>Close pane</button>}
-        {!archived && offersAction(pane.state, "resume") && <button type="button" onClick={onResume}>Resume</button>}
-        {!archived && offersAction(pane.state, "relaunch") && <button type="button" onClick={onRelaunch}>Relaunch</button>}
-        {!archived && offersAction(pane.state, "nextLevel") && <button type="button" onClick={onNextLevel}>Next tier</button>}
+        {editable && offersAction(pane.state, "resume") && <button type="button" onClick={onResume}>Resume</button>}
+        {editable && offersAction(pane.state, "relaunch") && <button type="button" onClick={onRelaunch}>Relaunch</button>}
+        {editable && offersAction(pane.state, "nextLevel") && <button type="button" onClick={onNextLevel}>Next tier</button>}
         {parent && !zoomed && <button type="button" onClick={() => onEdit(swap, parent)} aria-label={`Swap ${pane.name}`}>Swap</button>}
         {parent && !zoomed && <button type="button" onClick={() => onEdit(flip, parent)} aria-label={`Flip split for ${pane.name}`}>Flip</button>}
         <button type="button" aria-pressed={zoomed} onClick={onZoom}>{zoomed ? "Restore" : "Zoom"}</button>
@@ -186,28 +186,52 @@ export function usePaneTargets(targets: PaneTarget[]) {
   return targets;
 }
 
-export function WorktreeTerminals({ client, worktree, panes, machines, roles, terminals }: {
-  client: Pick<ControlClient, "call" | "store">; worktree: Worktree; project?: Project; panes: Pane[]; machines: Machine[]; roles: Role[]; terminals: Terminals;
-}) {
-  const { pool, storage } = terminals;
-  const { confirm, dialog } = useConfirmDialog();
-  const [local, setLocal] = useState(() => readLocal(storage, worktree.id));
-  const [draft, setDraft] = useState<Layout>();
-  const [error, setError] = useState("");
+function useWorktreePanes({ client, worktree, panes, machines, terminals }: WorktreeTerminalProps) {
+  const { pool } = terminals;
   useSyncExternalStore(pool.subscribe, pool.version, () => 0);
   const notices = useSyncExternalStore(client.store.subscribe, () => client.store.getState().notices, () => client.store.getState().notices);
   const controlMachineId = useControlMachineId(client);
   const mine = panes.filter(pane => pane.worktreeId === worktree.id);
-  const archived = worktree.archiveProgress.status === "completed";
+  const readPhase = () => client.store.getState().snapshot.sessions.find(s => s.id === worktree.sessionId)?.phase;
+  const phase = useSyncExternalStore(client.store.subscribe, readPhase, readPhase);
+  const archived = phase === "archived" || worktree.archiveProgress.status === "completed";
+  const editable = !archived && phase !== "abandoning" && !archiving(worktree.archiveProgress);
   const targets: PaneTarget[] = mine.flatMap(pane => pane.terminal && !archived ? [{
     paneId: pane.id, hcTerminalId: pane.terminal.hcTerminalId,
     hcMachineId: machines.find(machine => machine.id === pane.terminal!.machineId)?.hcMachineId ?? null,
   }] : []);
   const paneTargets = usePaneTargets(targets);
   useLayoutEffect(() => pool.show(worktree.id, paneTargets), [pool, worktree.id, paneTargets]);
-  useEffect(() => () => pool.conceal(worktree.id), [pool, worktree.id]);
+  useConcealPanePool(pool, worktree.id);
+  return { mine, archived, editable, notices, controlMachineId };
+}
+
+export function useConcealPanePool(pool?: TerminalPool, worktreeId?: string) {
+  useEffect(() => {
+    if (pool && worktreeId) return () => pool.conceal(worktreeId);
+  }, [pool, worktreeId]);
+}
+
+interface WorktreeTerminalProps {
+  client: Pick<ControlClient, "call" | "store">; worktree: Worktree; project?: Project; panes: Pane[]; machines: Machine[]; roles: Role[]; terminals: Terminals;
+}
+
+export function WorktreeTerminals(props: WorktreeTerminalProps) {
+  const { client, worktree, project, machines, roles, terminals } = props;
+  const { storage } = terminals;
+  const { mine, archived, editable, notices, controlMachineId } = useWorktreePanes(props);
+  const { confirm, dialog, clear } = useConfirmDialog();
+  const [local, setLocal] = useState(() => readLocal(storage, worktree.id));
+  const [draft, setDraft] = useState<Layout>();
+  const [error, setError] = useState("");
   const saved = JSON.stringify(worktree.layout);
-  useEffect(() => setDraft(undefined), [saved]);
+  const clearFrozenDialog = editable ? undefined : clear;
+  const cancelDrag = useRef<() => void>(undefined);
+  useEffect(() => {
+    setDraft(undefined);
+    clearFrozenDialog?.();
+    return () => cancelDrag.current?.();
+  }, [saved, worktree.id, clearFrozenDialog]);
 
   function remember(change: LocalView) {
     const next = { ...local, ...change };
@@ -240,7 +264,6 @@ export function WorktreeTerminals({ client, worktree, panes, machines, roles, te
 
   const layout = draft ?? worktree.layout;
   const zoomed = leaves(layout).includes(local.zoomed ?? "") ? local.zoomed : undefined;
-  const editable = !archiving(worktree.archiveProgress);
 
   const profiles = paneProfiles(worktree, client.store.getState().snapshot.cliProfiles);
   const choices = roleChoices(worktree, roles);
@@ -250,11 +273,11 @@ export function WorktreeTerminals({ client, worktree, panes, machines, roles, te
     const role = choices.find(item => item.id === pane.role?.roleId);
     const machineName = machineLabel(machines, controlMachineId, pane.machineId);
     return <PaneLeaf key={paneId} pane={pane} profiles={profiles} machineName={machineName} roleName={role?.config.name} switched={levelNote(pane, notices, profiles)} terminals={terminals} selected={local.selected === paneId}
-      zoomed={zoomed === paneId} archived={archived} parent={editable ? parent : undefined}
-      switcher={pane.role && <ProfileSwitcher client={client} owner={pane.name} target={{ kind: "pane", paneId }}
+      zoomed={zoomed === paneId} archived={archived} editable={editable} parent={editable ? parent : undefined}
+      switcher={pane.role && <ProfileSwitcher project={project} client={client} owner={pane.name} target={{ kind: "pane", paneId }}
         machineId={pane.machineId} machines={machines} fallbackMachineId={worktree.primaryMachineId} profiles={profiles}
-        current={pane.currentProfileId} manual={!pane.automaticModel} disabled={!editable || archived || pane.state.kind === "closed"} />}
-      handoff={<PaneHandoff client={client} pane={pane} machines={machines} onOpenTerminal={target => remember({ zoomed: target.id, selected: target.id })} />}
+        current={pane.currentProfileId} manual={!pane.automaticModel} disabled={!editable || pane.state.kind === "closed"} />}
+      handoff={editable && <PaneHandoff client={client} pane={pane} machines={machines} onOpenTerminal={target => remember({ zoomed: target.id, selected: target.id })} />}
       onClose={editable ? () => void handleClosePane(pane) : undefined}
       onResume={() => { setError(""); void client.call("pane.resume", { id: paneId }).catch((e: Error) => setError(e.message)); }}
       onResumeAutomatic={() => { setError(""); void client.call("pane.resumeAutomatic", { id: paneId }).catch((e: Error) => setError(`Return to auto failed: ${e.message}`)); }}
@@ -273,11 +296,16 @@ export function WorktreeTerminals({ client, worktree, panes, machines, roles, te
       latest = resize(start, path, ratio);
       setDraft(latest);
     };
-    const done = () => {
+    const cancel = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", done);
+      cancelDrag.current = undefined;
+    };
+    const done = () => {
+      cancel();
       if (latest !== start) save(latest);
     };
+    cancelDrag.current = cancel;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", done);
     event.preventDefault();
@@ -293,7 +321,7 @@ export function WorktreeTerminals({ client, worktree, panes, machines, roles, te
   }
 
   return <section className="pane-layout" aria-label={`Worktree ${worktree.name} terminals`}>
-    {dialog}
+    {editable && dialog}
     {editable && <PaneAdder choices={choices} add={add} />}
     {mine.filter(pane => pane.state.kind === "closed").map(pane => <details key={pane.id}>
       <summary>{pane.name} · Closed</summary><pre>{pane.lastScreen ?? "Terminal unavailable; no saved screen"}</pre>

@@ -15,7 +15,7 @@
 .control-card-head h1 { font-size: var(--text-xl); margin: 0 0 2px; }
 .control-card-head > button { flex: none; }
 .control-editor { display: grid; gap: 14px; }
-.control-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--background); border-radius: var(--radius-md); }
+.control-tabs { display: flex; white-space: nowrap; gap: 2px; padding: 3px; background: var(--background); border-radius: var(--radius-md); }
 .control-tabs button { flex: 1 1 auto; padding: 5px 8px; border-radius: var(--radius-sm); color: var(--muted-foreground); }
 .control-tabs button[aria-selected="true"] { background: var(--secondary); color: var(--foreground); }
 .control-editor [role="tabpanel"] > p, .control-row small { color: var(--muted-foreground); }
@@ -166,4 +166,87 @@
 @media (max-width: 540px) {
   .control-fields { grid-template-columns: 1fr; }
   .connection-card.control-card { padding: 14px; }
+}
+.local-panel {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--hover-subtle);
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.local-heading, .local-title, .local-notes > div, .local-issue strong, .local-pairing, .local-service-actions,
+.local-service-actions span, .local-progress > div, .local-progress li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.local-heading { gap: 12px; }
+.local-heading > div { flex: 1; min-width: 0; }
+.local-heading > button, .local-icon { flex: none; }
+.local-heading code { font: var(--text-xs)/1.4 var(--font-mono); }
+.local-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: var(--secondary);
+}
+.local-title {
+  flex-wrap: wrap;
+  color: var(--foreground);
+  font-size: var(--text-lg);
+  margin-bottom: 2px;
+}
+.local-notes {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: grid;
+  gap: 4px;
+}
+.local-pairing, .local-notes > div { align-items: flex-start; color: var(--muted-foreground); font-size: var(--text-xs); }
+.local-notes .troupe-icon, .local-pairing .troupe-icon { flex: none; margin-top: 1px; }
+.local-confirm, .local-issue, .local-progress {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--background);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+.local-confirm strong, .local-progress strong { color: var(--foreground); }
+.local-issue { border-color: color-mix(in srgb, var(--red) 36%, transparent); }
+.local-issue strong, .local-service-actions .btn-danger-ghost { color: var(--red-foreground); }
+.local-issue code { background: var(--secondary); padding: 6px 8px; border-radius: var(--radius-sm); user-select: text; }
+.local-progress > div { justify-content: space-between; }
+.local-progress ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.local-progress li { padding-top: 4px; border-top: 3px solid var(--border-strong); font-size: var(--text-xs); gap: 4px; }
+.local-progress .current { color: var(--blue-foreground); border-color: var(--blue); }
+.local-progress .done { color: var(--green-foreground); border-color: var(--green); }
+.remote-empty { border: 1px dashed var(--border-strong); border-radius: var(--radius-md); padding: 12px; font-size: var(--text-sm); }
+.remote-heading { font-size: var(--text-sm); margin: 16px 0 8px; font-weight: 600; }
+.remote-heading span { font-size: var(--text-xs); color: var(--muted-foreground); margin-left: 4px; font-weight: 400; }
+.local-service-actions { flex-wrap: wrap; border-block: 1px solid var(--border); padding-block: 8px; }
+.local-service-actions > span { margin-right: auto; color: var(--muted-foreground); font-size: var(--text-sm); flex-wrap: wrap; }
+.local-trigger .control-host { display: block; color: var(--muted-foreground); }
+.local-trigger .control-labels { flex-wrap: nowrap; gap: 4px; }
+@container control-trigger (width < 172px) {
+  .local-trigger .control-labels { font-size: var(--text-xs); gap: 2px; }
+}
+@container control-trigger (width < 168px) {
+  .local-trigger .control-labels { display: grid; height: auto; gap: 0; line-height: 1.2; }
+}
+@container sidebar-window-bar (width < 174px) {
+  .local-trigger { position: relative; height: 36px; padding: 0; gap: 0; }
+  .local-trigger .control-labels { text-align: center; letter-spacing: -0.03em; }
+  .local-trigger [role="status"] { font-weight: 500; letter-spacing: -0.03em; }
+  .local-trigger .control-dot, .local-trigger > .troupe-icon { position: absolute; bottom: 4px; height: 14px; }
+  .local-trigger .control-dot { left: 4px; }
+  .local-trigger > .troupe-icon { right: 2px; }
 }

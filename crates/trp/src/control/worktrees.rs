@@ -102,7 +102,7 @@ fn layout(ids: &[PaneId]) -> Option<Layout> {
 }
 pub(super) fn first_machine(
     state: &State,
-    project_primary: &MachineId,
+    project: &Project,
     worktree_primary: &MachineId,
     profiles: &[CliProfile],
     order: &[CliProfileId],
@@ -111,16 +111,24 @@ pub(super) fn first_machine(
         .iter()
         .any(|p| p.config.machine_id.is_some() && order.contains(&p.id))
     {
-        project_primary
+        &project.config.primary_machine_id
     } else {
         worktree_primary
     };
-    Ok(profile_order::select(state, fallback, profiles, order, 0)?
+    let machine = profile_order::select(state, fallback, profiles, order, 0)?
         .selected
         .map_or(fallback, |(_, p)| {
             troupe_contract::config::resolve_profile_machine(&p.config, fallback)
-        })
-        .clone())
+        });
+    Ok(if machine != worktree_primary
+        && projects::on_primary(state, worktree_primary, machine)?
+        && projects::plain_folder(state, project)?
+    {
+        worktree_primary
+    } else {
+        machine
+    }
+    .clone())
 }
 
 pub(super) async fn start(
@@ -231,7 +239,7 @@ pub(super) async fn start(
         .map(|member| {
             first_machine(
                 &s,
-                &project.config.primary_machine_id,
+                &project,
                 &primary,
                 &frozen.cli_profiles,
                 &member.cli_order,

@@ -7,6 +7,7 @@ import { prepareAppearance } from "./appearance-main";
 import { applyAppIcon } from "./app-icon-main";
 import { registerBrowser, registerSplitShortcuts } from "./browser-main";
 import { readDesktopMarkdown, type PickKind } from "./desktop-import";
+import { defaultReleaseRepo } from "./desktop-release";
 import { DesktopUpdater } from "./desktop-updater";
 import { registerDesktopUpdater } from "./desktop-updater-main";
 import type { ControlDiagnosticKind } from "./control-profiles";
@@ -16,6 +17,7 @@ import { profileIpc } from "./control-profile-ipc";
 import { registerLogin } from "./login-ipc";
 import { controlLoginCommand } from "./login-process";
 import { paneIpc } from "./pane-ipc";
+import { localControlEnv } from "./hc-session";
 import { controlCommand, controlHcCommand, processPipe } from "./process-pipe";
 import { readManagerTerminal, readPreparation } from "./read-terminal";
 import { startHerdrConnect, withDesktopRelay } from "./relay";
@@ -26,7 +28,8 @@ import type { ControlInfo } from "./generated/contract";
 import {
   controlBinding, initializeLocalControlTrp, isControlInfo, prepareControlUpgrade, readBundledBuild, refreshManagedDesktopTrp,
 } from "./trp-upgrade-main";
-import { bundledTrp, hcEnv, loginTerminal, machineIpc } from "./machine-main";
+import { LocalControl } from "./local-control-main";
+import { bundledTrp, hcEnv, installLocalHc, loginTerminal, machineIpc } from "./machine-main";
 
 type ControlPhase =
   | { phase: "handshake" }
@@ -69,16 +72,17 @@ function openWindow(iconOptions: { icon?: string }) {
   let active: {
     id: number; pipe: Pipe; lifetime: AbortController; state: ControlPhase;
   } | undefined;
-  const build = () => active?.state.phase === "bound" ? active.state.info : undefined;
-  const stopMachineLogin = loginTerminal(window, target, build);
+  const currentConnection = () => active?.state.phase === "bound"
+    ? { id: active.id, info: active.state.info, signal: active.lifetime.signal, profile: target() } : undefined;
+  const stopMachineLogin = loginTerminal(window, target, currentConnection);
   const view = window.webContents;
   registerSplitShortcuts(view);
   registerDesktopUpdater(view, new DesktopUpdater({
     currentVersion: app.getVersion(), platform: process.platform + "-" + process.arch,
     directory: app.getPath("userData"), baseUrl: process.env.TROUPE_UPDATE_BASE_URL || undefined,
+    releaseRepo: defaultReleaseRepo,
   }), shell);
-  machineIpc(view, () => active?.state.phase === "bound"
-    ? { id: active.id, info: active.state.info, signal: active.lifetime.signal, profile: target() } : undefined);
+  machineIpc(view, currentConnection);
   let diagnostic: ControlDiagnosticKind | undefined;
   const stopControlLogin = registerLogin(view, "controlLogin", input =>
     controlLoginCommand(input, profiles.getState().target, diagnostic), process.env);
@@ -88,17 +92,17 @@ function openWindow(iconOptions: { icon?: string }) {
       const profile = target();
       const command = controlHcCommand(process.env, profile);
       if (!command) throw Error("This connection has no control SSH address");
-      return processPipe(command, "Control plane hc", process.env, profile)(data, end);
+      return processPipe(command, "Control plane hc", profile?.kind === "local" ? localControlEnv(process.env) : process.env, profile)(data, end);
     },
   });
   profileIpc(view, profiles, () => {
     browser.reset();
     close();
-    panes.resetControl();
+    panes.stop();
     stopMachineLogin();
     stopControlLogin();
     diagnostic = undefined;
-  });
+  }, new LocalControl(bundledTrp, process.env, installLocalHc));
   function close() {
     active?.lifetime.abort();
     active?.pipe.close();
@@ -124,11 +128,11 @@ function openWindow(iconOptions: { icon?: string }) {
   }));
   view.ipc.handle("worktree:readPreparation", (event, address: string, worktreeId: string) => {
     if (event.senderFrame !== view.mainFrame || !active) throw Error("Control plane is not connected");
-    return readPreparation(address, worktreeId, process.env, target());
+    return readPreparation(address, worktreeId, process.env, target(), active.lifetime.signal);
   });
   view.ipc.handle("session:readManagerTerminal", (event, address: string, sessionId: string) => {
     if (event.senderFrame !== view.mainFrame || !active) throw Error("Control plane is not connected");
-    return readManagerTerminal(address, sessionId, process.env, target());
+    return readManagerTerminal(address, sessionId, process.env, target(), active.lifetime.signal);
   });
   view.ipc.handle("import:pickDesktop", async (event, kind: PickKind) => {
     if (event.senderFrame !== view.mainFrame) throw Error("Only main frame requests are accepted");
@@ -148,7 +152,8 @@ function openWindow(iconOptions: { icon?: string }) {
     close();
     try {
       const profile = target();
-      const open = processPipe(controlCommand(process.env, profile), "Control plane", hcEnv, profile);
+      const env = profile?.kind === "local" ? localControlEnv(process.env) : hcEnv;
+      const open = processPipe(controlCommand(process.env, profile, bundledTrp), "Control plane", env, profile);
       const pipe = withDesktopRelay(open, () => startHerdrConnect(process.env))(
         bytes => { if (active?.id === id) view.send("control:data", id, bytes); },
         (detail, kind) => {
@@ -175,7 +180,9 @@ function openWindow(iconOptions: { icon?: string }) {
       throw Error("The control connection changed. Retry the connection.");
     const connection = active;
     connection.state = { phase: "preparing" };
-    const plan = await prepareControlUpgrade(bundledTrp, info, hcEnv, target(), async (from, to, affected) => {
+    const profile = target();
+    const env = profile?.kind === "local" ? localControlEnv(process.env) : hcEnv;
+    const plan = await prepareControlUpgrade(bundledTrp, info, env, profile, async (from, to, affected) => {
       const message = from !== to ? `Switch the control plane from ${from} to ${to}?`
         : to === "stable" ? "Upgrade the control plane?" : `Upgrade the control plane on the ${to} channel?`;
       const detail = affected > 0 ? `${affected} other desktop ${affected === 1 ? "client is" : "clients are"} online. ` +

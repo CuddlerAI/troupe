@@ -1,25 +1,44 @@
 import { spawn } from "node:child_process";
-import { sshVerificationCommand, type ControlDiagnosticKind, type ControlProfileInput } from "./control-profiles";
+import { accessSync, constants, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { isDirectLocal, sshVerificationCommand, type ControlDiagnosticKind, type ControlTarget } from "./control-profiles";
 import { isTrpTarget, sshCommand } from "./machine-api";
 import { remoteHcEnvironment } from "./hc-session";
 import type { OpenPipe } from "./stdio";
 
 export const sshAuthFailure = /Permission denied \((?:publickey|password|keyboard-interactive|hostbased|gssapi-with-mic|none)(?:,[\w@.-]+)*\)|Too many authentication failures|No supported authentication methods|Permission denied, please try again|^[^\s:]+@[^\s:]+: Permission denied\.?$/im;
 
-export function sshAuthenticationHint(profile?: ControlProfileInput | null) {
-  const verify = profile && sshVerificationCommand(profile, "batch");
+export function sshAuthenticationHint(profile?: ControlTarget | null) {
+  const verify = profile && profile.kind !== "local" && sshVerificationCommand(profile, "batch");
   return "Configure an SSH key for the target machine." + (verify ? " Verify passwordless login with: " + verify : "");
 }
 
 type Command = [string, ...string[]];
 
-export function controlCommand(env: NodeJS.ProcessEnv, active?: ControlProfileInput): Command {
+export function localControlTrp(env: NodeJS.ProcessEnv, bundled?: string) {
+  const home = env.HOME || homedir();
+  const data = env.TROUPE_DATA_DIR ?? join(env.XDG_DATA_HOME ?? join(home, ".local/share"), "troupe");
+  for (const candidate of [join(data, "bin/trp"), join(home, ".local/bin/trp")]) {
+    if (!isAbsolute(candidate)) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return bundled ?? (process.resourcesPath ? join(process.resourcesPath, "trp") : "trp");
+}
+
+export function controlCommand(env: NodeJS.ProcessEnv, active?: ControlTarget, bundled?: string): Command {
   if (env.TROUPE_CONTROL_COMMAND) {
     const command: unknown = JSON.parse(env.TROUPE_CONTROL_COMMAND);
     if (!Array.isArray(command) || !command[0] || !command.every(arg => typeof arg === "string"))
       throw Error("TROUPE_CONTROL_COMMAND must be a JSON array containing program and arguments");
     return command as Command;
   }
+  if (isDirectLocal(env, active)) return [localControlTrp(env, bundled), "control", "connect"];
   return [...sshCommand(env, active), "trp", "control", "connect"];
 }
 
@@ -27,7 +46,8 @@ export function isLocalControlCommand(command: readonly string[]) {
   return command.length === 3 && command[0] === "trp" && command[1] === "control" && command[2] === "connect";
 }
 
-function controlBinaryCommand(action: string, args: string[], env: NodeJS.ProcessEnv, active?: ControlProfileInput): Command {
+function controlBinaryCommand(action: string, args: string[], env: NodeJS.ProcessEnv, active?: ControlTarget): Command {
+  if (isDirectLocal(env, active)) return ["sh", "-c", 'trp="$0"; ' + action, localControlTrp(env), ...args];
   const script = [
     'trp="${TROUPE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/troupe}/bin/trp"',
     '[ -x "$trp" ] || trp=trp',
@@ -37,20 +57,21 @@ function controlBinaryCommand(action: string, args: string[], env: NodeJS.Proces
   return [...sshCommand(env, active), "sh", "-c", "'" + script + "'", "trp", ...args];
 }
 
-export function binaryCommand(target: string, env: NodeJS.ProcessEnv, active?: ControlProfileInput): Command {
+export function binaryCommand(target: string, env: NodeJS.ProcessEnv, active?: ControlTarget): Command {
   if (!isTrpTarget(target)) throw Error("Unsupported binary target");
   return controlBinaryCommand('exec "$trp" machine binary "$1"', [target], env, active);
 }
 
-export function cacheBinaryCommand(target: string, digest: string, version: string, env: NodeJS.ProcessEnv, active?: ControlProfileInput): Command {
+export function cacheBinaryCommand(target: string, digest: string, version: string, env: NodeJS.ProcessEnv, active?: ControlTarget): Command {
   if (!isTrpTarget(target) || !/^[a-f0-9]{64}$/.test(digest) || !/^[a-zA-Z0-9.+-]+$/.test(version))
     throw Error("Invalid binary cache arguments");
   return controlBinaryCommand('test "$("$trp" --version)" = "trp $3" || exit 72; exec "$trp" machine cache-binary "$1" "$2"',
     [target, digest, version], env, active);
 }
 
-export function controlHcCommand(env: NodeJS.ProcessEnv, active?: ControlProfileInput): Command | undefined {
+export function controlHcCommand(env: NodeJS.ProcessEnv, active?: ControlTarget): Command | undefined {
   if (env.TROUPE_CONTROL_COMMAND) return undefined;
+  if (isDirectLocal(env, active)) return ["herdr-core", "connect"];
   const script = [remoteHcEnvironment, 'hc=$(command -v herdr-core) || hc="$HOME/.local/bin/herdr-core"', 'exec "$hc" connect'].join("; ");
   return [...sshCommand(env, active), "sh", "-c", `'${script}'`];
 }
@@ -67,7 +88,7 @@ function classify(stderr: string): ControlDiagnosticKind {
   return "other";
 }
 
-export function processPipe([program, ...args]: Command, peer = "Control plane", env?: NodeJS.ProcessEnv, profile?: ControlProfileInput): OpenPipe {
+export function processPipe([program, ...args]: Command, peer = "Control plane", env?: NodeJS.ProcessEnv, profile?: ControlTarget): OpenPipe {
   return (data, ended) => {
     const child = spawn(program, args, { stdio: "pipe", shell: false, env });
     let closed = false;
@@ -107,7 +128,7 @@ export function processPipe([program, ...args]: Command, peer = "Control plane",
       const detected = classify(full);
       if (kind !== "hostKeyChanged" && detected !== "other") kind = detected;
       diagnostic = full.slice(-512);
-      if (!stdoutSeen && profile && kind === "tailscaleAuthCheck") {
+      if (!stdoutSeen && profile && profile.kind !== "local" && kind === "tailscaleAuthCheck") {
         child.stdout.off("data", receive);
         finish("Tailscale SSH verification required");
         reap();

@@ -651,3 +651,26 @@ fn legacy_foreground_upgrade_ignores_another_service_pid() {
 fn legacy_foreground_upgrade_ignores_another_data_directory() {
     upgrade_legacy_without_service("active", false, true);
 }
+
+#[test]
+fn local_status_distinguishes_an_online_control_plane_from_an_installed_service() {
+    let core = HcSession::start().unwrap();
+    let data = core.root().join("data");
+    let control = || {
+        let mut command = core.command(TRP);
+        command
+            .env("TROUPE_DATA_DIR", &data)
+            .env("TROUPE_CONFIG_DIR", data.join("config"))
+            .arg("control");
+        command
+    };
+    let _server = support::start_command_within(&data, &mut control(), Duration::from_secs(15));
+    let output = control().args(["status", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["installed"], false);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["hcRunning"], true);
+    assert!(status["hcVersion"].as_str().is_some_and(|v| !v.is_empty()));
+    assert_eq!(status["trpVersion"], env!("CARGO_PKG_VERSION"));
+}

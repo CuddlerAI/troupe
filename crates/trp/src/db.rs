@@ -407,7 +407,43 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX worktree_delivery_prs_state ON worktree_delivery_prs(worktree, state);",
     "ALTER TABLE worktree_delivery_prs ADD COLUMN ci_status TEXT
        CHECK(ci_status IS NULL OR (state='open' AND ci_status IN ('running','failed','passed')));",
+    "UPDATE runtime_entities SET value=json_patch(value,json_object('lastActivityAt',COALESCE(
+       (SELECT json_extract(entry,'$.createdAt') FROM conversation_entries
+        WHERE session=runtime_entities.id ORDER BY position DESC LIMIT 1),
+       (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', touched_ms/1000.0, 'unixepoch')
+        FROM manager_keys WHERE session=runtime_entities.id)
+     ))) WHERE kind='session';",
+    CODEX_SESSION_ROLLOUTS,
+    "ALTER TABLE transcript_cursors ADD COLUMN codex_verified INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE manager_clis ADD COLUMN awaiting_agy_start INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE codex_agent_paths(session TEXT NOT NULL,thread_id TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(session,thread_id));
+     ALTER TABLE transcript_tools ADD COLUMN subagent_completed_ms INTEGER;
+     UPDATE transcript_tools SET subagent_completed_ms=subagent_started_ms+subagent_duration_ms
+       WHERE kind='subagent' AND subagent_duration_ms IS NOT NULL;",
+    "CREATE TABLE pending_codex_hooks(
+       short TEXT NOT NULL, token TEXT NOT NULL, seq INTEGER NOT NULL, path TEXT NOT NULL,
+       data TEXT NOT NULL, PRIMARY KEY(short,token,seq));
+     CREATE TRIGGER clear_pending_codex_hooks AFTER UPDATE OF token ON doc_routes
+       WHEN OLD.token IS NOT NEW.token BEGIN
+         DELETE FROM pending_codex_hooks WHERE short=OLD.short AND token=OLD.token;
+       END;
+     ALTER TABLE transcript_tools ADD COLUMN codex_owner TEXT;
+     ALTER TABLE transcript_tools ADD COLUMN agent_thread_id TEXT;
+     UPDATE transcript_tools SET codex_owner=(
+       SELECT cli_session_id FROM transcript_cursors c JOIN manager_clis m USING(session,cli)
+       WHERE c.session=transcript_tools.session AND c.cli='codex' AND c.path=m.transcript_path)
+       WHERE kind IN ('subagent','subagent_result');
+     ALTER TABLE manager_subagents ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;
+     UPDATE manager_subagents SET confirmed=1 WHERE EXISTS(
+       SELECT 1 FROM transcript_tools t WHERE t.session=manager_subagents.session
+         AND t.tool=manager_subagents.cli_session AND t.kind IN ('subagent','subagent_result'));
+     UPDATE transcript_tools SET background=1 WHERE kind='subagent' AND EXISTS(
+       SELECT 1 FROM manager_subagents a WHERE a.session=transcript_tools.session
+         AND a.cli_session=transcript_tools.tool AND a.confirmed=1);",
 ];
+const CODEX_SESSION_ROLLOUTS: &str = "CREATE INDEX codex_session_rollouts ON transcript_cursors(session,cli_session_id) WHERE cli='codex';
+     ALTER TABLE transcript_tools ADD COLUMN subagent_started_ms INTEGER;
+     ALTER TABLE transcript_tools ADD COLUMN subagent_duration_ms INTEGER;";
 const PANE_HOOK_SOURCES: &str = "ALTER TABLE pane_launches ADD COLUMN hook_machine TEXT;
      ALTER TABLE pane_launches ADD COLUMN hook_profile INTEGER;
      ALTER TABLE pane_launches ADD COLUMN hook_generation INTEGER;
@@ -801,6 +837,9 @@ fn migrate(db: &mut Connection, from: i64) -> Result<()> {
         tx.execute_batch(sql)?;
         if *sql == PANE_HOOK_SOURCES {
             crate::control::quota::restore_pending_reports(&tx)?;
+        }
+        if *sql == CODEX_SESSION_ROLLOUTS {
+            crate::control::manager_transcript::remove_child_rollouts(&tx)?;
         }
         tx.pragma_update(None, "user_version", index + 1)?;
     }
@@ -1389,6 +1428,42 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn last_activity_migration_uses_entry_position_then_manager_keys() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("lastActivityAt"))
+            .context("Missing Session activity migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.execute_batch(
+            r#"INSERT INTO runtime_entities(id,kind,value) VALUES
+               ('s','session','{"id":"s","phase":"archived"}'),
+               ('d','session','{"id":"d"}'),('u','session','{"id":"u"}'),
+               ('p','pane','{"id":"p"}');
+               INSERT INTO manager_keys(session,touched_ms) VALUES ('s',123),('d',1123),('p',500);
+               INSERT INTO conversation_entries(session,entry) VALUES
+               ('s','{"createdAt":"2026-04-10T10:00:00Z"}'),
+               ('s','{"createdAt":"2026-04-09T12:00:00Z"}');"#,
+        )?;
+        migrate(&mut db, before as i64)?;
+        assert_eq!(version(&db)?, VERSION);
+        let activity = |id: &str| {
+            db.query_row(
+                "SELECT json_extract(value,'$.lastActivityAt') FROM runtime_entities WHERE id=?",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        assert_eq!(activity("s")?.as_deref(), Some("2026-04-09T12:00:00Z"));
+        assert_eq!(activity("d")?.as_deref(), Some("1970-01-01T00:00:01.123Z"));
+        assert_eq!(activity("u")?, None);
+        assert_eq!(activity("p")?, None);
+        Ok(())
+    }
 
     #[test]
     fn maintenance_retains_recent_five_hundred_snapshots_per_widget() -> Result<()> {
@@ -2001,6 +2076,178 @@ mod tests {
             "INSERT INTO project_closed(project_id,closed_at) VALUES('project:old',unixepoch())",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_removes_only_codex_children_and_restores_the_main_cursor() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE INDEX codex_session_rollouts"))
+            .context("Missing Codex rollout migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        let id = "01a230bf-447f-7682-abef-094bae33617e";
+        let main = format!("/remote/rollout-2026-12-01T08-36-11-{id}.jsonl");
+        let child =
+            "/remote/rollout-2026-12-01T08-37-53-01a230c0-d656-7971-be01-1903f267ca5f.jsonl";
+        let unrelated = "/remote/backup-01a230c0-d656-7971-be01-1903f267ca5f.jsonl";
+        db.execute(
+            "INSERT INTO manager_clis(session,cli,transcript_path) VALUES('s','codex',?)",
+            [child],
+        )?;
+        for (session, cli, path) in [
+            ("s", "codex", main.as_str()),
+            ("s", "codex", child),
+            ("s", "codex", "unknown.jsonl"),
+            ("s", "codex", unrelated),
+            ("s", "claude", "claude.jsonl"),
+            ("other", "codex", child),
+        ] {
+            db.execute("INSERT INTO transcript_cursors(session,cli,cli_session_id,path,offset) VALUES(?,?,?,?,42)",
+                rusqlite::params![session, cli, id, path])?;
+        }
+        migrate(&mut db, before as i64)?;
+        assert_eq!(version(&db)?, VERSION);
+        assert_eq!(
+            db.query_row(
+                "SELECT transcript_path FROM manager_clis WHERE session='s'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            main
+        );
+        let paths = db
+            .prepare("SELECT path FROM transcript_cursors WHERE offset=42 ORDER BY rowid")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            paths,
+            [
+                main.as_str(),
+                "unknown.jsonl",
+                unrelated,
+                "claude.jsonl",
+                child
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_keeps_pending_dispatches_and_isolates_deferred_hooks_by_launch() -> Result<()> {
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("CREATE TABLE pending_codex_hooks"))
+            .context("Missing deferred hook migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        db.execute_batch(
+            "INSERT INTO doc_routes(short,machine,token) VALUES('m','','first');
+             INSERT INTO manager_clis(session,cli,transcript_path) VALUES('m','codex','main');
+             INSERT INTO transcript_cursors(session,path,cli,cli_session_id) VALUES('m','main','codex','thread');
+             INSERT INTO transcript_tools(session,tool,turn,command,kind,step,target)
+               VALUES('m','call','t','','subagent','spawn','/root/feedback'),
+                     ('m','/root/legacy','t','','subagent','old-spawn',NULL);
+             INSERT INTO manager_subagents(session,cli_session) VALUES('s','child'),('s','guess');
+             INSERT INTO transcript_tools(session,tool,turn,command,kind,step)
+               VALUES('s','child','t','','subagent','dispatch');",
+        )?;
+        migrate(&mut db, before as i64)?;
+        assert_eq!(version(&db)?, VERSION);
+        assert_eq!(
+            db.query_row(
+                "SELECT codex_owner FROM transcript_tools WHERE tool='call'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "thread"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT codex_owner FROM transcript_tools WHERE tool='/root/legacy' AND target IS NULL",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )?.as_deref(),
+            Some("thread"),
+            "Legacy spawn_agent rows stored the agent path in tool"
+        );
+        let confirmed: String = db.query_row(
+            "SELECT cli_session FROM manager_subagents WHERE confirmed=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(confirmed, "child");
+        assert!(db.query_row(
+            "SELECT background FROM transcript_tools WHERE tool='child'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        db.execute_batch(
+            "INSERT INTO pending_codex_hooks(short,token,seq,path,data) VALUES('m','first',7,'rollout','{}');
+             UPDATE doc_routes SET hook_seq=8 WHERE short='m';",
+        )?;
+        assert_eq!(
+            db.query_row("SELECT seq FROM pending_codex_hooks", [], |r| r
+                .get::<_, i64>(0))?,
+            7
+        );
+        db.execute("UPDATE doc_routes SET token='next' WHERE short='m'", [])?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pending_codex_hooks", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_checks_legacy_codex_headers_without_losing_saved_positions() -> Result<()> {
+        use crate::control::manager_transcript::{Transcript, cursor};
+        let before = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains("ADD COLUMN codex_verified"))
+            .context("Missing Codex cursor ownership migration")?;
+        let mut db = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..before] {
+            db.execute_batch(sql)?;
+        }
+        let t = Transcript {
+            session: "s".into(),
+            path: "rollout-01a230bf-447f-7682-abef-094bae33617e.jsonl".into(),
+            cli: troupe_contract::config::Cli::Codex,
+        };
+        db.execute("INSERT INTO transcript_cursors(session,path,cli,offset,skipping) VALUES('s',?,'codex',42,1)", [&t.path])?;
+        db.execute(
+            "INSERT INTO transcript_tools(session,tool,turn,command,kind,subagent_started_ms,subagent_duration_ms)
+             VALUES('s','spawn','first','','subagent',1000,3000)",
+            [],
+        )?;
+        migrate(&mut db, before as i64)?;
+        assert_eq!(version(&db)?, VERSION);
+        let probe = cursor(&db, &t)?;
+        assert_eq!(probe.offset, 0);
+        assert!(!probe.skipping);
+        assert_eq!(
+            db.query_row(
+                "SELECT offset,skipping FROM transcript_cursors WHERE path=?",
+                [&t.path],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?))
+            )?,
+            (42, true)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT subagent_completed_ms FROM transcript_tools WHERE tool='spawn'",
+                [],
+                |row| row.get::<_, Option<i64>>(0)
+            )?,
+            Some(4000)
+        );
         Ok(())
     }
 

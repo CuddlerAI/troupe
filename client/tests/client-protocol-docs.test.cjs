@@ -1,9 +1,28 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+
+test("conversation protocol documents progress, timing, followups and full reports", () => {
+  const doc = readFileSync(path.resolve(__dirname, "../../protocol/client.md"), "utf8");
+  const row = kind => doc.split("\n").find(line => line.includes("| `" + kind + "` |")) ?? "";
+  assert.match(row("progress"), /stepId/, "Describe the progress step and when it is emitted");
+  assert.match(row("subagent"), /followup_task/, "Document how a followup is dispatched");
+  assert.match(row("subagentResult"), /durationMs/, "Document optional subagent timing");
+  assert.match(row("subagentResult"), /truncated` false/, "Document full reports separately from command output");
+  assert.match(doc, /replyDurationMs/, "Document optional reply timing");
+  assert.match(doc, /Working for.*Worked for/, "Document the transition when a formal reply arrives");
+});
+
+test("conversation protocol states how late hooks and interleaved tool results are ordered", () => {
+  const doc = readFileSync(path.resolve(__dirname, "../../protocol/client.md"), "utf8");
+  assert.match(doc, /per path.*sequence order/i, "Describe deferred Codex callbacks and their ordering");
+  assert.match(doc, /interacted.*single completion/i, "Explain concurrent followups in a single agent run");
+  assert.match(doc, /GENERIC.*tool call order/i, "Explain which agy tool receives each result");
+  assert.match(doc, /permission card.*one summary/i, "Explain how a permission card affects elapsed time");
+});
 
 test("client protocol documentation covers each new method and event kind and preserves existing coverage", t => {
   const cwd = mkdtempSync(path.join(tmpdir(), "troupe-client-protocol-docs-"));

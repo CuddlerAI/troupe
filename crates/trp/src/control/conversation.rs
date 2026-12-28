@@ -19,6 +19,7 @@ pub(super) fn entry(
         id: channels::random_id()?,
         session_id: session.clone(),
         turn_id: turn.into(),
+        reply_duration_ms: None,
         created_at: db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
             r.get(0)
         })?,
@@ -30,6 +31,11 @@ pub(super) fn append(tx: &Transaction, entry: &ConversationEntry) -> Result<()> 
     tx.execute(
         "INSERT INTO conversation_entries(session,entry) VALUES(?,?)",
         params![entry.session_id.0, serde_json::to_string(entry)?],
+    )?;
+    tx.execute(
+        "UPDATE runtime_entities SET value=json_set(value,'$.lastActivityAt',?)
+         WHERE kind='session' AND id=?",
+        params![entry.created_at, entry.session_id.0],
     )?;
     if matches!(entry.content, ConversationContent::User { .. }) {
         tx.execute(
@@ -162,6 +168,21 @@ pub(super) fn apply_manager_rules(text: String, rules: Option<&str>) -> String {
             format!("{text}\n\n{rules}")
         }
         crate::transcript::Source::User => format!("{rules}\n\n{text}"),
+    }
+}
+
+pub(super) fn built_in_skill_prompt(text: &str) -> &str {
+    match text.trim() {
+        "$troupe-config init" | "/troupe-config init" => {
+            "Read `trp guide get troupe-config` and follow the built-in Troupe Skill in init mode."
+        }
+        "$troupe-config update" | "/troupe-config update" => {
+            "Read `trp guide get troupe-config` and follow the built-in Troupe Skill in update mode."
+        }
+        "$troupe-config" | "/troupe-config" => {
+            "Explain the init and update modes of `trp guide get troupe-config` and ask which to run. Make no changes."
+        }
+        _ => text,
     }
 }
 
@@ -328,29 +349,179 @@ pub(super) async fn send(state: &Shared, input: ConversationSend) -> Result<Valu
 pub(super) const INPUT_WAIT: Duration = Duration::from_secs(15);
 pub(super) const INPUT_POLL: Duration = Duration::from_millis(250);
 
-pub(super) async fn wait_ready(
-    peer: &mut Peer,
-    addr: &str,
+fn blocked_message(status: &Value) -> String {
+    let reason = status["msg"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| status["kind"].as_str())
+        .unwrap_or("input required");
+    format!("Manager terminal is blocked ({reason}). Open the Manager terminal to resolve it.")
+}
+
+pub(super) struct ManagerInput<'a> {
+    state: &'a Shared,
+    session: &'a Session,
+    replacement: Option<&'a Cli>,
     automatic: bool,
-) -> Result<bool, Fault> {
-    let deadline = Instant::now() + INPUT_WAIT;
-    loop {
-        let t = peer.call("terminal.get", json!({"terminal":addr})).await?;
-        if t["state"] != "live" {
-            return Err(Fault::invalid("Manager stopped".into()));
+    auth_deadline: Option<Instant>,
+    cleared_auth: bool,
+}
+
+impl<'a> ManagerInput<'a> {
+    pub(super) fn new(
+        state: &'a Shared,
+        session: &'a Session,
+        replacement: Option<&'a Cli>,
+        automatic: bool,
+    ) -> Self {
+        Self {
+            state,
+            session,
+            replacement,
+            automatic,
+            auth_deadline: None,
+            cleared_auth: false,
         }
-        if t["reported"] == true {
-            break;
-        }
-        if automatic {
+    }
+
+    fn current(&self) -> Result<Option<Value>> {
+        let current: Value =
+            store::get(&self.state.borrow().store.db, "session", &self.session.id.0)?;
+        Ok((current["managerTerminal"] == json!(self.session.manager_terminal)).then_some(current))
+    }
+
+    fn starting_agy(&self, t: &Value) -> Result<bool> {
+        if t["turn"] != 0 {
             return Ok(false);
         }
-        if Instant::now() >= deadline {
-            return Err(Fault::invalid("Manager not ready".into()));
+        let current = self.current()?.context("Manager terminal changed")?;
+        if let Some(cli) = self.replacement {
+            return Ok(*cli == Cli::Agy || pane_status::agy_app(t));
         }
-        sleep(Duration::from_millis(100)).await;
+        if !self.automatic && pane_status::auth_blocked(&current["managerState"]) {
+            return Ok(false);
+        }
+        pane_status::Owner::Manager(self.session.id.clone()).is_agy(
+            &self.state.borrow(),
+            t,
+            &current,
+        )
     }
-    Ok(true)
+
+    pub(super) async fn wait_ready(&mut self, peer: &mut Peer, addr: &str) -> Result<bool, Fault> {
+        let ready = self
+            .poll_ready(peer, addr, Instant::now() + INPUT_WAIT, false)
+            .await?;
+        if ready && self.auth_deadline.is_some() {
+            self.current()?.context("Manager terminal changed")?;
+        }
+        Ok(ready)
+    }
+
+    async fn poll_ready(
+        &mut self,
+        peer: &mut Peer,
+        addr: &str,
+        deadline: Instant,
+        mut rejected: bool,
+    ) -> Result<bool, Fault> {
+        let mut reason = if rejected {
+            blocked_message(&Value::Null)
+        } else {
+            "Manager not ready".into()
+        };
+        let mut until = deadline;
+        loop {
+            let get = peer.call("terminal.get", json!({"terminal":addr}));
+            let limit = deadline.min(until + INPUT_POLL);
+            let t = match tokio::time::timeout_at(limit, get).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(error)) if !rejected => return Err(error.into()),
+                _ => return Err(Fault::invalid(reason)),
+            };
+            if t["state"] != "live" {
+                return Err(Fault::invalid("Manager stopped".into()));
+            }
+            if let Some(status) = pane_status::blocking_status(&t) {
+                reason = blocked_message(status);
+                if !pane_status::initial_auth(&t) || !self.starting_agy(&t)? {
+                    return Err(Fault::invalid(reason));
+                }
+                let auth = self
+                    .auth_deadline
+                    .get_or_insert_with(|| Instant::now() + pane_status::startup_auth_grace());
+                until = deadline.min(*auth);
+            } else {
+                if rejected {
+                    if self.cleared_auth || !self.starting_agy(&t)? {
+                        return Err(Fault::invalid(reason));
+                    }
+                    if self.automatic {
+                        return Ok(false);
+                    }
+                    self.cleared_auth = true;
+                }
+                if t["reported"] == true {
+                    return Ok(true);
+                }
+            }
+            if self.automatic {
+                return Ok(false);
+            }
+            if Instant::now() >= until {
+                return Err(Fault::invalid(reason));
+            }
+            let poll = if self.auth_deadline.is_some() {
+                INPUT_POLL
+            } else {
+                Duration::from_millis(100)
+            };
+            tokio::time::sleep_until(until.min(Instant::now() + poll)).await;
+            rejected = false;
+        }
+    }
+}
+
+pub(super) enum InputRetry<'a> {
+    Manager(ManagerInput<'a>),
+    Handoff(&'a dyn Fn() -> Result<bool>),
+}
+
+pub(super) enum InputFailure {
+    Rejected(Fault),
+    Uncertain(anyhow::Error),
+}
+
+impl From<anyhow::Error> for InputFailure {
+    fn from(error: anyhow::Error) -> Self {
+        if crate::hc::input_unsettled(&error)
+            || matches!(
+                crate::hc::kind(&error),
+                Some(
+                    "blocked"
+                        | "finished"
+                        | "not_found"
+                        | "invalid_params"
+                        | "status_mismatch"
+                        | "machine_unknown"
+                )
+            )
+        {
+            Self::Rejected(error.into())
+        } else {
+            Self::Uncertain(error)
+        }
+    }
+}
+
+impl From<InputFailure> for Fault {
+    fn from(failure: InputFailure) -> Self {
+        match failure {
+            InputFailure::Rejected(fault) => fault,
+            InputFailure::Uncertain(error) => error.into(),
+        }
+    }
 }
 
 pub(super) async fn send_input(
@@ -358,29 +529,49 @@ pub(super) async fn send_input(
     addr: &str,
     text: &str,
     retry_for: Duration,
-    current: impl Fn() -> Result<bool>,
-) -> Result<()> {
-    let start = Instant::now();
+    mut target: InputRetry<'_>,
+) -> Result<bool, InputFailure> {
+    let deadline = Instant::now() + retry_for;
     loop {
         let Err(error) = peer
             .call("terminal.send", json!({"terminal":addr,"text":text}))
             .await
         else {
-            return Ok(());
+            return Ok(true);
         };
-        if !crate::hc::input_unsettled(&error) || start.elapsed() + INPUT_POLL >= retry_for {
-            return Err(error);
+        let blocked = crate::hc::kind(&error) == Some("blocked");
+        if crate::hc::input_unsettled(&error) {
+            if matches!(&target, InputRetry::Manager(input) if input.automatic) {
+                return Ok(false);
+            }
+            if Instant::now() + INPUT_POLL >= deadline {
+                return Err(error.into());
+            }
+            sleep(INPUT_POLL).await;
+        } else if !blocked || matches!(target, InputRetry::Handoff(_)) {
+            return Err(error.into());
         }
-        sleep(INPUT_POLL).await;
-        let get = peer.call("terminal.get", json!({"terminal":addr}));
-        let status = tokio::time::timeout(retry_for.saturating_sub(start.elapsed()), get).await;
-        if !matches!(status, Ok(Ok(t)) if t["state"] == "live") || start.elapsed() >= retry_for {
-            return Err(error);
-        }
-        match current() {
-            Ok(true) => {}
-            Ok(false) => return Err(error),
-            Err(check) => return Err(error.context(check)),
+        let current = match &mut target {
+            InputRetry::Manager(input) => {
+                match input.poll_ready(peer, addr, deadline, blocked).await {
+                    Ok(true) => input.current().map(|row| row.is_some()),
+                    Ok(false) => return Ok(false),
+                    Err(fault) => return Err(InputFailure::Rejected(fault)),
+                }
+            }
+            InputRetry::Handoff(current) => {
+                let get = peer.call("terminal.get", json!({"terminal":addr}));
+                let status = tokio::time::timeout_at(deadline, get).await;
+                if !matches!(status, Ok(Ok(t)) if t["state"] == "live") {
+                    return Err(error.into());
+                }
+                current()
+            }
+        };
+        match current {
+            Ok(true) if Instant::now() < deadline => {}
+            Ok(_) => return Err(error.into()),
+            Err(check) => return Err(error.context(check).into()),
         }
     }
 }
@@ -395,11 +586,13 @@ pub(super) async fn deliver(
 ) -> Result<Value, Fault> {
     let terminal = session
         .manager_terminal
+        .as_ref()
         .ok_or_else(|| Fault::invalid("Manager has not started".into()))?;
     let addr = &terminal.hc_terminal_id;
     let mut peer = Peer::bounded(Duration::from_secs(5)).await?;
     let automatic = matches!(queued, Some((_, true)));
-    if !wait_ready(&mut peer, addr, automatic).await? {
+    let mut input = ManagerInput::new(state, &session, None, automatic);
+    if !input.wait_ready(&mut peer, addr).await? {
         return Ok(Value::Null);
     }
     if !attachments.is_empty() {
@@ -417,14 +610,18 @@ pub(super) async fn deliver(
         &state.borrow().store.db,
         &session.id.0,
         addr,
-        with_quote_and_paths(&text, &attachments, quote.as_ref()),
+        with_quote_and_paths(built_in_skill_prompt(&text), &attachments, quote.as_ref()),
     )?;
     let (submission, consumed_turn) = {
         let mut s = state.borrow_mut();
         let tx = s.store.db.transaction().map_err(anyhow::Error::from)?;
         super::attachments::writable(&tx, &session.id)?;
         let latest: Session = store::get(&tx, "session", &session.id.0)?;
-        if latest.manager_terminal.as_ref().map(|t| &t.hc_terminal_id) != Some(addr) {
+        if latest
+            .manager_terminal
+            .as_ref()
+            .is_none_or(|t| t.hc_terminal_id != *addr || t.machine_id != terminal.machine_id)
+        {
             return Err(Fault::invalid("Manager terminal changed".into()));
         }
         let entry = entry(
@@ -472,32 +669,16 @@ pub(super) async fn deliver(
         tx.commit().map_err(anyhow::Error::from)?;
         (entry, consumed_turn)
     };
-    let retry_for = if automatic {
-        Duration::ZERO
-    } else {
-        INPUT_WAIT
-    };
-    let sent = send_input(&mut peer, addr, &wire_text, retry_for, || {
-        let db = &state.borrow().store.db;
-        let latest: Session = store::get(db, "session", &session.id.0)?;
-        Ok(latest
-            .manager_terminal
-            .is_some_and(|t| t.hc_terminal_id == *addr && t.machine_id == terminal.machine_id))
-    })
+    let sent = send_input(
+        &mut peer,
+        addr,
+        &wire_text,
+        INPUT_WAIT,
+        InputRetry::Manager(input),
+    )
     .await;
-    let unsettled = sent.as_ref().is_err_and(crate::hc::input_unsettled);
-    let rejected = unsettled
-        || matches!(
-            sent.as_ref().err().and_then(crate::hc::kind),
-            Some(
-                "blocked"
-                    | "finished"
-                    | "not_found"
-                    | "invalid_params"
-                    | "status_mismatch"
-                    | "machine_unknown"
-            )
-        );
+    let deferred = matches!(sent, Ok(false));
+    let rejected = deferred || matches!(sent, Err(InputFailure::Rejected(_)));
     let mut s = state.borrow_mut();
     let tx = s.store.db.transaction().map_err(anyhow::Error::from)?;
     if rejected {
@@ -510,19 +691,17 @@ pub(super) async fn deliver(
         flush_pending(&tx, &session.id.0, &submission.id)?;
     }
     tx.commit().map_err(anyhow::Error::from)?;
-    if automatic && unsettled {
+    if deferred {
         return Ok(Value::Null);
     }
     publish(&s)?;
-    if let Err(error) = sent {
-        return Err(if rejected {
-            error
-        } else {
-            error.context("Delivery uncertain. Check the Manager terminal.")
-        }
-        .into());
+    match sent {
+        Ok(_) => Ok(Value::Null),
+        Err(InputFailure::Rejected(fault)) => Err(fault),
+        Err(InputFailure::Uncertain(error)) => Err(error
+            .context("Delivery uncertain. Check the Manager terminal.")
+            .into()),
     }
-    Ok(Value::Null)
 }
 
 fn reject_submission(
@@ -554,6 +733,7 @@ fn reject_submission(
 
 pub(in crate::control) struct RawHistory {
     entries: Vec<String>,
+    total_entries: u32,
     next_cursor: Option<String>,
 }
 
@@ -576,6 +756,7 @@ impl RawHistory {
         let last_id = entries.last().map(|entry| entry.id.clone());
         let page = ConversationPage {
             entries,
+            total_entries: Some(self.total_entries),
             next_cursor: self.next_cursor,
         };
         let bytes = serde_json::to_vec(&page)?;
@@ -608,6 +789,11 @@ pub(in crate::control) fn read_from(
         }
         None => i64::MAX,
     };
+    let total_entries = db.query_row(
+        "SELECT COUNT(*) FROM conversation_entries WHERE session=?",
+        [&input.session_id.0],
+        |row| row.get(0),
+    )?;
     let mut stmt = db.prepare("SELECT position,entry FROM conversation_entries WHERE session=? AND position<? ORDER BY position DESC LIMIT ?").map_err(anyhow::Error::from)?;
     let mut rows = stmt
         .query(params![
@@ -636,6 +822,7 @@ pub(in crate::control) fn read_from(
     }
     Ok(RawHistory {
         entries,
+        total_entries,
         next_cursor,
     })
 }
@@ -644,6 +831,81 @@ pub(in crate::control) fn read_from(
 mod tests {
     use super::*;
     use crate::transcript::Source;
+
+    fn draft(tx: &Transaction, id: &str) -> Result<SessionId> {
+        store::put(
+            tx,
+            "session",
+            id,
+            &json!({
+                "id":id,"name":"draft","managerId":"manager:a","teamId":"team:a","phase":"draft",
+                "managerShortId":"q","conversationState":{"kind":"ready"},
+                "managerState":{"kind":"closed"},"cliSessions":[]
+            }),
+        )?;
+        Ok(SessionId(id.to_owned()))
+    }
+
+    #[test]
+    fn read_counts_the_whole_session_even_on_older_and_empty_pages() -> Result<()> {
+        let mut store = crate::db::Store::open_test_in_memory()?;
+        let tx = store.db.transaction()?;
+        let id = draft(&tx, "session:test")?;
+        let page = |cursor| -> Result<Value> {
+            let raw = read_from(
+                &tx,
+                ConversationRead {
+                    session_id: id.clone(),
+                    cursor,
+                    limit: 1,
+                },
+            )
+            .map_err(|fault| anyhow::anyhow!(fault.message))?;
+            Ok(serde_json::from_slice(&raw.serialize()?.bytes)?)
+        };
+        assert_eq!(page(None)?["totalEntries"], 0);
+        for session in [&id, &SessionId("session:other".into()), &id] {
+            let message = entry(
+                &tx,
+                session,
+                "turn",
+                ConversationContent::Forwarded { text: "new".into() },
+            )?;
+            append(&tx, &message)?;
+        }
+        let latest = page(None)?;
+        assert_eq!(latest["totalEntries"], 2);
+        let oldest = page(Some(latest["nextCursor"].as_str().unwrap().to_owned()))?;
+        assert_eq!(oldest["totalEntries"], 2);
+        assert_eq!(oldest["nextCursor"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn append_updates_activity_without_extra_events_or_stale_session_overwrites() -> Result<()> {
+        let mut store = crate::db::Store::open_test_in_memory()?;
+        let tx = store.db.transaction()?;
+        let id = draft(&tx, "session:test")?;
+        let before: Session = store::get(&tx, "session", &id.0)?;
+        let message = entry(
+            &tx,
+            &id,
+            "turn",
+            ConversationContent::Forwarded { text: "new".into() },
+        )?;
+        append(&tx, &message)?;
+        let activity = |tx: &Transaction| -> Result<Value> {
+            Ok(store::get::<Value>(tx, "session", &id.0)?["lastActivityAt"].clone())
+        };
+        assert_eq!(activity(&tx)?, message.created_at);
+        let events: i64 = tx.query_row("SELECT count(*) FROM events", [], |row| row.get(0))?;
+        assert_eq!(events, 2);
+        store::put(&tx, "session", &id.0, &before)?;
+        assert_eq!(activity(&tx)?, message.created_at);
+        tx.rollback()?;
+        assert_eq!(store.latest()?, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn queue_mode_requires_ready_to_direct_send_when_the_queue_is_empty() -> Result<()> {
@@ -725,6 +987,33 @@ mod tests {
             |r| r.get::<_, bool>(0)
         )?);
         Ok(())
+    }
+
+    #[test]
+    fn only_explicit_config_skill_invocations_expand_for_the_manager() {
+        for prefix in ["/", "$"] {
+            for mode in ["init", "update"] {
+                let text = format!(" {prefix}troupe-config {mode}\n");
+                let wire = built_in_skill_prompt(&text);
+                assert!(wire.contains("trp guide get troupe-config"));
+                assert!(wire.ends_with(&format!("in {mode} mode.")));
+            }
+            assert!(
+                built_in_skill_prompt(&format!("{prefix}troupe-config"))
+                    .contains("Make no changes")
+            );
+        }
+        for message in [
+            "What does $troupe-config init do?",
+            "> /troupe-config update",
+            "Run\n$troupe-config init",
+            "$troupe-config initialize",
+            "/troupe-config update --force",
+            "/init",
+            "",
+        ] {
+            assert_eq!(built_in_skill_prompt(message), message);
+        }
     }
 
     #[test]

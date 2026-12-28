@@ -43,17 +43,16 @@ export type StatusFilter = SidebarTaskLane | "all";
 
 const filters = [["wait", "Wait"], ["working", "Run"], ["done", "Done"], ["all", "All"]] as const;
 const lanes = [["wait", "Waiting"], ["working", "Running"], ["done", "Done"]] as const;
-const progressSegments = ["blocked", "idle", "working", "done"] as const;
 
-function waitToneClass(hasBlocked: boolean) {
-  return hasBlocked ? "progress-blocked" : "progress-wait-calm";
+function countClass(kind: StatusFilter, count: number) {
+  return kind !== "all" && count === 0 ? "progress-zero" : `progress-${kind}`;
 }
 
 function ProgressBar({ summary }: { summary: ProgressSummary }) {
-  const { wait, blocked, idle, working, done } = summary;
+  const { wait, working, done } = summary;
   return <div className="sidebar-progress-bar" role="img"
-    aria-label={`${wait} waiting (${blocked} needing input, ${idle} waiting for you), ${working} running, ${done} done`}>
-    {progressSegments.map(kind => summary[kind] > 0 && <span key={kind} className={`progress-${kind}`}
+    aria-label={`${wait} waiting, ${working} running, ${done} done`}>
+    {lanes.map(([kind]) => summary[kind] > 0 && <span key={kind} className={`progress-${kind}`}
       style={{ flexGrow: summary[kind] }} />)}
   </div>;
 }
@@ -106,18 +105,9 @@ export function ProjectPanel({ focus, machine, selectedProjectId, onSelectProjec
       <div className="progress-filters" role="group" aria-label="Task filter">
         {filters.map(([kind, label]) => {
           const count = summary[kind === "all" ? "total" : kind];
-          const isWait = kind === "wait";
-          const hasBlocked = isWait && summary.blocked > 0;
-          const countClass = isWait ? waitToneClass(hasBlocked) : `progress-${kind}`;
-          const title = isWait
-            ? `Wait: ${summary.wait} (${summary.blocked} needing input, ${summary.idle} waiting for you)`
-            : undefined;
           return <button key={kind} type="button" aria-label={`${label} ${count}`} aria-pressed={filter === kind}
-            title={title} onClick={() => onFilter(filter === kind ? "all" : kind)}>
-            <strong className={countClass}>
-              {count}
-              {hasBlocked && <span className="wait-alert-dot" aria-hidden="true" />}
-            </strong>
+            title={kind === "wait" ? `Wait: ${count}` : undefined} onClick={() => onFilter(filter === kind ? "all" : kind)}>
+            <strong className={countClass(kind, count)}>{count}</strong>
             {label}
           </button>;
         })}
@@ -159,17 +149,13 @@ export function TaskLanes<T extends { kind: SidebarTaskStatus }>({ tasks, groupi
     const matched = tasks.filter(task => taskSidebarLane(task.kind) === lane);
     if (!matched.length) return null;
     const rows = lane === "wait" ? sortWaitingTasks(matched) : matched;
-    const blockedCount = lane === "wait" ? rows.filter(task => task.kind === "blocked").length : 0;
-    const headerClass = lane === "wait" ? waitToneClass(blockedCount > 0) : `progress-${lane}`;
-    const showSubBadge = lane === "wait" && blockedCount > 0 && blockedCount < rows.length;
     return <section key={lane} className="task-lane">
-      <div className={`task-lane-header ${headerClass}`}>
+      <div className={`task-lane-header progress-${lane}`}>
         <button type="button" className="btn btn-ghost tree-caret-btn" aria-label={`Toggle ${label} tasks`}
           aria-expanded={!collapsed[lane]} disabled={!onToggle} onClick={() => onToggle?.(lane)}>
           <Icon name={collapsed[lane] ? "chevron-right" : "chevron-down"} size={14} />
         </button>
         <span>{label}</span><span>{rows.length}</span>
-        {showSubBadge && <span className="lane-sub-badge">{`${blockedCount} blocked`}</span>}
       </div>
       {!collapsed[lane] && rows.map(renderTask)}
     </section>;
@@ -188,16 +174,8 @@ export function ProjectCard({ item, onFocus }: { item: RailProject; onFocus(id: 
       </span>
       <ProgressBar summary={summary} />
       <span className="overview-counts">
-        {filters.map(([kind, label]) => {
-          if (kind === "all") return null;
-          if (kind === "wait") {
-            const hasBlocked = summary.blocked > 0;
-            return <span key={kind} className={`${waitToneClass(hasBlocked)} overview-wait-chip`}>
-              {summary.wait}{hasBlocked && <span className="wait-alert-dot" aria-hidden="true" />} wait
-            </span>;
-          }
-          return <span key={kind} className={`progress-${kind}`}>{summary[kind]} {label.toLowerCase()}</span>;
-        })}
+        {filters.map(([kind, label]) => kind !== "all" &&
+          <span key={kind} className={countClass(kind, summary[kind])}>{summary[kind]} {label.toLowerCase()}</span>)}
         {hostingWarning(project) && <span className="progress-blocked">Auth needed</span>}
       </span>
     </TreeMenuButton>

@@ -1,5 +1,6 @@
 use super::delivery::ledger;
 use super::*;
+pub(super) use crate::archive::COPY_LIMIT;
 use crate::prepare::Plan;
 use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
@@ -12,7 +13,6 @@ use troupe_contract::board::{
 mod debt;
 
 const WAIT_SECS: u64 = 120;
-pub(super) const COPY_LIMIT: u64 = 1024 * 1024;
 pub(super) const COPY_CHUNK: usize = 1024 * 1024;
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_PRS_NOTICE: &str = "The user requested archival. Verify that all delivery PRs are merged or closed, then run trp archive.";
@@ -32,6 +32,12 @@ pub(super) fn underway(progress: &ArchiveProgress) -> bool {
         ),
         ArchiveProgress::Running { .. } | ArchiveProgress::Completed { .. } => true,
     }
+}
+
+pub(super) fn conversation_frozen(session: &Session, wt: &Worktree) -> bool {
+    underway(&wt.archive_progress)
+        || matches!(session.phase, SessionPhase::Abandoning)
+            && matches!(wt.archive_progress, ArchiveProgress::NotStarted)
 }
 
 pub(super) fn frozen(db: &rusqlite::Connection, wt: &Worktree) -> Result<bool> {
@@ -156,7 +162,11 @@ struct SecondaryWritePlan {
     scope: Value,
 }
 
-fn abandoned_branches(state: &State, wt: &WorktreeId) -> Result<Vec<String>> {
+fn abandoned_branches(state: &State, job: &Job) -> Result<Vec<String>> {
+    if job.plan.plain_directory {
+        return Ok(Vec::new());
+    }
+    let wt = &job.wt.id;
     let mut names = resources(state, wt, "branch")?;
     let mut checkouts = state.store.db.prepare(
         "SELECT DISTINCT branch FROM pane_machine_checkouts WHERE worktree=? AND branch IS NOT NULL ORDER BY rowid",
@@ -165,6 +175,17 @@ fn abandoned_branches(state: &State, wt: &WorktreeId) -> Result<Vec<String>> {
         let row = row?;
         if !names.contains(&row) {
             names.push(row);
+        }
+    }
+    for branch in ledger::branches(&state.store.db, wt)?
+        .into_iter()
+        .chain(job.wt.delivery_branches.iter().map(|pr| pr.branch.clone()))
+    {
+        if branch != job.plan.integration
+            && !names.contains(&branch)
+            && !crate::prepare::invalid_branch_name(&branch)
+        {
+            names.push(branch);
         }
     }
     Ok(names)
@@ -624,7 +645,14 @@ where
         let confirmed = prs_closed && waiting_for_prs;
         let needs_manager = !confirmed
             && !hosting_ready_in(accepted, &job.project)
-            && !branched_in(&tx, &job.plan, id)?.is_empty();
+            && !job.plan.plain_directory
+            && (!branched_in(&tx, &job.plan, id)?.is_empty()
+                || !ledger::unresolved(&tx, id, &job.project.config.hosting_url)?.is_empty()
+                || job
+                    .wt
+                    .delivery_branches
+                    .iter()
+                    .any(|pr| matches!(pr.state, PullRequestState::Open)));
         let resume = match job.wt.archive_progress {
             ArchiveProgress::Blocked { step, .. }
                 if matches!(job.session.phase, SessionPhase::Abandoning) =>
@@ -1054,7 +1082,7 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
     }
     let abandoning = matches!(job.session.phase, SessionPhase::Abandoning);
     let branches = if abandoning {
-        abandoned_branches(&state.borrow(), id)?
+        abandoned_branches(&state.borrow(), &job)?
     } else {
         branched(&state.borrow(), &job.plan, id)?
     };
@@ -1092,8 +1120,12 @@ async fn preflight(state: &Shared, id: &WorktreeId) -> Step {
             Some(&manager_machine),
             &mut probe,
             numbers,
+            abandoning,
         )
         .await;
+        if abandoning && !verified {
+            return stop("Cannot verify or close all delivery PRs. Retry archival later.");
+        }
         for branch in &branches {
             match probe["pullRequests"].get(branch) {
                 Some(row) => {
@@ -1593,13 +1625,16 @@ async fn read_conversation(state: &Shared, id: &WorktreeId) -> Step {
                 }
                 pending.extend_from_slice(&bytes);
                 let full = pending.len() >= crate::transcript::READ_LIMIT;
-                let consumed = manager_transcript::store(
+                let Some(consumed) = manager_transcript::store(
                     &mut state.borrow_mut().store.db,
                     t,
                     &cursor,
                     &pending,
                     full,
-                )?;
+                )?
+                else {
+                    break;
+                };
                 pending.drain(..consumed as usize);
             }
         }
@@ -3371,6 +3406,7 @@ mod tests {
             context_usage: None,
             quota_limit: None,
             reply_started_at: None,
+            last_activity_at: None,
             manager_state: PaneState::Known {
                 activity: Activity::Idle,
             },

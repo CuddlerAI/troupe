@@ -2954,6 +2954,29 @@
             "properties": {
               "kind": {
                 "enum": [
+                  "progress"
+                ],
+                "type": "string"
+              },
+              "stepId": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "stepId",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
                   "subagent"
                 ],
                 "type": "string"
@@ -2975,6 +2998,14 @@
           {
             "additionalProperties": false,
             "properties": {
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "head": {
                 "type": "string"
               },
@@ -3205,6 +3236,14 @@
           "id": {
             "type": "string"
           },
+          "replyDurationMs": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "sessionId": {
             "$ref": "#/components/schemas/SessionId"
           },
@@ -3252,6 +3291,14 @@
           "nextCursor": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "totalEntries": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -9252,6 +9299,35 @@
         ],
         "type": "string"
       },
+      "RepoConfigState": {
+        "enum": [
+          "missing",
+          "available",
+          "same",
+          "changed",
+          "invalid",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "RepoConfigStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "changedFiles": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RepoConfigState"
+          }
+        },
+        "required": [
+          "changedFiles",
+          "state"
+        ],
+        "type": "object"
+      },
       "RepoConfigTarget": {
         "additionalProperties": false,
         "properties": {
@@ -10152,6 +10228,12 @@
           },
           "id": {
             "$ref": "#/components/schemas/SessionId"
+          },
+          "lastActivityAt": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "managerId": {
             "$ref": "#/components/schemas/ManagerId"
@@ -12355,7 +12437,7 @@
   },
   "info": {
     "title": "Troupe client contract",
-    "version": "sha256:063fbbfa10a437aa"
+    "version": "sha256:71843f0f51079c92"
   },
   "methods": [
     {
@@ -12698,6 +12780,26 @@
         }
       },
       "summary": "Reload .troupe configuration from the Project's primary Machine."
+    },
+    {
+      "name": "project.repoConfigStatus",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "input",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RepoConfigTarget"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RepoConfigStatus"
+        }
+      },
+      "summary": "Compare managed .troupe files on the primary Machine with the remote integration branch."
     },
     {
       "name": "project.attachRepoConfig",

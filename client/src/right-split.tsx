@@ -39,9 +39,10 @@ import { changePaneRole, closePane } from "./pane-actions";
 import type { PaneTarget } from "./terminal-pool";
 import { isSessionFrozen } from "./tree-context-menu";
 import {
-  archiving, canMove,
+  canMove,
   LivePaneScreen,
   roleChoices,
+  useConcealPanePool,
   usePaneTargets,
   statusText,
   type Terminals,
@@ -96,10 +97,15 @@ function useLivePool(
     if (!terminals || !worktreeId || paneTargets.length === 0) return;
     terminals.pool.show(worktreeId, paneTargets);
   }, [terminals, worktreeId, paneTargets]);
+  useConcealPanePool(terminals?.pool, worktreeId);
+}
+
+function usePaneDialog(editable: boolean) {
+  const { confirm, dialog, clear } = useConfirmDialog();
   useEffect(() => {
-    if (!terminals || !worktreeId) return;
-    return () => terminals.pool.conceal(worktreeId);
-  }, [terminals, worktreeId]);
+    if (!editable) clear();
+  }, [editable, clear]);
+  return { confirm, dialog: editable && dialog };
 }
 
 function InstanceSplitPane({
@@ -154,7 +160,7 @@ function InstanceSplitPane({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [nextRoleId, setNextRoleId] = useState("");
-  const { confirm, dialog } = useConfirmDialog();
+  const { confirm, dialog } = usePaneDialog(editable);
 
   const allProfiles = paneProfiles(worktree, snapshot.cliProfiles);
   const choices = worktree ? roleChoices(worktree, snapshot.roles) : snapshot.roles;
@@ -178,7 +184,7 @@ function InstanceSplitPane({
   const memberOrder = frozenCliOrder(worktree, pane.role?.roleId);
   const currentIdx = pane.currentProfileId ? memberOrder.indexOf(pane.currentProfileId) : 0;
   const nextProfileId = currentIdx >= 0 && memberOrder.length > currentIdx + 1 ? memberOrder[currentIdx + 1] : undefined;
-  const canNextTier = !archived && !!pane.role && pane.state.kind !== "closed" && (offersAction(pane.state, "nextLevel") || !!nextProfileId);
+  const canNextTier = editable && !!pane.role && pane.state.kind !== "closed" && (offersAction(pane.state, "nextLevel") || !!nextProfileId);
 
   const reports = entries.filter(
     (entry): entry is ConversationEntry & { content: Extract<ConversationEntry["content"], { kind: "roleReport" }> } =>
@@ -220,7 +226,7 @@ function InstanceSplitPane({
       <span className="role-avatar" aria-hidden="true">{roleShort(roleName)}</span>
       <strong className="mono">{pane.name}</strong>
       <StatusBadge pane={pane} />
-      {pane.role && <ProfileSwitcher client={client} owner={pane.name} target={{ kind: "pane", paneId: pane.id }}
+      {pane.role && <ProfileSwitcher project={project} client={client} owner={pane.name} target={{ kind: "pane", paneId: pane.id }}
         machineId={pane.machineId} fallbackMachineId={worktree?.primaryMachineId} machines={snapshot.machines} profiles={allProfiles}
         current={pane.currentProfileId} manual={manual} disabled={!editable || pane.state.kind === "closed"} />}
     </>}
@@ -250,11 +256,11 @@ function InstanceSplitPane({
         />
         <div className="host-actions">
           {project && isGitProject(project, Boolean(worktree?.deliveryBranches.length)) && branch && <span className="badge mono">{branch.branch}</span>}
-          {!archived && offersAction(pane.state, "resume") && <button type="button" className="btn btn-xs" disabled={busy}
+          {editable && offersAction(pane.state, "resume") && <button type="button" className="btn btn-xs" disabled={busy}
             onClick={() => void runAction(async () => { await client.call("pane.resume", { id: pane.id }); })}>Resume</button>}
-          {!archived && offersAction(pane.state, "relaunch") && <button type="button" className="btn btn-xs" disabled={busy}
+          {editable && offersAction(pane.state, "relaunch") && <button type="button" className="btn btn-xs" disabled={busy}
             onClick={() => void runAction(async () => { await client.call("pane.relaunch", { id: pane.id }); })}>Relaunch</button>}
-          {manual && <button type="button" className="btn btn-xs" disabled={busy}
+          {editable && manual && <button type="button" className="btn btn-xs" disabled={busy}
             onClick={() => void runAction(async () => { await client.call("pane.resumeAutomatic", { id: pane.id }); })}>Return to auto</button>}
           {editable && <button type="button" className="btn btn-ghost btn-xs" disabled={busy} onClick={() => void handleClosePane()}>Close</button>}
         </div>
@@ -269,7 +275,7 @@ function InstanceSplitPane({
         {note && ` · ${note}`}
       </div>}
 
-      <PaneHandoff client={client} pane={pane} machines={snapshot.machines} onOpenTerminal={onOpenTerminal} />
+      {editable && <PaneHandoff client={client} pane={pane} machines={snapshot.machines} onOpenTerminal={onOpenTerminal} />}
       {inspectorTab === "terminal" && <PaneSignIn pane={pane} client={client} snapshot={snapshot} onOpenTerminal={onOpenTerminal} />}
       {error && <p role="alert">{error}</p>}
 
@@ -366,7 +372,7 @@ function InstanceSplitPane({
                 onNotify(`Switched ${pane.name} to next tier`);
               })}
             >Switch to next tier</button>}
-            {manual && <button type="button" className="btn btn-sm" disabled={busy}
+            {editable && manual && <button type="button" className="btn btn-sm" disabled={busy}
               onClick={() => void runAction(async () => {
                 await client.call("pane.resumeAutomatic", { id: pane.id });
                 onNotify(`${pane.name} returned to automatic tier`);
@@ -422,9 +428,11 @@ function RolePanel({ label, title, tabs, actions, config, children }: {
 }
 
 function RoleGridSplitPane({
+  project,
   client,
   snapshot,
   worktree,
+  editable,
   role,
   roleId,
   config,
@@ -435,9 +443,11 @@ function RoleGridSplitPane({
   onPage,
   onNotify,
 }: {
+  project?: Project;
   client: ControlClient;
   snapshot: Snapshot;
   worktree?: Worktree;
+  editable: boolean;
   role?: Role;
   roleId: string;
   config: RolePanelConfig;
@@ -457,7 +467,6 @@ function RoleGridSplitPane({
   const roleName = role?.config.name ?? roleId;
   const working = panes.filter(p => p.state.kind === "known" && p.state.activity.kind === "working").length;
   const done = panes.filter(p => p.state.kind === "known" && p.state.activity.kind === "done").length;
-  const editable = !!worktree && !archiving(worktree.archiveProgress) && worktree.archiveProgress.status !== "completed";
 
   async function spawnAnother() {
     if (!worktree || busy) return;
@@ -504,7 +513,7 @@ function RoleGridSplitPane({
             <span className="mosaic-head-left">
               <span className={`dot ${activityDot(kind)}`} aria-hidden="true" />
               <strong className="mono">{pane.name}</strong>
-              <ProfileSwitcher client={client} owner={pane.name} target={{ kind: "pane", paneId: pane.id }}
+              <ProfileSwitcher project={project} client={client} owner={pane.name} target={{ kind: "pane", paneId: pane.id }}
                 machineId={pane.machineId} fallbackMachineId={worktree?.primaryMachineId} machines={snapshot.machines}
                 profiles={paneProfiles(worktree, snapshot.cliProfiles)} current={pane.currentProfileId} manual={!pane.automaticModel} disabled={!editable} />
             </span>
@@ -539,7 +548,7 @@ function IdleRoleSplitPane({
   roleId,
   config,
   defaultModelId,
-  primaryMachineId,
+  project,
   onDefaultModelChange,
   onNotify,
 }: {
@@ -551,7 +560,7 @@ function IdleRoleSplitPane({
   roleId: string;
   config: RolePanelConfig;
   defaultModelId?: string;
-  primaryMachineId?: string;
+  project?: Project;
   onDefaultModelChange(profileId: string): void;
   onNotify: Notify;
 }) {
@@ -562,8 +571,8 @@ function IdleRoleSplitPane({
   const roleName = role?.config.name ?? roleId;
   const description = role?.config.instructions.split("\n").find(line => line.trim())?.replace(/^#+\s*/, "")
     || `Ready to take delegated tasks as ${roleName}`;
-  const options = buildModelOptions(snapshot, controlMachineId, primaryMachineId);
-  const profileIds = new Set(snapshot.cliProfiles.map(p => p.id));
+  const options = buildModelOptions(snapshot, controlMachineId, project?.config.primaryMachineId, project?.directoryKind);
+  const profileIds = new Set(options.filter(option => !option.lockReason).map(option => option.id));
   const liveTeam = resolveSessionTeam(snapshot, session).team;
   const teamMember = liveTeam?.config.roles.find(m => m.roleId === roleId);
   const frozenMember = worktree?.frozenTeam.team.config.roles.find(m => m.roleId === roleId)
@@ -572,8 +581,7 @@ function IdleRoleSplitPane({
   const selectedModel = canUpdateLiveTeam
     ? resolveProfileId([...(teamMember?.cliOrder ?? []), defaultModelId, options[0]?.id], profileIds)
     : resolveProfileId([defaultModelId, ...(frozenMember?.cliOrder ?? []), ...(teamMember?.cliOrder ?? []), options[0]?.id], profileIds);
-  const archiveFrozen = !!worktree && worktree.archiveProgress.status !== "completed" && archiving(worktree.archiveProgress);
-  const taskOpen = !archiveFrozen && worktree?.archiveProgress.status !== "completed";
+  const taskOpen = !isSessionFrozen(session, worktree);
   const canSend = taskOpen && canDispatchToManager(session);
   const editable = !!worktree && taskOpen;
 
@@ -642,7 +650,7 @@ function IdleRoleSplitPane({
       <div className="standby-card">
         <div>
           <strong>{roleName} is on call (no terminal running)</strong>
-          <div className="muted-copy">{description}. Dispatch a task below to ask Manager to spin up {roleName}.</div>
+          <div className="muted-copy">{description}.{taskOpen && ` Dispatch a task below to ask Manager to spin up ${roleName}.`}</div>
         </div>
 
         <div className="field">
@@ -652,6 +660,7 @@ function IdleRoleSplitPane({
             ariaLabel={`Default model for ${roleName}`}
             value={selectedModel}
             options={options}
+            disabled={!taskOpen}
             onChange={id => void updateModel(id)}
           />
           {worktree && frozenMember && <span className="dim-copy">This Worktree keeps its frozen Team. Changes apply when you add this role to a project.</span>}
@@ -667,7 +676,7 @@ function IdleRoleSplitPane({
               data-menu-focus="dispatch"
               value={taskText}
               disabled={!canSend || busy}
-              placeholder={`Dispatch a task to ${roleName}...`}
+              placeholder={taskOpen ? `Dispatch a task to ${roleName}...` : "Dispatch paused"}
               aria-label={`Dispatch a task to ${roleName}`}
               onChange={event => setTaskText(event.currentTarget.value)}
             />
@@ -675,8 +684,8 @@ function IdleRoleSplitPane({
               {busy ? "Sending..." : "Dispatch"}
             </button>
           </div>
-          {!canSend && <span className="dim-copy">{archiveFrozen
-            ? worktree.archiveProgress.status === "blocked" ? "Archive paused — resolve the blocker in the conversation view." : "Archiving is in progress; task dispatch is paused."
+          {!canSend && <span className="dim-copy">{!taskOpen
+            ? worktree?.archiveProgress.status === "blocked" ? "Archive paused — resolve the blocker in the conversation view." : "Archiving is in progress; task dispatch is paused."
             : "Manager must be active to forward a task."}</span>}
           {editable && <div className="form-actions">
             <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void spawnPane()}>
@@ -800,6 +809,7 @@ export function RightSplitPane({
         : "There are no active or standby roles in this session."}</p>
     </section>;
   }
+  const editable = !!worktree && !isSessionFrozen(session, worktree);
   const { configOpen = false } = splitTarget;
   const roleConfig = (roleId: string): RolePanelConfig => ({
     toggle: <button type="button" ref={toggleRef} className="btn btn-ghost btn-xs" aria-expanded={configOpen}
@@ -819,10 +829,12 @@ export function RightSplitPane({
     const config = roleConfig(roleId);
     if (splitTarget.kind === "role-grid" && panes.length) {
       return <RoleGridSplitPane
+        project={project}
         key={roleId}
         client={client}
         snapshot={snapshot}
         worktree={worktree}
+        editable={editable}
         role={role}
         roleId={roleId}
         config={config}
@@ -846,7 +858,7 @@ export function RightSplitPane({
       role={role}
       roleId={roleId}
       config={config}
-      primaryMachineId={project?.config.primaryMachineId}
+      project={project}
       defaultModelId={roleDefaultModels[roleId]}
       onDefaultModelChange={profileId => onRoleDefaultModelChange(roleId, profileId)}
       onNotify={onNotify}
@@ -873,7 +885,7 @@ export function RightSplitPane({
       if (configOpen) onSelectSplit({ ...splitTarget, configOpen: false });
       onInspectorTab(tab);
     }}
-    editable={!!worktree && !isSessionFrozen(session, worktree)}
+    editable={editable}
     onOpenTerminal={target => {
       onSelectSplit({ kind: "instance", paneId: target.id });
       onInspectorTab("terminal");

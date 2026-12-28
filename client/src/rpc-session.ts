@@ -4,6 +4,8 @@ import { RpcError, request } from "./rpc";
 import { RpcFrames, type OpenPipe, type Pipe } from "./stdio";
 
 const HANDSHAKE_TIMEOUT_MS = 20_000;
+const HISTORY_TIMEOUT_MS = 30_000;
+export class HistoryTimeout extends Error {}
 const IDLE_INTERVAL_MS = 15_000;
 const SLOW_REQUEST_INTERVALS = 9;
 export const LONG_OPERATIONS = new Set<keyof RpcMethods>([
@@ -11,6 +13,8 @@ export const LONG_OPERATIONS = new Set<keyof RpcMethods>([
   "machine.install",
   "machine.check",
   "machine.delete",
+  "session.archive",
+  "session.delete",
   "pane.move",
   "cliProfile.switch",
   "skillPack.preview",
@@ -30,6 +34,7 @@ export class RpcSession {
   private closed = false;
   private bound = false;
   private watchdog: ReturnType<typeof setTimeout>;
+  private expiredHistory = new Set<number>();
   private pending = new Map<number, { deadline: number; resolve(value: unknown): void; reject(reason: Error): void }>();
 
   constructor(open: OpenPipe, push: (record: EventRecord) => void,
@@ -53,6 +58,7 @@ export class RpcSession {
       }
       const id = "id" in value && value.id;
       if (typeof id !== "number") throw Error("Invalid RPC response id");
+      if (this.expiredHistory.delete(id)) return;
       const call = this.pending.get(id);
       if (!call || (!("result" in value) && !("error" in value))) throw Error("Invalid RPC response");
       this.pending.delete(id);
@@ -130,9 +136,17 @@ export class RpcSession {
     return new Promise((resolve, reject) => {
       const longOperation = LONG_OPERATIONS.has(method);
       const deadline = longOperation ? Date.now() + 180_000 : 0;
-      this.pending.set(id, { deadline, resolve: result => resolve(result as RpcMethods[M]["result"]), reject });
+      const timer = method === "conversation.read" || method === "conversation.readChunk" ? setTimeout(() => {
+        this.pending.delete(id);
+        this.expiredHistory.add(id);
+        reject(new HistoryTimeout("History download timed out."));
+      }, HISTORY_TIMEOUT_MS) : undefined;
+      this.pending.set(id, { deadline,
+        resolve: result => { clearTimeout(timer); resolve(result as RpcMethods[M]["result"]); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
       try { this.frames.send(request(id, method, { input })); }
-      catch (error) { this.pending.delete(id); reject(error); }
+      catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }
 
@@ -143,5 +157,6 @@ export class RpcSession {
     this.pipe.close();
     for (const call of this.pending.values()) call.reject(Error("Control plane connection closed"));
     this.pending.clear();
+    this.expiredHistory.clear();
   }
 }

@@ -54,6 +54,8 @@ trp project-collect REPOSITORY BRANCH [--head-only]   Read Git metrics without a
 trp project-collect REPOSITORY --custom SPEC MODES    Run a controlled Widget collector
 trp exec-with-env --env-file PATH --allow VAR... -- COMMAND [ARG...]
 trp project get | set-branch BRANCH --expected-revision REV | set-team --json FILE|- --expected-revision REV
+trp project export-config init|update              Export the Project's shareable .troupe/ files
+trp project check-config DIRECTORY                Check a candidate .troupe/ directory before sharing
 trp widget schema | list | get ID | refresh [ID]
 trp widget upsert --json FILE|- --expected-revision REV [--pin]
 trp widget delete ID --expected-revision REV | layout --json FILE|- --expected-revision REV
@@ -79,9 +81,11 @@ trp version                     Query the control plane via the Pane doc
 trp hook | trp statusline       Report CLI data via the Pane doc
 trp transcript read PATH --from POSITION --max BYTES
 trp control connect             Connect a client over stdio
-trp control install             Install or upgrade the systemd user service
+trp control install             Install the launchd or systemd user service
+trp control status --json       Inspect the local control service
+trp control restart             Restart the managed control service
 trp control upgrade [--confirm-channel]   Upgrade a running control plane
-trp control uninstall           Uninstall the systemd user service
+trp control uninstall           Remove the user service and keep all data
 trp machine add <hostname>        Log in and register a Machine in hc";
 
 const REPORT_HELP: &str = "trp report RESULT [--file PATH] [--dispatch ID] [--verdict approved|changes-requested] [--repo OWNER/REPO] [--pr N] [--head SHA] [--supersedes OLD_PR]  Report to the Manager";
@@ -208,9 +212,11 @@ fn main() -> ExitCode {
         ["archive-stop-holders", args @ ..] => archive::stop_holders(args),
         ["archive-busy", directories @ ..] => archive::processes(directories),
         ["archive-files", directory, delivered @ ..] => archive::conclusions(directory, delivered),
+        ["archive-draft", directory, output] => archive::draft_file(directory, output),
         ["archive-project", input] => archive::project(input),
         [
-            action @ ("probe-delivery" | "probe-delivery-prs" | "close-delivery"),
+            action @ ("probe-delivery" | "probe-delivery-prs" | "close-delivery"
+            | "close-delivery-prs"),
             host,
             repository,
             branches @ ..,
@@ -220,7 +226,7 @@ fn main() -> ExitCode {
         [
             "probe-login",
             action @ ("exec-with-env" | "check-env" | "probe-hosting" | "probe-delivery"
-            | "probe-delivery-prs" | "close-delivery"),
+            | "probe-delivery-prs" | "close-delivery" | "close-delivery-prs"),
             args @ ..,
         ] => role_cli::probe_login(action, args),
         ["model-default", cli, args @ ..] => role_cli::login(&["model-default-run", cli], args),
@@ -340,6 +346,9 @@ fn main() -> ExitCode {
             skill_discovery::run_effective(cli, Path::new(repo))
         }
         ["repo-config", dir] => config::repo::files::cli(Path::new(dir), None, false, None),
+        ["repo-config", dir, "--status", branch] => {
+            control::repo_config_status_cli(Path::new(dir), branch)
+        }
         ["repo-config", dir, "--file", file] => {
             config::repo::files::cli(Path::new(dir), Some(Path::new(file)), false, None)
         }
@@ -411,6 +420,8 @@ fn main() -> ExitCode {
             .and_then(|p| {
                 service::upgrade(&p, args.last().is_some_and(|s| s == "--confirm-channel"))
             }),
+        ["control", "status", "--json"] => Paths::resolve().and_then(|p| service::status(&p)),
+        ["control", "restart"] => Paths::resolve().and_then(|p| service::restart(&p)),
         ["control", "install"] => Paths::resolve().and_then(|p| service::install(&p)),
         ["control", "uninstall"] => Paths::resolve().and_then(|p| service::uninstall(&p)),
         _ => {

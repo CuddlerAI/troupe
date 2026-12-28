@@ -13,7 +13,7 @@ import { SessionWorkspace } from "../src/session-workspace";
 import { TerminalPool, type PaneTarget } from "../src/terminal-pool";
 import type { Terminals } from "../src/terminal-view";
 import { answerConfirmation, confirmationDialog } from "./confirm-dialog";
-import { sessionScenario, startingManager } from "./session-scenario";
+import { replyingHistory, sessionScenario, startingManager } from "./session-scenario";
 import { pane } from "./terminal-scenario";
 import { button, press } from "./workspace-dom";
 
@@ -834,6 +834,40 @@ test("Tool results return to their original step across replies and turns", () =
   ]);
 });
 
+test("Turn trace keeps progress, separate command runs and complete subagent reports behind one summary", async t => {
+  const { scenario, flow, click } = await open(t);
+  const command = (stepId: string) => ({ kind: "command" as const, command: "make check", stepId, head: "ok", truncated: false, omittedBytes: 0 });
+  await act(async () => scenario.transcribe({ user: "Verify the change" },
+    { kind: "thought", stepId: "plan", text: "Review fixtures" },
+    { kind: "progress", stepId: "update", text: "Looking into the timeout" },
+    command("first"), { ...command("next"), failed: true },
+    { kind: "subagent", stepId: "review", text: "/root/feedback" },
+    command("last"), { reply: "Checks finished", replyDurationMs: 59000 },
+    { kind: "subagentResult", stepId: "review", head: "Findings\nAll clear", durationMs: 18000, truncated: false, omittedBytes: 0 }));
+  const summary = flow().querySelector(".conversation-steps > button")!;
+  assert.match(summary.textContent!, /Worked for 59s · Thought · 1 update · Ran 3 commands · 1 subagent/);
+  assert.match(summary.textContent!, /1 failed/);
+  assert.equal(flow().querySelectorAll(".msg-manager-meta").length, 1);
+  assert.doesNotMatch(flow().textContent!, /Looking into|Review fixtures|All clear/);
+  await click(summary);
+  const rail = flow().querySelector('[aria-label="Manager work trace"]')!;
+  assert.equal(rail.querySelector(".trace-update p")?.textContent, "Looking into the timeout");
+  assert.equal(rail.querySelectorAll(".msg-manager-meta").length, 0);
+  const pills = rail.querySelectorAll(".trace-node > button");
+  assert.equal(pills.length, 4);
+  assert.match(pills[1].textContent!, /Ran 2 commands/);
+  assert.match(pills[2].textContent!, /Subagent \/root\/feedback.*18s.*View report/);
+  assert.match(pills[3].textContent!, /Ran 1 command/);
+  await click(pills[1]);
+  assert.equal(rail.querySelectorAll(".conversation-step").length, 2);
+  await click(pills[2]);
+  assert.match(rail.textContent!, /Findings\nAll clear/);
+  await click(summary);
+  assert.equal(flow().querySelectorAll(".trace-node").length, 0);
+  await act(async () => scenario.transcribe({ user: "Old session" }, command("old"), { kind: "manager", text: "Ready", options: [] }));
+  assert.doesNotMatch(flow().querySelectorAll(".conversation-steps > button")[1].textContent!, /Worked for/);
+});
+
 test("Later updates replace the same step and distinguish interrupted, rejected and background commands", async t => {
   const { scenario, until, entries, flow, click } = await open(t);
   const command = (stepId: string, head: string, extra: { running?: boolean; interrupted?: boolean; notExecuted?: boolean; background?: boolean } = {}) =>
@@ -847,6 +881,7 @@ test("Later updates replace the same step and distinguish interrupted, rejected 
   assert.match(summary().textContent!, /1 failed/);
   assert.equal(summary().getAttribute("aria-expanded"), "false");
   await click(summary());
+  await click(group().querySelector('.trace-node[data-kind="command"] > button')!);
   const rows = () => [...group().querySelectorAll(".conversation-step")];
   const states = () => rows().map(row => row.querySelector(".step-state")?.textContent ?? "");
   assert.deepEqual(states(), ["Running in background", "Interrupted", "Not executed", "Interrupted"]);
@@ -875,23 +910,27 @@ test("Summary, details and panel tracking reflect merged commands, thinking and 
       truncated: true, omittedBytes: 2048, startedAt: "2026-12-09T05:00:01Z", finishedAt: "2026-12-09T05:00:05Z" }),
     { kind: "subagent", stepId: "helper", text: "Look for more examples" }, { ...output, head: "Outdated" }, { ...output, head: "Final result" }));
   const summary = flow().querySelector(".conversation-steps > button")!;
-  assert.match(summary.textContent!, /Thought · Read 1 file · Ran 1 command · Delegated 1 task/);
-  assert.match(summary.textContent!, /5s/);
+  assert.match(summary.textContent!, /Thought · Ran 2 commands · 1 subagent/);
+  assert.doesNotMatch(summary.textContent!, /Worked for/);
   assert.match(summary.textContent!, /1 failed/);
   assert.equal(flow().querySelector(".step-list"), null);
   await click(summary);
-  const panel = flow().querySelector<HTMLOListElement>(".step-list")!;
+  const trace = flow().querySelector(".trace-rail")!;
+  const groups = trace.querySelectorAll(".trace-node > button");
+  assert.match(groups[1].textContent!, /5s/);
+  for (const pill of groups) await click(pill);
+  const panel = trace.querySelector<HTMLOListElement>(".step-list")!;
   const row = (index: number) => panel.querySelectorAll(".conversation-step")[index];
-  assert.equal(row(1).querySelector(".step-duration")?.textContent, "2s");
-  assert.match(row(1).querySelector("button")!.textContent!, /…\/src\/components\/sidebar.tsx/);
-  assert.doesNotMatch(row(2).querySelector("button")!.textContent!, /cat results/);
+  assert.equal(row(0).querySelector(".step-duration")?.textContent, "2s");
+  assert.match(row(0).querySelector("button")!.textContent!, /…\/src\/components\/sidebar.tsx/);
+  assert.doesNotMatch(row(1).querySelector("button")!.textContent!, /cat results/);
   for (const e of panel.querySelectorAll(".conversation-step > button")) await click(e);
-  assert.deepEqual([...row(0).querySelectorAll("p")].map(node => node.textContent), ["Review the files", "Verify changes"]);
-  assert.match(row(1).querySelector("pre")!.textContent!, /\/home\/dev\/worktree/);
-  assert.deepEqual([...row(2).querySelectorAll(".step-detail > *")].map(node => node.textContent),
+  assert.deepEqual([...trace.querySelectorAll('[data-kind="thought"] p')].map(node => node.textContent), ["Review the files", "Verify changes"]);
+  assert.match(row(0).querySelector("pre")!.textContent!, /\/home\/dev\/worktree/);
+  assert.deepEqual([...row(1).querySelectorAll(".step-detail > *")].map(node => node.textContent),
     ["npm test\ncat results", "error head", "Omitted ~2 KB", "error tail"]);
-  assert.equal(row(3).querySelector("pre")?.textContent, "Final result");
-  assert.doesNotMatch(panel.textContent!, /Outdated/);
+  assert.equal(trace.querySelector('[data-kind="subagent"] pre')?.textContent, "Final result");
+  assert.doesNotMatch(trace.textContent!, /Outdated/);
   Object.defineProperties(panel, { scrollHeight: { value: 700 }, clientHeight: { value: 200 } });
   const scroll = (top: number) => act(() => { panel.scrollTop = top; panel.dispatchEvent(new page.Event("scroll") as unknown as Event); });
   scroll(200);
@@ -900,11 +939,13 @@ test("Summary, details and panel tracking reflect merged commands, thinking and 
   scroll(500);
   await act(async () => scenario.transcribe(command("last", "ls")));
   assert.equal(panel.scrollTop, 700);
-  await click(row(4).querySelector("button")!);
-  assert.equal(row(4).querySelector("pre:last-child")?.textContent, "(no output)");
+  const later = trace.querySelectorAll('[data-kind="command"]')[1];
+  await click(later.querySelector("button")!);
+  await click(later.querySelector(".conversation-step > button")!);
+  assert.equal(later.querySelector("pre:last-child")?.textContent, "(no output)");
 });
 
-test("Activity shows server time, latest four thinking lines and active tools with independent steps and terminal", async t => {
+test("Turn trace uses server time and keeps live steps, commands and terminal independently expandable", async t => {
   const reads: string[] = [];
   const { scenario, flow, click } = await open(t, async (address, id) => { reads.push(address + " " + id); return "Raw screen"; });
   let now = Date.now();
@@ -918,18 +959,20 @@ test("Activity shows server time, latest four thinking lines and active tools wi
   const action = () => activity().querySelector('[aria-label="Toggle current steps"]')!;
   assert.match(activity().textContent!, /Working for 14s/);
   assert.equal(action().querySelector(".step-label")!.textContent, "Thinking");
-  assert.equal(activity().querySelector(".reply-thought")?.textContent, "two\nthree\nfour\nfive");
+  assert.doesNotMatch(activity().textContent!, /two|three|four|five/);
   const call = { kind: "command" as const, toolKind: "command" as const, toolName: "Bash", command: "cargo test", target: "cargo test",
     stepId: "tests", head: "", running: true, truncated: false, omittedBytes: 0 };
   await act(async () => scenario.transcribe(call));
   assert.match(action().textContent!, /Running cargo test/);
-  assert.equal(activity().querySelector(".reply-thought"), null);
+  assert.equal(activity().querySelector(".trace-rail"), null);
   assert.equal(activity().querySelector(".step-summary")?.textContent, "Thought · Ran 1 command");
   assert.equal(flow().querySelector(".conversation-steps"), null);
   assert.equal(reads.length, 0);
   await click(action());
-  assert.equal(activity().querySelectorAll(".conversation-step").length, 2);
-  await click(activity().querySelectorAll(".conversation-step > button")[1]);
+  assert.equal(activity().querySelectorAll(".trace-node").length, 2);
+  assert.equal(activity().querySelectorAll(".trace-node .reply-pulse").length, 1);
+  await click(activity().querySelector('[data-kind="command"] > button')!);
+  await click(activity().querySelector(".conversation-step > button")!);
   assert.doesNotMatch(activity().textContent!, /\(no output\)/);
   await act(async () => scenario.transcribe({ ...call, running: false, failed: true, head: "compile error" }));
   assert.equal(activity().querySelector(".reply-summary .step-state")?.textContent, "1 failed");
@@ -946,6 +989,13 @@ test("Activity shows server time, latest four thinking lines and active tools wi
   assert.equal(activity().querySelector(".terminal-preview")?.textContent, "Raw screen");
   await click(button(activity(), "Terminal"));
   assert.equal(activity().querySelector(".terminal-preview"), null);
+  await act(async () => scenario.transcribe({ reply: "Test complete", replyDurationMs: 65000 }));
+  assert.equal(flow().querySelectorAll(".reply-progress").length, 0);
+  assert.equal(flow().querySelectorAll(".trace-rail").length, 0);
+  assert.match(flow().querySelector(".conversation-steps")!.textContent!, /Worked for 1m 05s/);
+  await act(async () => scenario.transcribe({ kind: "subagentResult", stepId: "agent",
+    head: "Late review", truncated: false, omittedBytes: 0 }));
+  assert.equal(flow().querySelectorAll(".reply-progress").length, 0);
   await act(async () => scenario.update({ conversationState: { kind: "ready" }, replyStartedAt: null }));
   assert.equal(flow().querySelector(".reply-progress"), null);
   assert.match(flow().querySelector(".conversation-steps")?.textContent ?? "", /1 failed/);
@@ -976,6 +1026,101 @@ test("Activity maps tool actions, targets and icons including legacy names and c
   await act(async () => scenario.transcribe({ kind: "command", stepId: "legacy", command: "Read src/legacy.ts",
     running: true, head: "", truncated: false, omittedBytes: 0 }));
   assert.equal(progress().querySelector(".reply-action .step-label")!.textContent, "Reading src/legacy.ts");
+});
+
+test("Reply trace preserves the permission card and one duration across updates in a turn", () => {
+  const createdAt = "2026-12-09T00:00:10Z";
+  const row = (id: string, content: ConversationEntry["content"]): ConversationEntry =>
+    ({ turnId: "first", id, sessionId: "s", createdAt, content });
+  const permission = row("permission", { kind: "prompt", promptKind: "permission", text: "Allow edit?", options: [],
+    action: { kind: "openTerminal", terminal: { machineId: "local", hcTerminalId: "m" } } });
+  const updates = [row("a", { kind: "progress", stepId: "a", text: "Before" }),
+    row("b", { kind: "progress", stepId: "b", text: "After" })];
+  const history = [row("user", { kind: "user", text: "Check" }), updates[0], permission, updates[1]];
+  const live = conversationFlow(history, true, createdAt);
+  assert.deepEqual(live.steps.map(group => group[0]), updates.map(entry => entry.content));
+  assert.deepEqual(live.items.map(item => item.key), ["user", "permission"]);
+  const reply = { ...row("answer", { kind: "manager", text: "Done", options: [] }), replyDurationMs: 6000 };
+  const done = conversationFlow([...history, reply], true, createdAt);
+  assert.equal(done.answered, true);
+  assert.deepEqual(done.items.map(item => "steps" in item ? [item.durationMs, item.steps.map(group => group[0].stepId)] : item.entry.id),
+    ["user", "permission", [6000, ["a", "b"]], "answer"]);
+  assert.equal(flowItems([updates[0], permission, { ...reply, turnId: "second" }])
+    .some(item => "steps" in item && item.durationMs != null), false);
+});
+
+test("Reply trace stays on the responding turn across independent cards", () => {
+  const start = "2026-12-09T00:00:10Z";
+  const entry = (turnId: string, id: string, content: ConversationEntry["content"]): ConversationEntry =>
+    ({ turnId, id, sessionId: "s", createdAt: start, content });
+  const call = { kind: "command" as const, stepId: "r", command: "ls", head: "", running: true, truncated: false, omittedBytes: 0 };
+  for (const card of [{ kind: "forwarded", text: "Status" }, { kind: "worktreeStarted", worktreeId: "w" }] as const) {
+    const history = [entry("a", "user", { kind: "user", text: "Check" }),
+      entry("a", "update", { kind: "progress", stepId: "note", text: "Checking" }), entry("a", "run", call),
+      entry("b", "card", card)];
+    const live = conversationFlow(history, true, start);
+    assert.deepEqual(live.steps.map(step => step[0].stepId), ["note", "r"], card.kind);
+    assert.ok(live.items.some(item => "entry" in item && item.entry.id === "card"));
+    history.push(entry("a", "result", { ...call, running: false, head: "file" }));
+    assert.equal(conversationFlow(history, true, start).steps.length, 2);
+    history.push({ ...entry("a", "reply", { kind: "manager", text: "Done", options: [] }), replyDurationMs: 8000 });
+    const settled = conversationFlow(history, true, start);
+    assert.ok(settled.answered, card.kind);
+    assert.equal(settled.steps.length, 0);
+    assert.deepEqual(settled.items.flatMap(item => "steps" in item ? [item.durationMs] : []), [8000]);
+  }
+});
+
+test("Reply trace preserves interleaved legacy Claude blocks with the same record ID", () => {
+  const parts: ConversationEntry["content"][] = [
+    { kind: "progress", stepId: "record", text: "A" },
+    { kind: "subagent", stepId: "agent", text: "Review" },
+    { kind: "progress", stepId: "record", text: "B" },
+  ];
+  const items = flowItems(parts.map((content, i) =>
+    ({ sessionId: "s", turnId: "turn", id: String(i), createdAt: "2026-12-09T00:00:10Z", content })));
+  assert.deepEqual(items.flatMap(item => "steps" in item ? item.steps.map(step => step[0]) : []), parts);
+});
+
+test("Reply trace shows the full subagent path next to its expanded report", async t => {
+  const { scenario, flow, click } = await open(t);
+  const path = "/root/" + "investigation/".repeat(20) + "feedback";
+  await act(async () => scenario.transcribe({ user: "Verify" },
+    { kind: "subagent", stepId: "review", text: path },
+    { kind: "subagentResult", stepId: "review", head: "All clear", truncated: false, omittedBytes: 0 },
+    { reply: "Done", replyDurationMs: 8000 }));
+  await click(flow().querySelector(".conversation-steps > button")!);
+  await click(flow().querySelector('[data-kind="subagent"] > button')!);
+  assert.equal(flow().querySelector(".step-detail p")?.textContent, path);
+  assert.equal(flow().querySelector(".step-detail pre")?.textContent, "All clear");
+});
+
+test("A late result on the latest page cannot take over the active turn while its original step is missing", () => {
+  const { latest, older, replyStartedAt } = replyingHistory();
+  for (const start of [undefined, replyStartedAt]) {
+    const first = conversationFlow(latest, true, start);
+    assert.deepEqual(first.steps, [[latest[99].content]]);
+    assert.ok(first.items.every(item => "entry" in item));
+    const full = conversationFlow([...older, ...latest], true, start);
+    assert.deepEqual(full.steps, first.steps);
+    assert.deepEqual(full.items.filter(item => "steps" in item), [
+      { key: "delegate", steps: [[older[1].content, latest[50].content]] },
+    ]);
+  }
+  const compact = { ...latest[0], content: { kind: "user" as const, text: "/compact" } };
+  assert.ok(conversationFlow([compact, latest[50]], true).compacting);
+});
+
+test("A command completed from before the reply cannot claim the latest page's running steps", () => {
+  const { latest, older, replyStartedAt } = replyingHistory();
+  const finished = { ...latest[50], content: { kind: "command" as const, stepId: "previous", command: "ls",
+    running: false, startedAt: older[0].createdAt, head: "file", truncated: false, omittedBytes: 0 } };
+  const notice = { ...latest[0], id: "notice", turnId: "notice", content: { kind: "forwarded" as const, text: "Status" } };
+  for (const cards of [[], [notice]]) {
+    const flow = conversationFlow([latest[0], finished, ...cards, latest[99]], true, replyStartedAt);
+    assert.deepEqual(flow.steps, [[latest[99].content]]);
+    assert.deepEqual(flow.items.flatMap(item => "steps" in item ? item.steps : []), [[finished.content]]);
+  }
 });
 
 test("Late results keep their original position and new replies clear prior steps and compaction state", () => {

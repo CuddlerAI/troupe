@@ -9,7 +9,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { compare, valid } from "semver";
 import { CONTRACT_VERSION, type ControlInfo, type Machine } from "./generated/contract";
-import { resolveControlTarget, type ControlProfileInput } from "./control-profiles";
+import { isDirectLocal, resolveControlTarget, type ControlTarget } from "./control-profiles";
 import { isRecord } from "./is-record";
 import { cacheBinaryCommand, controlCommand, isLocalControlCommand, sshAuthFailure, sshAuthenticationHint } from "./process-pipe";
 import { fingerprint, isTrpTarget, sshCommand, trpTargets, type TrpTarget } from "./machine-api";
@@ -32,22 +32,26 @@ export async function matchesTrpVersion(path: string, version: string, signal?: 
 }
 
 export async function installDesktopTrp(
-  destination: string, bundled: string, version: string, fetchBinary: () => Promise<Buffer>, background?: AbortSignal,
+  destination: string, bundled: string, version: string, fetchBinary: () => Promise<Buffer>,
+  { signal, background }: { signal?: AbortSignal; background?: boolean } = {},
 ) {
-  const installed = await trpVersion(destination);
+  const installed = await trpVersion(destination, signal);
+  signal?.throwIfAborted();
   if (installed === version) return destination;
   if (background && installed && valid(installed) && compare(installed, version) > 0) return destination;
-  background?.throwIfAborted();
   const directory = dirname(destination);
   await mkdir(directory, { recursive: true });
   const temp = await mkdtemp(join(directory, ".trp-"));
   try {
     const staged = join(temp, "trp");
-    if (await matchesTrpVersion(bundled, version)) await copyFile(bundled, staged);
-    else await writeFile(staged, await fetchBinary());
+    const matches = await matchesTrpVersion(bundled, version, signal);
+    signal?.throwIfAborted();
+    if (matches) await copyFile(bundled, staged);
+    else await writeFile(staged, await fetchBinary(), { signal });
     await chmod(staged, 0o755);
-    if (!(await matchesTrpVersion(staged, version))) throw Error("The trp fingerprint does not match the control plane. Retry the install.");
-    background?.throwIfAborted();
+    const verified = await matchesTrpVersion(staged, version, signal);
+    signal?.throwIfAborted();
+    if (!verified) throw Error("The trp fingerprint does not match the control plane. Retry the install.");
     await rename(staged, destination);
     return destination;
   } finally {
@@ -106,7 +110,7 @@ export async function refreshManagedDesktopTrp(
       (desktop.trpManaged !== true && desktop.setup.kind !== "ready")) return;
   const local = await readBundledBuild(bundled);
   if (signal.aborted || local.fingerprint !== fingerprint(remote)) return;
-  await installDesktopTrp(destination, bundled, local.fingerprint, bundleChanged, signal);
+  await installDesktopTrp(destination, bundled, local.fingerprint, bundleChanged, { signal, background: true });
 }
 
 function bundleChanged(): never {
@@ -142,7 +146,7 @@ shift 2
 "$tmp" control upgrade "$@"`;
 
 export async function prepareControlUpgrade(
-  bundled: string, remote: ControlInfo, env: NodeJS.ProcessEnv, profile: ControlProfileInput | undefined,
+  bundled: string, remote: ControlInfo, env: NodeJS.ProcessEnv, profile: ControlTarget | undefined,
   confirm: (from: string, to: string, affected: number) => Promise<boolean>, signal?: AbortSignal,
 ) {
   const local = await readBundledBuild(bundled);
@@ -168,12 +172,12 @@ export async function prepareControlUpgrade(
 }
 
 async function upgradeControl(
-  bundled: string, version: string, env: NodeJS.ProcessEnv, profile: ControlProfileInput | undefined,
+  bundled: string, version: string, env: NodeJS.ProcessEnv, profile: ControlTarget | undefined,
   flags: string[], signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
   const options = { env, timeout: 180_000, signal };
-  if (env.TROUPE_CONTROL_COMMAND) {
+  if (env.TROUPE_CONTROL_COMMAND || isDirectLocal(env, profile)) {
     await exec(bundled, ["control", "upgrade", ...flags], options);
     return;
   }
@@ -205,7 +209,7 @@ export interface RelayConnection {
   id: number;
   info: ControlInfo;
   signal: AbortSignal;
-  profile?: ControlProfileInput;
+  profile?: ControlTarget;
   desktopPlatform?: NodeJS.Platform;
 }
 
@@ -234,7 +238,7 @@ async function fetchTrp(bundled: string, args: string[], path: string, env: Node
 }
 
 async function uploadTrp(path: string, target: TrpTarget, version: string, env: NodeJS.ProcessEnv,
-  profile: ControlProfileInput | undefined, signal: AbortSignal) {
+  profile: ControlTarget | undefined, signal: AbortSignal) {
   const hash = createHash("sha256");
   let size = 0;
   for await (const chunk of createReadStream(path, { signal })) {

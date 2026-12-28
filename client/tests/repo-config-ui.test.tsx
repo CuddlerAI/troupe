@@ -59,13 +59,17 @@ function dialogFixture() {
   return { project: projectValue, role, profile, teamRole, team, manager, snapshot, board };
 }
 
-function CreationForm({ client, roleDefaultModels }: { client: ControlClient; roleDefaultModels?: Record<string, string> }) {
+function CreationForm({ client, roleDefaultModels, onCreated = () => {} }: {
+  client: ControlClient;
+  roleDefaultModels?: Record<string, string>;
+  onCreated?(id: string): void;
+}) {
   const { snapshot } = client.store.getState();
   const [draft, setDraft] = useState(() => initialProjectDraft(snapshot));
   const [busy, setBusy] = useState(false);
   return <>
     <CreateProjectForm formId="new-project" client={client} snapshot={snapshot} draft={draft} onChange={setDraft}
-      busy={busy} setBusy={setBusy} roleDefaultModels={roleDefaultModels} onCreated={() => {}} />
+      busy={busy} setBusy={setBusy} roleDefaultModels={roleDefaultModels} onCreated={onCreated} />
     <button form="new-project" type="submit">Create</button>
   </>;
 }
@@ -253,6 +257,21 @@ for (const detected of [true, false]) {
   });
 }
 
+test("new Git Projects initialize in their first chat without writing the checkout", async t => {
+  const control = creationScenario();
+  control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", hasDotTroupe: false }));
+  const opened: string[] = [];
+  const host = await mount(t, client => <CreationForm client={client} onCreated={id => opened.push(id)} />, control);
+  await fill(host.querySelector("#project-folder-input")!, "/workspace/repo");
+  await click(host.querySelector<HTMLInputElement>(".repo-config-init-toggle input")!);
+  await click(button(host, "Create"));
+  assert.equal(opened.length, 1);
+  assert.equal(control.requests.filter(r => r.method === "session.create").length, 1);
+  assert.ok(!control.requests.some(r => r.method === "project.initRepoConfig"));
+  assert.deepEqual(control.requests.filter(r => r.method === "conversation.send").map(r => r.params.input),
+    [{ sessionId: opened[0], text: "$troupe-config init", mode: "auto" }]);
+});
+
 for (const confirmPaths of [true, false]) {
   const retry = confirmPaths ? "Confirm repository paths" : "Create & Start Chat";
   test(`CreateProjectForm retries only initialization via ${retry} and opens the original Session`, async t => {
@@ -260,7 +279,7 @@ for (const confirmPaths of [true, false]) {
     const opened: string[] = [];
     const warning = "Check local absolute path /Users/alice/dev in .troupe/rules.md";
     const offline = "Cannot read .troupe: Primary Machine is not connected";
-    control.handle("project.probeDirectory", () => ({ exists: true, kind: "git", hasDotTroupe: false }));
+    control.handle("project.probeDirectory", () => ({ exists: true, kind: "plain", hasDotTroupe: false }));
     let attempts = 0;
     control.handle("project.initRepoConfig", ({ projectId }) => {
       if (++attempts === 1) {
@@ -436,6 +455,7 @@ async function migrationHome(t: TestContext, file: string, secret = false) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const control = new FakeControl();
   const { project, snapshot, board, manager, team, role } = dialogFixture();
+  project.directoryKind = "plain";
   project.repoConfigMode = "local";
   project.repoRoles = [];
   project.commandApprovals = [];
@@ -542,6 +562,7 @@ test("Project Home keeps the short scan visible if the control plane publishes r
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const control = new FakeControl();
   const { project, snapshot, board } = dialogFixture();
+  project.directoryKind = "plain";
   project.repoConfigMode = "local";
   control.emit({ kind: "domainChanged", change: { operation: "upsert", entity: { resource: "project", value: project } } });
   control.handle("projectBoard.get", () => board);

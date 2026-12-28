@@ -244,3 +244,18 @@ test("Switch CLI Profile submenu distinguishes default, auto-named flagged and c
   assert.equal(new Set(labels).size, 5);
   assert.ok(labels.every(label => !label.includes("gpu-box-01 · gpu-box-01")));
 });
+
+test("Plain folder Pane context menu keeps remote CLI Profiles visible and disabled", () => {
+  const { session, worktree, instance, project, role, actions } = fixture();
+  actions.snapshot.cliProfiles = [
+    { id: "local", config: { name: "Local model", cli: "codex", model: "local", flags: [] } },
+    { id: "remote", config: { name: "Remote model", machineId: "machine:remote", cli: "codex", model: "remote", flags: [] } },
+  ];
+  const menu = buildTreeMenuItems({ kind: "role-pane", session, worktree, pane: instance, role, project: { ...project, directoryKind: "plain" } }, actions);
+  const item = menu.find(item => item.id === "profile");
+  assert.ok(item && "submenu" in item);
+  const remote = item.submenu?.find(entry => entry.id === "remote");
+  assert.equal(remote?.disabled, true);
+  assert.match(remote.label, /Requires Git/);
+  assert.equal(item.submenu?.find(entry => entry.id === "local")?.disabled, false);
+});

@@ -101,9 +101,9 @@ pub(super) fn writable(db: &Connection, id: &SessionId) -> Result<(), Fault> {
     if matches!(session.phase, SessionPhase::Archived) {
         return Err(Fault::invalid("Archived sessions are read-only".into()));
     }
-    if let Some(id) = session.worktree_id {
+    if let Some(id) = &session.worktree_id {
         let worktree: Worktree = store::get(db, "worktree", &id.0)?;
-        if archive::frozen(db, &worktree)? {
+        if archive::conversation_frozen(&session, &worktree) {
             return Err(Fault::invalid("This session is being archived".into()));
         }
     }

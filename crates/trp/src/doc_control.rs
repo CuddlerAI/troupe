@@ -1,5 +1,6 @@
 use crate::control::manager_transcript;
 use crate::hc::{Doc, Entry, Notice, Peer, WINDOW};
+use crate::hook::CodexHeader;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -262,7 +263,25 @@ impl Route {
                 .unwrap_or(1200),
         );
         let mut reply_poll = None;
+        let mut probes = task::JoinSet::new();
+        let mut probing = HashSet::new();
         loop {
+            match self.pending_paths() {
+                Ok(paths) => {
+                    for path in paths {
+                        if probing.insert(path.clone()) {
+                            let route = self.clone();
+                            let retry_at = schedule.retry_at;
+                            probes.spawn_local(async move {
+                                let header =
+                                    probe_rollout(retry_at, || route.read_header(&path)).await;
+                                (path, header)
+                            });
+                        }
+                    }
+                }
+                Err(error) => eprintln!("list pending Codex hooks: {error:#}"),
+            }
             let deadline = schedule
                 .deadline()
                 .into_iter()
@@ -276,14 +295,19 @@ impl Route {
             } else {
                 reply_poll = None;
             }
-            let woke = tokio::select! {
+            let wake = tokio::select! {
+                Some(probe) = probes.join_next(), if !probes.is_empty() => {
+                    let Ok((path, header)) = probe else { return };
+                    probing.remove(&path);
+                    HookWake::Replay(self.replay_hooks(&path, &header).await)
+                }
                 changed = hooks.changed() => {
                     if changed.is_err() {
                         return;
                     }
-                    true
+                    HookWake::Notified
                 }
-                _=time::sleep_until(deadline.unwrap_or(schedule.recheck_at)), if deadline.is_some()=>false,
+                _=time::sleep_until(deadline.unwrap_or(schedule.recheck_at)), if deadline.is_some()=>HookWake::Timer,
                 _=time::sleep_until(reply_poll.unwrap_or(schedule.recheck_at)), if reply_poll.is_some()=>{
                     if let Err(error) = self.poll_reply().await {
                         eprintln!("read active Manager transcript: {error:#}");
@@ -295,10 +319,10 @@ impl Route {
                 _=changes.changed()=>{
                     let db = self.db.borrow();
                     if db.query_row("SELECT EXISTS(SELECT 1 FROM osc_turn_ends WHERE short=?)",[&self.short],|r|r.get::<_,bool>(0)).unwrap_or(false) {
-                        true
+                        HookWake::Notified
                     } else if manager_transcript::needs_stopped_cleanup(&db, &self.short).unwrap_or(false) {
                         self.catch_up_wanted.set(true);
-                        false
+                        HookWake::Timer
                     } else {
                         continue
                     }
@@ -309,7 +333,7 @@ impl Route {
             }
             let read_transcript = schedule
                 .step(
-                    woke,
+                    wake,
                     &self.catch_up_wanted,
                     time::Instant::now,
                     || self.consume_hooks(),
@@ -363,41 +387,47 @@ impl Route {
             if self.handler.rewinds.contains(&self.short) {
                 return Ok(read_any);
             }
-            let found = self.accept_report(e, &body)?;
-            self.publish()?;
-            let mut read = match &found.transcript {
-                Some(t) => {
-                    read_any = true;
-                    self.read_transcript(&mut peer, t).await
-                }
-                None => Ok(()),
-            };
-            if let Some(text) = found.permission
-                && self.cursors()?.is_some()
-            {
-                manager_transcript::permission(&mut self.db.borrow_mut(), &self.short, text)?;
-                self.publish()?;
-            }
-            if found.ends {
-                if let (Some(reply), Some(t)) = (&found.reply, &found.transcript) {
-                    for _ in 0..RECHECKS {
-                        if read.is_err()
-                            || manager_transcript::replied(&self.db.borrow(), &self.short, reply)?
-                        {
-                            break;
-                        }
-                        time::sleep(RECHECK).await;
-                        read = self.read_transcript(&mut peer, t).await;
-                    }
-                }
-                if read.is_ok() {
-                    self.finish_turns(true)?;
-                }
-            }
-            read?;
+            let found = self.accept_report(e, body)?;
+            read_any |= self.apply_hook(&mut peer, found).await?;
         }
         Ok(read_any)
     }
+
+    async fn apply_hook(&self, peer: &mut Peer, found: manager_transcript::Hooked) -> Result<bool> {
+        if found.ignored {
+            return Ok(false);
+        }
+        self.publish()?;
+        let mut read = match &found.transcript {
+            Some(t) => self.read_transcript(peer, t).await,
+            None => Ok(()),
+        };
+        if let Some(text) = found.permission
+            && self.cursors()?.is_some()
+        {
+            manager_transcript::permission(&mut self.db.borrow_mut(), &self.short, text)?;
+            self.publish()?;
+        }
+        if found.ends {
+            if let (Some(reply), Some(t)) = (&found.reply, &found.transcript) {
+                for _ in 0..RECHECKS {
+                    if read.is_err()
+                        || manager_transcript::replied(&self.db.borrow(), &self.short, reply)?
+                    {
+                        break;
+                    }
+                    time::sleep(RECHECK).await;
+                    read = self.read_transcript(peer, t).await;
+                }
+            }
+            if read.is_ok() {
+                self.finish_turns(true)?;
+            }
+        }
+        read?;
+        Ok(found.transcript.is_some())
+    }
+
     async fn consume_commands(&self, replies: &mut Doc) -> Result<()> {
         let mut peer = Peer::bounded(IO_TIMEOUT).await?;
         let doc = peer.get(&self.name('c'), self.machine()).await?;
@@ -611,6 +641,125 @@ impl Route {
         }
         Ok(())
     }
+    async fn transcript_bytes(&self, peer: &mut Peer, path: &str, offset: u64) -> Result<Vec<u8>> {
+        let chunk = self.transcript_chunk.get();
+        let argv = json!([
+            "trp",
+            "transcript",
+            "read",
+            path,
+            "--from",
+            offset.to_string(),
+            "--max",
+            chunk.to_string()
+        ]);
+        let started = time::Instant::now();
+        let result = peer
+            .call("machine.exec", json!({"on": self.machine(), "argv": argv}))
+            .await
+            .inspect_err(|error| {
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                {
+                    self.transcript_chunk
+                        .set((chunk / 2).max(TRANSCRIPT_CHUNK_FLOOR));
+                }
+            })?;
+        let decode = |key: &str| -> Result<Vec<u8>> {
+            Ok(STANDARD.decode(
+                result[key]
+                    .as_str()
+                    .context("hc returned no command output")?,
+            )?)
+        };
+        ensure!(
+            result["code"] == 0,
+            "read Manager transcript: {}",
+            String::from_utf8_lossy(&decode("stderr")?)
+        );
+        if result["truncated"] != false {
+            self.transcript_chunk
+                .set((chunk / 2).max(TRANSCRIPT_CHUNK_FLOOR));
+            bail!("hc truncated transcript output");
+        }
+        let bytes = decode("stdout")?;
+        if bytes.len() == chunk && started.elapsed() < IO_TIMEOUT / 4 {
+            self.transcript_chunk.set((chunk * 2).min(TRANSCRIPT_CHUNK));
+        }
+        Ok(bytes)
+    }
+
+    fn pending_paths(&self) -> Result<Vec<String>> {
+        let db = self.db.borrow();
+        let mut stmt =
+            db.prepare("SELECT DISTINCT path FROM pending_codex_hooks WHERE short=? AND token=?")?;
+        Ok(stmt
+            .query_map(params![self.short, self.token], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    async fn read_header(&self, path: &str) -> Result<CodexHeader> {
+        let mut peer = Peer::bounded(IO_TIMEOUT).await?;
+        let mut header = Vec::new();
+        while header.len() < crate::transcript::READ_LIMIT {
+            let bytes = self
+                .transcript_bytes(&mut peer, path, header.len() as u64)
+                .await?;
+            header.extend_from_slice(&bytes);
+            if bytes.is_empty() || bytes.contains(&b'\n') {
+                break;
+            }
+        }
+        let parsed = crate::hook::codex_header(&header);
+        if parsed == CodexHeader::Message
+            && let Some(token) = &self.token
+        {
+            return Ok(manager_transcript::pending_message_owner(
+                &self.db.borrow(),
+                &self.short,
+                token,
+                path,
+            )?
+            .map_or(CodexHeader::Pending, CodexHeader::Main));
+        }
+        Ok(parsed)
+    }
+
+    async fn replay_hooks(&self, path: &str, header: &CodexHeader) -> Result<bool> {
+        let Some(token) = &self.token else {
+            return Ok(false);
+        };
+        if matches!(header, CodexHeader::Child(_)) {
+            self.db.borrow().execute(
+                "DELETE FROM pending_codex_hooks WHERE short=? AND token=? AND path=?",
+                params![self.short, token, path],
+            )?;
+            return Ok(false);
+        }
+        let hooks = {
+            let db = self.db.borrow();
+            let mut stmt = db.prepare(
+                "SELECT seq,data FROM pending_codex_hooks WHERE short=? AND token=? AND path=? ORDER BY seq",
+            )?;
+            stmt.query_map(params![self.short, token, path], |r| {
+                Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut read_any = false;
+        let mut peer = Peer::bounded(IO_TIMEOUT).await?;
+        for (seq, data) in hooks {
+            if self.cursors()?.is_none() {
+                break;
+            }
+            let mut body = serde_json::from_str(&data)?;
+            let found = self.commit_report(seq, token, "hook", &mut body, Some(header))?;
+            read_any |= self.apply_hook(&mut peer, found).await?;
+        }
+        Ok(read_any)
+    }
+
     async fn read_transcript(
         &self,
         peer: &mut Peer,
@@ -622,53 +771,11 @@ impl Route {
         let mut pending = Vec::new();
         loop {
             let cursor = manager_transcript::cursor(&self.db.borrow(), t)?;
-            let chunk = self.transcript_chunk.get();
-            let argv = json!([
-                "trp",
-                "transcript",
-                "read",
-                t.path,
-                "--from",
-                (cursor.offset + pending.len() as u64).to_string(),
-                "--max",
-                chunk.to_string()
-            ]);
-            let started = time::Instant::now();
-            let result = peer
-                .call("machine.exec", json!({"on": self.machine(), "argv": argv}))
-                .await
-                .inspect_err(|error| {
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-                    {
-                        self.transcript_chunk
-                            .set((chunk / 2).max(TRANSCRIPT_CHUNK_FLOOR));
-                    }
-                })?;
-            let decode = |key: &str| -> Result<Vec<u8>> {
-                Ok(STANDARD.decode(
-                    result[key]
-                        .as_str()
-                        .context("hc returned no command output")?,
-                )?)
-            };
-            ensure!(
-                result["code"] == 0,
-                "read Manager transcript: {}",
-                String::from_utf8_lossy(&decode("stderr")?)
-            );
-            if result["truncated"] != false {
-                self.transcript_chunk
-                    .set((chunk / 2).max(TRANSCRIPT_CHUNK_FLOOR));
-                bail!("hc truncated transcript output");
-            }
-            let bytes = decode("stdout")?;
+            let bytes = self
+                .transcript_bytes(peer, &t.path, cursor.offset + pending.len() as u64)
+                .await?;
             if bytes.is_empty() {
                 return Ok(());
-            }
-            if bytes.len() == chunk && started.elapsed() < IO_TIMEOUT / 4 {
-                self.transcript_chunk.set((chunk * 2).min(TRANSCRIPT_CHUNK));
             }
             pending.extend_from_slice(&bytes);
             let full = pending.len() >= crate::transcript::READ_LIMIT;
@@ -693,20 +800,60 @@ impl Route {
             pending.drain(..consumed as usize);
         }
     }
-    fn accept_report(&self, e: &Entry, body: &Value) -> Result<manager_transcript::Hooked> {
+    fn accept_report(&self, e: &Entry, mut body: Value) -> Result<manager_transcript::Hooked> {
+        self.commit_report(e.seq, &e.token, &e.kind, &mut body, None)
+    }
+
+    fn commit_report(
+        &self,
+        seq: u64,
+        token: &str,
+        kind: &str,
+        body: &mut Value,
+        header: Option<&CodexHeader>,
+    ) -> Result<manager_transcript::Hooked> {
         let mut db = self.db.borrow_mut();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut found = manager_transcript::Hooked::default();
-        if tx.execute("UPDATE doc_routes SET hook_seq=? WHERE short=? AND machine=? AND token=? AND hook_seq<?",
-            params![e.seq,self.short,self.on,e.token,e.seq])?>0 && matches!(e.kind.as_str(),"hook"|"statusline") {
-            tx.execute("INSERT INTO doc_reports(short,seq,kind,data) VALUES(?,?,?,?)",params![self.short,e.seq,e.kind,body.to_string()])?;
+        let accepted = if header.is_some() {
+            tx.execute(
+                "DELETE FROM pending_codex_hooks WHERE short=? AND token=? AND seq=?",
+                params![self.short, token, seq],
+            )?
+        } else {
+            tx.execute("UPDATE doc_routes SET hook_seq=? WHERE short=? AND machine=? AND token=? AND hook_seq<?",
+                params![seq,self.short,self.on,token,seq])?
+        };
+        if accepted > 0 && matches!(kind, "hook" | "statusline") {
+            if kind == "hook" {
+                if let Some(header) = header {
+                    found.ignored =
+                        !manager_transcript::verify_rollout(&tx, &self.short, body, header)?;
+                } else if manager_transcript::needs_codex_owner(&tx, &self.short, token, body)? {
+                    tx.execute(
+                        "INSERT INTO pending_codex_hooks(short,token,seq,path,data) VALUES(?,?,?,?,?)",
+                        params![self.short, token, seq, body["transcript_path"].as_str(), body.to_string()],
+                    )?;
+                    found.ignored = true;
+                }
+                if !found.ignored {
+                    found = manager_transcript::hook(&tx, &self.short, body)?;
+                }
+                if found.ignored {
+                    tx.commit()?;
+                    return Ok(found);
+                }
+            }
+            tx.execute(
+                "INSERT INTO doc_reports(short,seq,kind,data) VALUES(?,?,?,?)",
+                params![self.short, seq, kind, body.to_string()],
+            )?;
             tx.execute("DELETE FROM doc_reports WHERE short=?1 AND seq IN (SELECT seq FROM doc_reports WHERE short=?1 ORDER BY seq DESC LIMIT -1 OFFSET ?2)",params![self.short,WINDOW])?;
             crate::control::hot_switch::observe(&tx, &self.short, body)?;
-            if e.kind == "statusline" {
+            if kind == "statusline" {
                 manager_transcript::statusline(&tx, &self.short, body)?;
             } else {
-                found = manager_transcript::hook(&tx, &self.short, body)?;
-                crate::control::quota::note(&tx, &self.short, e.seq, body)?;
+                crate::control::quota::note(&tx, &self.short, seq, body)?;
                 if let Some(cli_session) = body
                     .get("session_id")
                     .or_else(|| body.get("conversationId"))
@@ -731,10 +878,9 @@ impl Route {
                         )?;
                     }
                     if let Some(owner) = owner
-                        && let Ok(mut pane) =
-                            crate::runtime_store::get::<troupe_contract::domain::Pane>(
-                                &tx, "pane", &owner,
-                            )
+                        && let Ok(mut pane) = crate::runtime_store::get::<
+                            troupe_contract::domain::Pane,
+                        >(&tx, "pane", &owner)
                         && let Some((cli, flags)) =
                             crate::control::hot_switch::pane_cli_target(&tx, &owner, &pane)
                     {
@@ -797,6 +943,31 @@ enum OscTurnEnd {
     Ended { recheck: bool },
 }
 
+async fn probe_rollout(
+    retry_at: Option<time::Instant>,
+    read_header: impl AsyncFn() -> Result<CodexHeader>,
+) -> CodexHeader {
+    if let Some(at) = retry_at {
+        time::sleep_until(at).await;
+    }
+    let mut delay = RETRY;
+    loop {
+        if let Ok(header) = read_header().await
+            && !matches!(header, CodexHeader::Pending | CodexHeader::Invalid)
+        {
+            return header;
+        }
+        time::sleep(delay).await;
+        delay = (delay * 2).min(RETRY_LIMIT);
+    }
+}
+
+enum HookWake {
+    Notified,
+    Timer,
+    Replay(Result<bool>),
+}
+
 struct HookSchedule {
     rechecks: u8,
     recheck_at: time::Instant,
@@ -823,7 +994,7 @@ impl HookSchedule {
 
     async fn step<H, HFut, C, CFut, F, FFut>(
         &mut self,
-        woke: bool,
+        wake: HookWake,
         catch_up_wanted: &Cell<bool>,
         now: impl Fn() -> time::Instant,
         consume_hooks: H,
@@ -839,16 +1010,21 @@ impl HookSchedule {
         FFut: std::future::Future<Output = Result<OscTurnEnd>>,
     {
         let start = now();
-        let retrying = self.retry_at.is_some_and(|at| woke || at <= start);
+        let (notified, replay) = match wake {
+            HookWake::Notified => (true, Ok(false)),
+            HookWake::Timer => (false, Ok(false)),
+            HookWake::Replay(read) => (false, read),
+        };
+        let retrying = self.retry_at.is_some_and(|at| notified || at <= start);
         if self.rechecks > 0 && self.recheck_at <= start {
             self.rechecks -= 1;
             self.recheck_at = start + RECHECK;
             catch_up_wanted.set(true);
         }
-        let mut outcome = Ok(());
-        let mut should_recheck = false;
-        let mut read_transcript = false;
-        if woke || retrying {
+        let mut should_recheck = matches!(replay, Ok(true));
+        let mut read_transcript = should_recheck;
+        let mut outcome = replay.map(|_| ());
+        if outcome.is_ok() && (notified || retrying) {
             match consume_hooks().await {
                 Ok(read_any) => {
                     should_recheck |= read_any;
@@ -1347,7 +1523,7 @@ mod tests {
             let entry: Entry = serde_json::from_value(json!({
                 "seq": seq, "kind": "hook", "token": "tok", "data": {"conversationId": session_id}
             }))?;
-            route.accept_report(&entry, &entry.data)?;
+            route.accept_report(&entry, entry.data.clone())?;
             assert_eq!(route.cursors()?, Some((seq, 0)));
             let pane: Value = crate::runtime_store::get(&store.db, "pane", "pane:1")?;
             assert_eq!(
@@ -1417,7 +1593,7 @@ mod tests {
         let backfill: Entry = serde_json::from_value(json!({
             "seq": 1, "kind": "hook", "token": "tok", "data": {"session_id": "sess-1"}
         }))?;
-        route.accept_report(&backfill, &backfill.data)?;
+        route.accept_report(&backfill, backfill.data.clone())?;
         let pane: Value = crate::runtime_store::get(&store.db, "pane", "pane:1")?;
         assert_eq!(
             pane["currentCliSession"],
@@ -1432,7 +1608,7 @@ mod tests {
         let handed_off: Entry = serde_json::from_value(json!({
             "seq": 2, "kind": "hook", "token": "tok", "data": {"session_id": "sess-2"}
         }))?;
-        route.accept_report(&handed_off, &handed_off.data)?;
+        route.accept_report(&handed_off, handed_off.data.clone())?;
         let pane: Value = crate::runtime_store::get(&store.db, "pane", "pane:1")?;
         assert_eq!(
             pane["currentCliSession"],
@@ -1986,7 +2162,7 @@ mod tests {
             let clock = &self.clock;
             self.schedule
                 .step(
-                    true,
+                    HookWake::Notified,
                     &self.catch_up_wanted,
                     || clock.get(),
                     || {
@@ -2010,7 +2186,7 @@ mod tests {
             let clock = &self.clock;
             self.schedule
                 .step(
-                    true,
+                    HookWake::Notified,
                     &self.catch_up_wanted,
                     || clock.get(),
                     || async { Ok(false) },
@@ -2031,7 +2207,7 @@ mod tests {
             let ran = Cell::new(false);
             self.schedule
                 .step(
-                    false,
+                    HookWake::Timer,
                     &self.catch_up_wanted,
                     || clock.get(),
                     || async { Ok(false) },
@@ -2232,6 +2408,78 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_completed_probe_cannot_consume_the_retry_for_unread_hooks() {
+        for replay_read in [false, true] {
+            let now = time::Instant::now();
+            let mut schedule = HookSchedule::new(now);
+            let attempts = Cell::new(0);
+            let wanted = Cell::new(false);
+            let mut step = async |wake, at| {
+                let read = schedule
+                    .step(
+                        wake,
+                        &wanted,
+                        || at,
+                        || async {
+                            attempts.set(attempts.get() + 1);
+                            ensure!(
+                                attempts.get() > 1,
+                                "transient hook read failure before Stop"
+                            );
+                            Ok(true)
+                        },
+                        || async { Ok(()) },
+                        || async { Ok(OscTurnEnd::None) },
+                    )
+                    .await;
+                (read, schedule.retry_at)
+            };
+            let (_, retry) = step(HookWake::Notified, now).await;
+            let retry_at = retry.unwrap();
+            let replay = || HookWake::Replay(Ok(replay_read));
+            assert_eq!(
+                step(replay(), now + RETRY / 2).await,
+                (replay_read, Some(retry_at)),
+                "An early probe must preserve the retry for an unread Stop",
+            );
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(step(replay(), retry_at).await, (true, None));
+            assert_eq!(
+                attempts.get(),
+                2,
+                "A probe at the deadline must also retry the hook document"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_replay_delays_the_next_rollout_probe() {
+        let now = time::Instant::now();
+        let mut schedule = HookSchedule::new(now);
+        schedule
+            .step(
+                HookWake::Replay(Err(anyhow::anyhow!("apply_hook failed"))),
+                &Cell::new(false),
+                || now,
+                || async { Ok(false) },
+                || async { Ok(()) },
+                || async { Ok(OscTurnEnd::None) },
+            )
+            .await;
+        let read = async || Ok(CodexHeader::Child(None));
+        assert!(
+            timeout(Duration::ZERO, probe_rollout(schedule.retry_at, read))
+                .await
+                .is_err(),
+            "Do not read the header again before the failed replay's retry deadline"
+        );
+        assert_eq!(
+            probe_rollout(Some(now), read).await,
+            CodexHeader::Child(None)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn schedule_step_reports_transcript_read_only_when_a_read_actually_succeeded() {
         let now = time::Instant::now();
         let mut schedule = HookSchedule::new(now);
@@ -2239,7 +2487,7 @@ mod tests {
 
         let no_read = schedule
             .step(
-                true,
+                HookWake::Notified,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(false) },
@@ -2251,7 +2499,7 @@ mod tests {
 
         let osc_fallback_without_read = schedule
             .step(
-                true,
+                HookWake::Notified,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(false) },
@@ -2264,7 +2512,7 @@ mod tests {
         catch_up_wanted.set(true);
         let catch_up_ok = schedule
             .step(
-                false,
+                HookWake::Timer,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(false) },
@@ -2277,7 +2525,7 @@ mod tests {
         catch_up_wanted.set(true);
         let catch_up_err = schedule
             .step(
-                false,
+                HookWake::Timer,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(false) },
@@ -2289,7 +2537,7 @@ mod tests {
 
         let hook_read_ok = schedule
             .step(
-                true,
+                HookWake::Notified,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(true) },
@@ -2302,7 +2550,7 @@ mod tests {
         let mut osc_hook_schedule = HookSchedule::new(now);
         let osc_hook_read = osc_hook_schedule
             .step(
-                false,
+                HookWake::Timer,
                 &catch_up_wanted,
                 || now,
                 || async { Ok(false) },

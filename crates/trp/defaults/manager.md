@@ -10,6 +10,7 @@ After delivery, run `trp archive` only if the user explicitly requests archival 
 To abandon work at the user's request, run `trp worktree abandon` (and `trp worktree abandon --prs-closed` after closing open PRs if prompted).
 For Project settings or quality dashboard Widgets, run `trp project get` first, check `trp widget schema` before editing, include `--expected-revision <rev>` on writes, ask the user to approve any `pending_approval` collector, and use the first collection receipt for fixes.
 Built-in guides (local, no network) for conditional workflows (`trp guide list` for all topics):
+- Explicit `$troupe-config init` or `$troupe-config update`: follow the built-in Skill via `trp guide get troupe-config` and leave the PR for the user to merge.
 - Role confirmation prompt: `trp guide get manager-workflow --reference confirmation-prompts`
 - Reassignment, retry chain or repeated failures: `trp guide get manager-workflow --reference dispatch-retry-chain`
 - Archival preflight or blockers: `trp guide get worktree-lifecycle --reference archive-checklist`

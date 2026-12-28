@@ -166,7 +166,11 @@ function selectionQuote(view: HTMLElement) {
   };
 }
 
-export function SelectionQuote({ scroll, onQuote }: { scroll: RefObject<HTMLElement | null>; onQuote?: OnQuote }) {
+export function SelectionQuote({ scroll, syncedScroll, onQuote }: {
+  scroll: RefObject<HTMLElement | null>;
+  syncedScroll?: RefObject<{ top: number }>;
+  onQuote?: OnQuote;
+}) {
   const [selected, setSelected] = useState<ReturnType<typeof selectionQuote>>(null);
   const button = useRef<HTMLButtonElement>(null);
   const enabled = !!onQuote;
@@ -185,6 +189,11 @@ export function SelectionQuote({ scroll, onQuote }: { scroll: RefObject<HTMLElem
     const hide = () => setSelected(null);
     const current = () => composing ? null : selectionQuote(view);
     const refresh = () => setSelected(current());
+    const onScroll = (event: Event) => {
+      if (event.target === view && syncedScroll?.current.top === view.scrollTop) {
+        setSelected(previous => previous && current());
+      } else hide();
+    };
     const pointerDown = (event: PointerEvent) => {
       const target = event.target;
       keepSelectionClick = false;
@@ -217,7 +226,7 @@ export function SelectionQuote({ scroll, onQuote }: { scroll: RefObject<HTMLElem
     doc.addEventListener("compositionstart", startComposition, true);
     doc.addEventListener("compositionend", endComposition, true);
     doc.addEventListener("focusout", endComposition, true);
-    window.addEventListener("scroll", hide, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hide);
     return () => {
       resize?.disconnect();
@@ -228,10 +237,10 @@ export function SelectionQuote({ scroll, onQuote }: { scroll: RefObject<HTMLElem
       doc.removeEventListener("compositionstart", startComposition, true);
       doc.removeEventListener("compositionend", endComposition, true);
       doc.removeEventListener("focusout", endComposition, true);
-      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", hide);
     };
-  }, [scroll, enabled]);
+  }, [scroll, syncedScroll, enabled]);
   if (!selected || !onQuote) return null;
   return createPortal(<button ref={button} className="selection-quote" type="button" style={selected.style}
     onMouseDown={event => event.preventDefault()} onClick={() => {

@@ -65,6 +65,291 @@ fn observer(core: &HcSession) -> Client {
     other
 }
 
+fn sign_in_steps() -> Value {
+    json!([
+        {"state":"blocked","kind":"auth","msg":"Sign in required"},{"await_file":"login"},
+        {"state":"idle"},{"capture_input":"wire","through":"hello"},{"state":"working"},{"await_file":"hold"}
+    ])
+}
+
+fn wait_for_auth(core: &HcSession, session: &Value) {
+    let addr = session["managerTerminal"]["hcTerminalId"].as_str().unwrap();
+    let terminal = wait_for(
+        || add_panes::hc_get(core, addr),
+        |t| t["reported"] == true && t["status"]["kind"] == "auth",
+    );
+    assert_eq!(terminal["status"]["state"], "blocked");
+    assert_eq!(terminal["turn"], 0);
+}
+
+fn wait_for_marker(core: &HcSession, file: &str) {
+    wait_within(
+        support::RPC_TIMEOUT,
+        || json!(core.root().join(file).exists()),
+        |v| v == true,
+    );
+}
+
+fn assert_delivered(core: &HcSession, c: &mut Client, session: &Value) {
+    assert!(fallback::capture(core, "wire").trim().ends_with("hello"));
+    assert_eq!(contents(&history(c, session, 1)), [said("user", "hello")]);
+}
+
+fn assert_no_submission(core: &HcSession, c: &mut Client, session: &Value) {
+    assert!(state_db(
+        core,
+        "SELECT NOT EXISTS(SELECT 1 FROM pending_manager_inputs WHERE session=?1)
+            AND NOT EXISTS(SELECT 1 FROM manager_input_markers WHERE session=?1)
+            AND NOT EXISTS(SELECT 1 FROM conversation_queue WHERE session=?1 AND submission_id IS NOT NULL)",
+        session["id"].as_str().unwrap()
+    ));
+    assert!(
+        !history(c, session, 0)
+            .iter()
+            .any(|e| e["content"]["kind"] == "user")
+    );
+}
+
+#[test]
+fn agy_startup_auth_waits_for_login_before_sending() -> Result<()> {
+    send_during_sign_in(false)
+}
+
+#[test]
+fn agy_startup_auth_rechecks_a_blocked_send_before_retrying() -> Result<()> {
+    send_during_sign_in(true)
+}
+
+pub(super) fn login_before_recheck(core: &HcSession) -> Result<()> {
+    wait_for_marker(core, "proxy.sock.blocked");
+    let addr = fs::read_to_string(core.root().join("proxy.sock.blocked"))?;
+    fs::write(core.root().join("login"), "")?;
+    let terminal = wait_within(
+        support::RPC_TIMEOUT,
+        || add_panes::hc_get(core, &addr),
+        |t| t["reported"] == true && t["status"]["state"] == "idle",
+    );
+    assert_eq!(terminal["turn"], 0);
+    fs::write(core.root().join("proxy.sock.idle"), "")?;
+    Ok(())
+}
+
+#[test]
+fn agy_retries_when_login_finishes_before_the_blocked_send_recheck() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "hold-manager-start");
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let session = cli_manager(&core, &mut c, "agy", sign_in_steps())?;
+    wait_for_auth(&core, &session);
+    fs::write(core.root().join("proxy.sock.race"), "clear")?;
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"hello"}),
+    );
+    login_before_recheck(&core)?;
+    let reply = c.receive_with_timeout(QUICK);
+    assert_eq!(
+        reply.get("result"),
+        Some(&Value::Null),
+        "Retry the first agy input after login: {reply}"
+    );
+    assert_delivered(&core, &mut c, &session);
+    Ok(())
+}
+
+fn send_during_sign_in(race: bool) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "hold-manager-start");
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let session = cli_manager(&core, &mut c, "agy", sign_in_steps())?;
+    wait_for_auth(&core, &session);
+    if race {
+        fs::write(core.root().join("proxy.sock.race"), "")?;
+    }
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"hello"}),
+    );
+    if race {
+        wait_for_marker(&core, "proxy.sock.blocked");
+    }
+    let early = c.try_receive(QUICK);
+    assert!(early.is_none(), "{early:?}");
+    assert_eq!(core.root().join("proxy.sock.blocked").exists(), race);
+    fs::write(core.root().join("login"), "")?;
+    let reply = c.receive();
+    assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+    assert_delivered(&core, &mut c, &session);
+    Ok(())
+}
+
+fn assert_blocked_send(
+    core: &HcSession,
+    c: &mut Client,
+    session: &Value,
+    reason: &str,
+) -> Result<()> {
+    fs::write(core.root().join("proxy.sock.arm"), "blocked")?;
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"hello"}),
+    );
+    let reply = c.receive_with_timeout(Duration::from_secs(2));
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Manager terminal is blocked") && message.contains(reason),
+        "{message}"
+    );
+    assert!(!core.root().join("proxy.sock.trace").exists());
+    assert_no_submission(core, c, session);
+    Ok(())
+}
+
+#[test]
+fn agy_startup_auth_expires_without_submitting_input() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy_with_env(
+        &core,
+        "retry-input",
+        &[("TROUPE_STARTUP_AUTH_GRACE_MS", "750")],
+    );
+    let session = cli_manager(&core, &mut c, "agy", sign_in_steps())?;
+    wait_for_auth(&core, &session);
+    let start = Instant::now();
+    assert_blocked_send(&core, &mut c, &session, "Sign in required")?;
+    assert!(start.elapsed() >= Duration::from_millis(400));
+    wait_within(
+        support::RPC_TIMEOUT,
+        || call(&mut c, "session.get", json!({"id":session["id"]})),
+        |s| s["managerState"]["activity"]["reason"] == "auth",
+    );
+    let confirmed = Instant::now();
+    assert_blocked_send(&core, &mut c, &session, "Sign in required")?;
+    assert!(confirmed.elapsed() < Duration::from_millis(500));
+    Ok(())
+}
+
+#[test]
+fn claude_startup_auth_rejects_input_without_a_grace_period() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = cli_manager(&core, &mut c, "claude", sign_in_steps())?;
+    wait_for_auth(&core, &session);
+    assert_blocked_send(&core, &mut c, &session, "Sign in required")
+}
+
+#[test]
+fn agy_runtime_permission_rejects_input_immediately() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "agy",
+        json!([
+            {"state":"working"},{"hook":"PreInvocation"},
+            {"state":"blocked","kind":"permission","msg":"Allow read?"},{"await_file":"hold"}
+        ]),
+    )?;
+    wait_for(
+        || call(&mut c, "session.get", json!({"id":session["id"]})),
+        |s| s["managerState"]["activity"]["reason"] == "permission",
+    );
+    assert_blocked_send(&core, &mut c, &session, "Allow read?")
+}
+
+#[test]
+fn agy_retries_a_repeatedly_rejected_idle_send_only_once_at_startup() -> Result<()> {
+    for (steps, turn, attempts) in [
+        (json!([{"state":"idle"},{"await_file":"hold"}]), 0, 2),
+        (
+            json!([{"state":"working"},{"state":"idle"},{"await_file":"hold"}]),
+            1,
+            1,
+        ),
+    ] {
+        let core = HcSession::start()?;
+        install(&core)?;
+        let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+        let session = cli_manager(&core, &mut c, "agy", steps)?;
+        let addr = session["managerTerminal"]["hcTerminalId"].as_str().unwrap();
+        let idle = wait_for(
+            || add_panes::hc_get(&core, addr),
+            |t| t["reported"] == true && t["status"]["state"] == "idle",
+        );
+        assert_eq!(idle["turn"], turn);
+        let draft = attachments::upload(&mut c, &session, "retry.log", b"retry");
+        let file = call(&mut c, "conversation.finishAttachment", draft);
+        fs::write(core.root().join("proxy.sock.arm"), "blocked")?;
+        let reply = quick_rpc(
+            &mut c,
+            "conversation.send",
+            json!({"sessionId":session["id"],"text":"hello","attachmentIds":[file["id"]]}),
+        );
+        let refusals = fs::read_to_string(core.root().join("proxy.sock.refusals"))?;
+        assert_eq!(
+            refusals.lines().count(),
+            attempts,
+            "Only retry a cleared startup block once on turn zero"
+        );
+        assert_no_submission(&core, &mut c, &session);
+        assert!(state_db(
+            &core,
+            "SELECT sent_entry_id IS NULL FROM conversation_attachments WHERE id=?1",
+            file["id"].as_str().unwrap()
+        ));
+        assert_eq!(
+            reply["error"]["message"],
+            "Manager terminal is blocked (input required). Open the Manager terminal to resolve it."
+        );
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    Ok(())
+}
+
+#[test]
+fn manager_permission_after_unsettled_input_stops_before_the_retry() -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "retry-input");
+    let session = cli_manager(
+        &core,
+        &mut c,
+        "agy",
+        json!([
+            {"state":"idle"},{"await_file":"proxy.sock.trace"},
+            {"state":"blocked","kind":"permission","msg":"Allow write?"},{"await_file":"hold"}
+        ]),
+    )?;
+    fs::write(core.root().join("proxy.sock.arm"), "unsettled")?;
+    fs::write(core.root().join("proxy.sock.hold"), "")?;
+    c.send(
+        "conversation.send",
+        json!({"sessionId":session["id"],"text":"hello"}),
+    );
+    wait_input_retry_check(&core);
+    let addr = session["managerTerminal"]["hcTerminalId"].as_str().unwrap();
+    wait_for(
+        || add_panes::hc_get(&core, addr),
+        |t| t["status"]["kind"] == "permission",
+    );
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let reply = c.receive_with_timeout(Duration::from_secs(2));
+    assert!(!core.root().join("proxy.sock.retried").exists());
+    assert_eq!(
+        reply["error"]["message"],
+        "Manager terminal is blocked (Allow write?). Open the Manager terminal to resolve it."
+    );
+    assert_eq!(reply["error"]["code"], -32602);
+    assert_no_submission(&core, &mut c, &session);
+    Ok(())
+}
+
 fn blocked_event(subscriber: &Client, id: &Value, reason: &str) -> Value {
     let deadline = Instant::now() + support::RPC_TIMEOUT;
     loop {
@@ -150,6 +435,189 @@ fn rename_persists_and_competing_launches_are_rejected_during_startup() -> Resul
     assert!(ready["managerTerminal"].is_object(), "{ready}");
     assert_eq!(ready["name"], "renamed");
     assert_eq!(ready["currentProfileId"], manager["config"]["cliOrder"][0]);
+    Ok(())
+}
+
+enum SignIn {
+    Transient,
+    Confirmed,
+    Race,
+    Cleared,
+    Steer,
+}
+
+#[test]
+fn agy_startup_auth_defers_the_queue_until_idle() -> Result<()> {
+    queued_sign_in(SignIn::Transient)
+}
+
+#[test]
+fn agy_startup_auth_resumes_the_queue_after_confirmed_login_block() -> Result<()> {
+    queued_sign_in(SignIn::Confirmed)
+}
+
+#[test]
+fn agy_startup_auth_releases_the_claim_after_a_blocked_automatic_send() -> Result<()> {
+    queued_sign_in(SignIn::Race)
+}
+
+#[test]
+fn agy_keeps_the_queue_running_when_login_finishes_before_the_recheck() -> Result<()> {
+    queued_sign_in(SignIn::Cleared)
+}
+
+#[test]
+fn agy_startup_auth_waits_for_login_when_steering_a_paused_queue() -> Result<()> {
+    queued_sign_in(SignIn::Steer)
+}
+
+fn queued_sign_in(scenario: SignIn) -> Result<()> {
+    let core = HcSession::start()?;
+    install(&core)?;
+    let grace = if matches!(scenario, SignIn::Confirmed) {
+        "3500"
+    } else {
+        "10000"
+    };
+    let (_proxy, _server, mut c) = control_through_proxy_with_env(
+        &core,
+        "hold-manager-start",
+        &[("TROUPE_STARTUP_AUTH_GRACE_MS", grace)],
+    );
+    let manager = configure_manager(&core, &mut c, "agy", sign_in_steps())?;
+    let session = held_start(&core, &mut c, &manager);
+    let id = &session["id"];
+    call(
+        &mut c,
+        "conversation.send",
+        json!({"sessionId":id,"text":"hello"}),
+    );
+    match scenario {
+        SignIn::Race => fs::write(core.root().join("proxy.sock.race"), "")?,
+        SignIn::Cleared => fs::write(core.root().join("proxy.sock.race"), "clear")?,
+        SignIn::Confirmed => fs::write(core.root().join("proxy.sock.hold-auth"), "")?,
+        SignIn::Steer => {
+            call(&mut c, "conversation.interrupt", json!({"sessionId":id}));
+        }
+        SignIn::Transient => {}
+    }
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let launched = c.wait_for_manager(session.clone(), MANAGER_LAUNCH_TIMEOUT);
+    wait_for_auth(&core, &launched);
+    let get = |c: &mut Client| call(c, "session.get", json!({"id":id}));
+    if matches!(scenario, SignIn::Cleared) {
+        login_before_recheck(&core)?;
+        wait_for_marker(&core, "proxy.sock.auth-checked");
+        let after = wait_within(
+            support::RPC_TIMEOUT,
+            || get(&mut c),
+            |s| s["queuePaused"] == true || s["queuedMessages"].is_null(),
+        );
+        assert_ne!(
+            after["queuePaused"], true,
+            "Release the claim and let the queue send again after login"
+        );
+        assert!(
+            !core.root().join("proxy.sock.retried").exists(),
+            "Defer automatic sends to the queue scheduler"
+        );
+        assert_delivered(&core, &mut c, &session);
+        return Ok(());
+    }
+    if matches!(scenario, SignIn::Steer) {
+        assert_eq!(get(&mut c)["queuePaused"], true);
+        c.send("conversation.queueSteer", json!({"sessionId":id}));
+        let early = c.try_receive(QUICK);
+        assert!(early.is_none(), "{early:?}");
+        fs::write(core.root().join("login"), "")?;
+        let reply = c.receive();
+        assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+        assert_delivered(&core, &mut c, &session);
+        assert!(get(&mut c)["queuedMessages"].is_null());
+        return Ok(());
+    }
+    if matches!(scenario, SignIn::Confirmed) {
+        wait_within(
+            support::RPC_TIMEOUT,
+            || get(&mut c),
+            |s| s["managerState"]["activity"]["reason"] == "auth",
+        );
+        assert_ne!(get(&mut c)["queuePaused"], true);
+        fs::write(core.root().join("proxy.sock.auth-release"), "")?;
+    }
+    if matches!(scenario, SignIn::Race) {
+        wait_for_marker(&core, "proxy.sock.blocked");
+    }
+    wait_for_marker(&core, "proxy.sock.auth-checked");
+    let queued = get(&mut c);
+    assert_eq!(queued["queuedMessages"][0]["text"], "hello");
+    assert_ne!(queued["queuePaused"], true);
+    assert_no_submission(&core, &mut c, &session);
+    assert!(state_db(
+        &core,
+        "SELECT armed AND NOT paused FROM conversation_queue_state WHERE session=?1",
+        id.as_str().unwrap()
+    ));
+    fs::write(core.root().join("login"), "")?;
+    wait_within(
+        support::RPC_TIMEOUT,
+        || get(&mut c),
+        |s| s["queuedMessages"].is_null(),
+    );
+    assert_delivered(&core, &mut c, &session);
+    Ok(())
+}
+
+#[test]
+fn startup_delivers_the_builtin_skill_but_keeps_the_short_invocation_in_chat() -> Result<()> {
+    for (cli, action) in [("claude", "init"), ("codex", "update"), ("agy", "init")] {
+        check_config_invocation(cli, action)?;
+    }
+    Ok(())
+}
+
+fn check_config_invocation(cli: &str, action: &str) -> Result<()> {
+    let marker = format!("in {action} mode.");
+    let submit = if cli == "agy" {
+        "PreInvocation"
+    } else {
+        "UserPromptSubmit"
+    };
+    let core = HcSession::start()?;
+    install(&core)?;
+    let (_proxy, _server, mut c) = control_through_proxy(&core, "hold-manager-start");
+    let manager = configure_manager(
+        &core,
+        &mut c,
+        cli,
+        json!([
+            {"state":"idle"},{"hook":"SessionStart"},
+            {"capture_input":"skill-wire","through":marker},{"user_from_input":"skill-wire"},
+            {"state":"working"},{"hook":submit},{"assistant":"scan complete"},
+            {"hook":"Stop"},{"state":"idle"},{"wait_input":true}
+        ]),
+    )?;
+    let session = held_start(&core, &mut c, &manager);
+    let text = format!("$troupe-config {action}");
+    let reply = quick_rpc(
+        &mut c,
+        "conversation.send",
+        json!({"sessionId":session["id"],"mode":"auto","text":text}),
+    );
+    assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+    fs::write(core.root().join("proxy.sock.release"), "")?;
+    let entries = history_until(&mut c, &session, |entries| {
+        entries
+            .iter()
+            .any(|e| e["content"]["text"] == "scan complete")
+    });
+    assert_eq!(
+        contents(&entries),
+        [said("user", &text), said("manager", "scan complete")]
+    );
+    let wire = fallback::capture(&core, "skill-wire");
+    assert!(wire.contains("trp guide get troupe-config"), "{wire}");
+    assert!(wire.contains(&marker), "{wire}");
     Ok(())
 }
 

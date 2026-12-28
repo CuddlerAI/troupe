@@ -34,6 +34,23 @@ test("the current Manager CLI offers its built-in commands before discovery", ()
   assert.deepEqual(localConversationSuggestions(snapshot, session, undefined).commands, []);
 });
 
+test("only Git Projects on a control plane with the built-in configuration Skill offer a matching action", async t => {
+  const scenario = skillScenario();
+  scenario.startSession();
+  const client = new ControlClient(scenario.control.open, "local-config");
+  t.after(() => client.stop());
+  await act(async () => client.start());
+  const snapshot = structuredClone(client.store.getState().snapshot);
+  const action = () => localConversationSuggestions(snapshot, snapshot.sessions[0]).configAction;
+  assert.equal(action(), undefined);
+  snapshot.builtInGuides = [{ ...snapshot.builtInGuides![0], topic: "troupe-config" }];
+  assert.equal(action(), "init");
+  snapshot.projects[0].repoConfigMode = "repo";
+  assert.equal(action(), "update");
+  snapshot.projects[0].directoryKind = "plain";
+  assert.equal(action(), undefined);
+});
+
 test("the local pack list follows the target Machine profile, with all enabled skills on an unregistered control Machine", async t => {
   const scenario = skillScenario();
   scenario.startSession();

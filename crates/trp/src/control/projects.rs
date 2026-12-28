@@ -9,6 +9,97 @@ use troupe_contract::{
     params::{DotTroupeRoleSummary, DotTroupeSummary},
 };
 
+pub(super) fn plain_folder(state: &State, project: &Project) -> Result<bool> {
+    if let Some(repo) = primary_repository(&project.config)
+        && let Some(core) = crate::db::machine_core(&state.store.db, &repo.machine_id)?
+        && let Some(kind) =
+            crate::db::cached_directory_kind(&state.store.db, &core, Path::new(&repo.path))?
+    {
+        return Ok(matches!(kind, crate::prepare::DirectoryKind::Plain));
+    }
+    Ok(project.directory_kind == Some(DirectoryKind::Plain))
+}
+
+pub(super) fn on_primary(state: &State, primary: &MachineId, target: &MachineId) -> Result<bool> {
+    if primary == target {
+        return Ok(true);
+    }
+    let db = &state.store.db;
+    let core = crate::db::machine_core(db, primary)?;
+    Ok(core.is_some() && core == crate::db::machine_core(db, target)?)
+}
+
+pub(super) fn check_plain_target(
+    state: &State,
+    primary: &MachineId,
+    target: &MachineId,
+) -> Result<(), Fault> {
+    if !on_primary(state, primary, target)? {
+        return Err(Fault::invalid(format!(
+            "Cross-Machine execution requires a Git repository. This plain folder runs on the primary Machine {}. Select a CLI Profile on that Machine instead of {}.",
+            primary.0, target.0
+        )));
+    }
+    Ok(())
+}
+
+pub(in crate::control) fn check_profile_order(
+    state: &State,
+    catalog: &Catalog,
+    project_id: &ProjectId,
+    profiles: impl IntoIterator<Item = CliProfileId>,
+) -> Result<(), Fault> {
+    let project = catalog.project(&project_id.0)?;
+    if plain_folder(state, &project)? {
+        let primary = &project.config.primary_machine_id;
+        for id in profiles {
+            let profile = catalog.profile(&id.0)?;
+            check_plain_target(
+                state,
+                primary,
+                resolve_profile_machine(&profile.config, primary),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::control) fn check_profile_edit(
+    state: &State,
+    catalog: &Catalog,
+    kind: crate::config::Kind,
+    op: &str,
+    args: &Value,
+) -> Result<(), Fault> {
+    use crate::config::Kind;
+    if !matches!(kind, Kind::Manager | Kind::Team) || !matches!(op, "create" | "update") {
+        return Ok(());
+    }
+    let project = if op == "create" {
+        decode(args["projectId"].clone())?
+    } else {
+        let id: String = decode(args["id"].clone())?;
+        if kind == Kind::Manager {
+            catalog.manager(&id)?.project_id
+        } else {
+            catalog
+                .team(&id)?
+                .project_id
+                .context("Team has no Project")?
+        }
+    };
+    let order = if kind == Kind::Manager {
+        decode::<troupe_contract::config::ManagerConfig>(args["config"].clone())?.cli_order
+    } else {
+        decode::<troupe_contract::config::TeamConfig>(args["config"].clone())?
+            .roles
+            .into_iter()
+            .flat_map(|role| role.cli_order)
+            .collect()
+    };
+    check_profile_order(state, catalog, &project, order)
+}
+
 fn archived_sessions(
     state: &State,
     catalog: &Catalog,

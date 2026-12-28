@@ -8,7 +8,7 @@ import { watchTerminal } from "../src/conversation-flow";
 import { editMessage, unsentMessages, sendMessage, sendsOnKey } from "../src/conversation-input";
 import type { ExplorerRoot } from "../src/generated/contract";
 import { SessionWorkspace } from "../src/session-workspace";
-import { sessionScenario } from "./session-scenario";
+import { replyingHistory, sessionScenario } from "./session-scenario";
 import { pane } from "./terminal-scenario";
 import { openWorkspace, press } from "./workspace-dom";
 
@@ -320,8 +320,25 @@ test("Summarize 100 KB output by default and count each thinking stream and suba
     { kind: "command", stepId: "toolu_4", command: "cat log", head: "b", tail: "d", truncated: true, omittedBytes: 300 });
   await scenario.control.until(() => client.store.getState().conversations[session.id]?.length === 7);
   const html = render();
-  assert.match(html, /class="step-summary">Thought · Ran 3 commands · Delegated 1 task/);
+  assert.match(html, /class="step-summary">Thought · Ran 3 commands · 1 subagent/);
   assert.doesNotMatch(html, /class="step-detail"|class="step-list"|Omitted ~|a{32768}|c{32768}/);
+});
+
+test("Keep the running command in Manager activity across pages containing a late subagent result", async t => {
+  const task = replyingHistory();
+  const { client, render } = await connect(t, task);
+  const count = () => client.store.getState().conversations["session:demo"]?.length;
+  function checkActivity() {
+    const [history, activity] = flowOf(render()).split('class="reply-progress"');
+    assert.ok(activity.includes("Running cargo test"), "The current command belongs in Manager activity");
+    assert.doesNotMatch(history, /Ran 1 command|Logs read/);
+    return history;
+  }
+  await task.control.until(() => count() === 100);
+  assert.doesNotMatch(checkActivity(), /1 subagent/);
+  await task.prepend();
+  await task.control.until(() => count() === 102);
+  assert.match(checkActivity(), /Check the logs.*1 subagent.*Run the checks/s);
 });
 
 test("Group subagent results with original steps even across turns", async t => {
@@ -338,7 +355,7 @@ test("Group subagent results with original steps even across turns", async t => 
     { ...result, stepId: "call_9", head: "Orphan" }, { kind: "manager", text: "All read", options: [] });
   await scenario.control.until(() => client.store.getState().conversations[session.id]?.length === 11);
   const flow = flowOf(render());
-  assert.match(flow, /Check.*class="step-summary">Delegated 3 tasks.*Waiting.*Continue.*All read/s);
+  assert.match(flow, /Check.*class="step-summary">3 subagents.*Waiting.*Continue.*All read/s);
   assert.equal(flow.split('class="step-summary"').length, 2);
   assert.doesNotMatch(flow, /Orphan|Final result|Docs ok/);
 });
@@ -369,7 +386,7 @@ test("Codex history orders steps, subagent results, clickable questions, notices
     { kind: "prompt", promptKind: "question", text: "Next?", options: ["Tests", "Docs"], action: { kind: "sendText" } },
     { user: "<hc>t3 finished</hc>" }, { kind: "divider", reason: "compaction" }, { kind: "manager", text: "Received", options: [] });
   await scenario.control.until(() => client.store.getState().conversations[session.id]?.length === 10);
-  assert.match(flowOf(render()), /Check build.*class="step-summary">Thought · Ran 1 command · Delegated 1 task.*Build ok.*<aside class="conversation-prompt"><strong>Question<\/strong><div class="markdown-content"><p>Next\?<\/p><\/div><div class="conversation-options"><button type="button">Tests<\/button><button type="button">Docs<\/button><\/div><\/aside>.*hc notice.*Context compacted.*Received/s);
+  assert.match(flowOf(render()), /Check build.*class="step-summary">Thought · Ran 1 command · 1 subagent.*Build ok.*<aside class="conversation-prompt"><strong>Question<\/strong><div class="markdown-content"><p>Next\?<\/p><\/div><div class="conversation-options"><button type="button">Tests<\/button><button type="button">Docs<\/button><\/div><\/aside>.*hc notice.*Context compacted.*Received/s);
 });
 
 test("agy history orders steps, subagent results, terminal question cards and notices", async t => {
@@ -386,7 +403,7 @@ test("agy history orders steps, subagent results, terminal question cards and no
       action: { kind: "openTerminal", terminal: { machineId: "machine:primary", hcTerminalId: "primary/m1" } } },
     { kind: "manager", text: "Build ok", options: [] }, { user: "<hc>t3 finished</hc>" }, { kind: "manager", text: "Received", options: [] });
   await scenario.control.until(() => client.store.getState().conversations[session.id]?.length === 9);
-  assert.match(flowOf(render()), /Check build.*class="step-summary">Thought · Ran 1 command · Delegated 1 task.*<aside class="conversation-prompt"><strong>Question<\/strong><div class="markdown-content"><p>Next\?<\/p><\/div><ul><li>Tests<\/li><li>Docs<\/li><\/ul><button type="button" class="btn btn-sm">Open terminal<\/button><\/aside>.*Build ok.*hc notice.*Received/s);
+  assert.match(flowOf(render()), /Check build.*class="step-summary">Thought · Ran 1 command · 1 subagent.*<aside class="conversation-prompt"><strong>Question<\/strong><div class="markdown-content"><p>Next\?<\/p><\/div><ul><li>Tests<\/li><li>Docs<\/li><\/ul><button type="button" class="btn btn-sm">Open terminal<\/button><\/aside>.*Build ok.*hc notice.*Received/s);
 });
 
 test("Group consecutive Manager steps before the first user turn", async t => {

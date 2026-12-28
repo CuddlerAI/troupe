@@ -20,9 +20,29 @@ fn watch_ref(name: &str) {
     }
 }
 
+fn valid_repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && !part.contains("..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn main() {
     println!("cargo::rerun-if-env-changed=TROUPE_BUILD_COMMIT");
     println!("cargo::rerun-if-env-changed=TROUPE_BUILD_CHANNEL");
+    println!("cargo::rerun-if-env-changed=TROUPE_RELEASE_REPO");
+    let repo = env::var_os("TROUPE_RELEASE_REPO")
+        .unwrap_or_else(|| "CuddlerAI/troupe".into())
+        .into_string()
+        .expect("TROUPE_RELEASE_REPO must be ASCII");
+    assert!(
+        repo.split_once('/')
+            .is_some_and(|(owner, name)| valid_repo_part(owner) && valid_repo_part(name)),
+        "TROUPE_RELEASE_REPO must be owner/repo using letters, digits, '.', '_' or '-' without '..'"
+    );
+    println!("cargo::rustc-env=TROUPE_RELEASE_REPO={repo}");
     let sha = env::var("TROUPE_BUILD_COMMIT").unwrap_or_else(|_| {
         watch_ref("HEAD");
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {

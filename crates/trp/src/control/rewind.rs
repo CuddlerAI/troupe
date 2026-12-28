@@ -362,7 +362,11 @@ async fn prepare_input(
     on: Option<&str>,
     created: &mut Option<CreatedFile>,
 ) -> Result<(Option<Resume>, String)> {
-    let message = conversation::with_quote_and_paths(&plan.text, &plan.files, None);
+    let message = conversation::with_quote_and_paths(
+        conversation::built_in_skill_prompt(&plan.text),
+        &plan.files,
+        None,
+    );
     let Some(history) = &plan.history else {
         return Ok((None, message));
     };
@@ -552,9 +556,22 @@ async fn submit(
     new: &Replacement<'_>,
 ) -> Result<Session, Fault> {
     let addr = &new.terminal.hc_terminal_id;
-    conversation::wait_ready(peer, addr, false).await?;
+    let mut input = conversation::ManagerInput::new(
+        state,
+        &plan.session,
+        Some(&plan.profile.config.cli),
+        false,
+    );
+    input.wait_ready(peer, addr).await?;
     peer.set_io_timeout(Duration::from_secs(90));
-    conversation::send_input(peer, addr, &new.wire, conversation::INPUT_WAIT, || Ok(true)).await?;
+    conversation::send_input(
+        peer,
+        addr,
+        &new.wire,
+        conversation::INPUT_WAIT,
+        conversation::InputRetry::Manager(input),
+    )
+    .await?;
     let mut s = state.borrow_mut();
     let tx = s.store.db.transaction()?;
     let (session, discarded) = commit(&tx, plan, new)?;

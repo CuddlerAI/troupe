@@ -7,7 +7,8 @@ import { RESIZE_KEY_LARGE_STEP } from "../../src/pane-resize";
 import { FakeControl, FakeRpcError, type TranscriptRecord } from "../fake-control";
 import { sessionScenario } from "../session-scenario";
 import { pane } from "../terminal-scenario";
-import { checkBrandMark, checkSidebarFooter, checkUiBaseline, taskMenuItem, usesColorToken, withLayoutBrowser } from "./browser";
+import { checkBrandMark, checkSidebarFooter, checkUiBaseline, eachWindow, taskMenuItem, usesColorToken, withLayoutBrowser } from "./browser";
+import { addProfile } from "./workspace-showcase";
 
 const client = resolve(__dirname, "../../..");
 const args = process.argv.slice(2);
@@ -1486,9 +1487,9 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   const steps = flow.locator(".conversation-steps");
   const summaryButton = steps.locator(":scope > button");
   const summaryText = await summaryButton.textContent();
-  assert.match(summaryText ?? "", /Read 14 files/i, "Count the fourteen read steps as files in the collapsed summary.");
-  assert.match(summaryText ?? "", /Ran 3 commands/i, "Count all three command steps in the collapsed summary.");
+  assert.match(summaryText ?? "", /Ran 17 commands/i, "Count every command once, including the fourteen reads.");
   await summaryButton.click();
+  await steps.locator('[data-kind="command"] > button').click();
   const historyPanel = steps.getByLabel("Conversation steps");
   await checkStepPanel(historyPanel, true);
   for (const state of ["Interrupted", "Running in background"]) {
@@ -1502,7 +1503,7 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   await shot("steps");
   await summaryButton.click();
   await historyPanel.waitFor({ state: "hidden" });
-  step("Semantic step summaries expand into a bounded, scrollable list with interruption and background states");
+  step("Command groups expand into a bounded, scrollable list with interruption and background states");
 
   await box.fill("Draft text");
   const card = flow.locator(".conversation-prompt");
@@ -1665,9 +1666,12 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   await jump.waitFor({ state: "hidden" });
   const currentSteps = progress.getByRole("button", { name: "Toggle current steps", exact: true });
   await currentSteps.click();
+  await progress.locator('.trace-node[data-kind="command"] > button').click();
   const currentPanel = progress.getByLabel("Conversation steps");
   await checkStepPanel(currentPanel);
-  await currentPanel.getByText("Running", { exact: true }).waitFor();
+  const badge = currentPanel.getByText("Running", { exact: true });
+  await badge.waitFor();
+  assert.ok(await usesColorToken(badge, "color", "--blue-foreground"), "Running commands use active blue");
   const runningRead = currentPanel.getByRole("button", { name: /current-task\.ts/i });
   await runningRead.click();
   await currentPanel.locator(".step-detail").getByText("Read src/current-task.ts", { exact: true }).waitFor();
@@ -2035,7 +2039,120 @@ async function check(page: Page, size: string, scenario: ReturnType<typeof sessi
   await checkProjectActions(page, size, scenario);
 }
 
+async function checkTurnTrace() {
+  let task: ReturnType<typeof sessionScenario>;
+  await eachWindow(() => {
+    task = sessionScenario();
+    const start = Date.now() - 47000;
+    const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+    addProfile(task, { machine: "gpu-box-01-prod-01-accelerator-remote-machine", model: "gpt-5.4-codex-2026-03-05-extra-long-context" });
+    task.update({ name: "Check the release build", currentProfileId: "cli-profile:dev",
+      conversationState: { kind: "replying" }, replyStartedAt: at(0),
+      managerState: { kind: "known", activity: { kind: "working" } } });
+    const commands = ["git status", "npm test", "npm run lint", "npm run build", "git diff --check", "npm test -- --runInBand"];
+    task.transcribe({ user: "Check the release build and investigate the failed test." },
+      { kind: "thought", stepId: "plan", text: "Compare a clean run with the failing build." },
+      { kind: "progress", stepId: "update", text: "The build passed. I’m checking whether the timeout is reproducible." },
+      ...commands.map((command, index) => ({ kind: "command" as const, stepId: "run-" + index, command, failed: index === 1,
+        head: index === 1 ? "Test timed out" : "OK", truncated: false, omittedBytes: 0,
+        startedAt: at(index), finishedAt: at(index + 10) })),
+      { kind: "subagent", stepId: "review", text: "/root/feedback" });
+    return task.control;
+  }, async (page, size, out) => {
+    const live = page.locator(".reply-progress");
+    const trace = page.locator(".trace-rail");
+    const completed = page.locator(".conversation-steps");
+    await live.getByText("Delegating /root/feedback", { exact: true }).waitFor();
+    assert.equal(await completed.count(), 0, "Keep this reply's commands in the live trace");
+    assert.equal(await live.locator(".step-summary").textContent(), "Thought · 1 update · Ran 6 commands · 1 subagent");
+    if (size === "800x600") {
+      await page.getByRole("separator", { name: "Resize sidebar", exact: true }).press("Home");
+      assert.equal((await page.locator("aside.sidebar").boundingBox())!.width, 200);
+    }
+    const capture = async (state: string, target: Locator) => {
+      for (const theme of ["dark", "light"] as const) {
+        const name = "turn-trace-" + size + "-" + theme + "-" + state;
+        await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+        await page.locator('html[data-theme="' + theme + '"]').waitFor();
+        const hover = async (button: Locator, label: string) => {
+          await button.hover();
+          assert.ok(await button.evaluate(node => node.matches(":hover")), name + " " + label);
+          await checkUiBaseline(page, name + "-" + label + "-hover");
+        };
+        if (state === "collapsed") await hover(completed.locator(":scope > button"), "overview");
+        if (state === "expanded") {
+          await hover(trace.locator('[data-kind="command"] > button'), "commands");
+          await hover(trace.locator('[data-kind="subagent"] > button'), "report");
+        }
+        if (state === "live-expanded") {
+          assert.ok(await usesColorToken(trace.locator(".reply-pulse"), "backgroundColor", "--blue"), name + " active dot must use --blue");
+          assert.ok(await usesColorToken(live.locator(".reply-status .reply-pulse"), "backgroundColor", "--blue"));
+        }
+        await page.mouse.move(0, 0);
+        await target.evaluate((el, align) => el.scrollIntoView({ block: align }), state === "report" ? "start" as const : "center" as const);
+        await checkUiBaseline(page, name);
+        assert.ok(await target.evaluate(el => [el, ...el.querySelectorAll("button, .trace-node, .step-summary, .step-label")]
+          .every(it => it.scrollWidth <= it.clientWidth + 1)), name + " must fit without horizontal clipping");
+        await page.screenshot({ path: join(out, name + ".png"), animations: "disabled" });
+      }
+    };
+    assert.equal(await trace.count(), 0);
+    await capture("live", live);
+    await live.getByRole("button", { name: "Toggle current steps" }).click();
+    const pulse = trace.locator('[data-kind="subagent"] .reply-pulse');
+    await pulse.waitFor();
+    await capture("live-expanded", live);
+    assert.equal(await pulse.evaluate(el => getComputedStyle(el).animationName), "none");
+    task.transcribe({ kind: "subagentResult", stepId: "review", head: "The test passed in isolation. No build errors found.",
+      durationMs: 18000, truncated: false, omittedBytes: 0 },
+      { reply: "The release build passed. The timing test passed on retry.", replyDurationMs: 59000 });
+    task.update({ conversationState: { kind: "ready" }, replyStartedAt: null, managerState: { kind: "known", activity: { kind: "idle" } } });
+    await completed.waitFor();
+    assert.equal(await live.count(), 0);
+    assert.equal(await trace.count(), 0);
+    assert.equal(await page.locator(".msg-manager-meta").count(), 1);
+    const names = page.locator(".msg-manager-meta :is(.host-chip, .model-id)");
+    assert.equal(await names.count(), 2);
+    assert.ok(await names.evaluateAll(labels => labels.every(el => el.scrollWidth <= el.clientWidth + 1)),
+      "Wrap long Machine and model names in the Manager header");
+    await capture("collapsed", completed);
+    await completed.locator(":scope > button").click();
+    const update = trace.locator(".trace-update p");
+    assert.ok(await usesColorToken(update, "color", "--muted-foreground"));
+    assert.equal(await update.evaluate(el => getComputedStyle(el).fontSize), "12px");
+    const avatar = (await page.locator(".msg-manager-meta .role-avatar").boundingBox())!;
+    const dot = (await trace.locator(".trace-dot").first().boundingBox())!;
+    assert.equal(avatar.width, 20);
+    assert.equal(dot.x + dot.width / 2, avatar.x + avatar.width / 2);
+    assert.equal(await trace.evaluate(el => getComputedStyle(el, "::before").width), "2px");
+    await capture("expanded", completed);
+    await trace.getByRole("button", { name: /View report/ }).click();
+    await trace.getByText(/No build errors found/).waitFor();
+    await capture("report", completed);
+    assert.deepEqual(await trace.evaluate(el => {
+      const css = getComputedStyle(el);
+      return [css.gap, css.marginTop];
+    }), ["8px", "8px"]);
+    const icons = trace.locator("button svg");
+    assert.ok(await icons.count() > 0);
+    assert.ok(await icons.evaluateAll(nodes => nodes.every(el => el.classList.contains("troupe-icon")
+      && [14, 16, 18].includes(el.getBoundingClientRect().width))), "Use standard Icon sizes for trace controls");
+    const longPath = "/root/" + "investigation/".repeat(20) + "feedback";
+    task.transcribe({ user: "Review the failure" }, { kind: "subagent", stepId: "nested", text: longPath },
+      { kind: "subagentResult", stepId: "nested", head: "All clear", truncated: false, omittedBytes: 0 },
+      { reply: "Done", replyDurationMs: 3000 });
+    const nested = completed.nth(1);
+    await nested.locator(":scope > button").click();
+    await nested.getByRole("button", { name: /View report/ }).click();
+    const detail = nested.locator(".step-detail p");
+    assert.equal(await detail.textContent(), longPath);
+    assert.ok(await detail.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().height > 32));
+    await checkUiBaseline(page, "turn-trace-" + size + "-long-path");
+  });
+}
+
 async function main() {
+  await checkTurnTrace();
   await withLayoutBrowser(out, async browser => {
     for (const [width, height] of sizes) {
       const size = width + "x" + height;

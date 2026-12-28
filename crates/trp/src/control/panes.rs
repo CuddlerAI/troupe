@@ -357,7 +357,7 @@ fn role_target(
     };
     Ok(worktrees::first_machine(
         s,
-        &project.config.primary_machine_id,
+        &project,
         &wt.primary_machine_id,
         profiles,
         &member.cli_order,

@@ -77,21 +77,22 @@ test("discovery and profile validation agree on display characters and the 96-co
   }
 });
 
-test("status uses a bounded, shell-free command and skips missing candidates in order", async () => {
-  for (const platform of ["darwin", "linux", "win32"] as const) {
-    const calls: string[] = [];
+test("status probes missing candidates in order without a shell and forces CLI mode only on macOS", async () => {
+  const env = Object.freeze({ HOME: "/Users/test", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" });
+  const limits = { timeout: 5000, maxBuffer: 4 * 1024 * 1024, shell: false };
+  const macOptions = { ...limits, env: { ...env, TAILSCALE_BE_CLI: "true" } };
+  for (const [platform, files, expected] of [
+    ["darwin", ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"], macOptions],
+    ["linux", ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"], limits],
+    ["win32", ["tailscale"], limits],
+  ] as const) {
+    const calls: unknown[] = [];
     const result = await readTailscaleStatus(async (file, args, options) => {
-      calls.push(file);
-      assert.deepEqual(args, ["status", "--json"]);
-      assert.deepEqual(options, { timeout: 5000, maxBuffer: 4 * 1024 * 1024, shell: false });
+      calls.push({ file, args, options });
       throw Object.assign(Error(), { code: "ENOENT" });
-    }, platform);
+    }, platform, env);
     assert.deepEqual(result, { status: "notInstalled" });
-    assert.deepEqual(calls, {
-      darwin: ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"],
-      linux: ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"],
-      win32: ["tailscale"],
-    }[platform]);
+    assert.deepEqual(calls, files.map(file => ({ file, args: ["status", "--json"], options: expected })));
   }
   const result = await readTailscaleStatus(async file => {
     if (file === "tailscale") throw Object.assign(Error(), { code: "ENOENT" });
@@ -101,13 +102,16 @@ test("status uses a bounded, shell-free command and skips missing candidates in 
   assert.deepEqual(result, { status: "ready", magicDnsEnabled: false, peers: [] });
 });
 
-test("macOS tries the Tailscale app when the CLI on PATH cannot reach tailscaled", async () => {
+test("macOS overrides GUI mode only for the child when falling back to the Tailscale app", async () => {
+  const env = { TAILSCALE_BE_CLI: "false" };
   const calls: string[] = [];
-  const result = await readTailscaleStatus(async file => {
+  const result = await readTailscaleStatus(async (file, _args, options) => {
     calls.push(file);
     if (file === "tailscale") throw Object.assign(Error(), { code: 1, stderr: "failed to connect to local tailscaled" });
+    if (options.env?.TAILSCALE_BE_CLI !== "true") return { stdout: "The Tailscale GUI failed to start" };
     return { stdout: '{"BackendState":"Running"}' };
-  }, "darwin");
+  }, "darwin", env);
+  assert.equal(env.TAILSCALE_BE_CLI, "false");
   assert.equal(result.status, "ready", "On macOS keep probing the other installation paths after a stopped daemon");
   assert.deepEqual(calls, ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]);
 });

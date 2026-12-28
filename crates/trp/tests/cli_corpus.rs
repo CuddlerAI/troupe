@@ -89,3 +89,23 @@ fn cli_corpus_hook_callbacks_keep_the_event_and_its_fields() {
         assert_eq!(fields, expected, "{event}");
     }
 }
+
+#[test]
+fn cli_corpus_codex_rollout_ownership_requires_one_complete_bounded_header() {
+    use hook::CodexHeader;
+    let parent = include_bytes!("fixtures/codex/parent-rollout.jsonl");
+    let child = include_bytes!("fixtures/codex/child-rollout.jsonl");
+    let owner = "11111111-1111-4111-8111-111111111111".to_owned();
+    assert_eq!(hook::codex_header(parent), CodexHeader::Main(owner.clone()));
+    assert_eq!(hook::codex_header(child), CodexHeader::Child(Some(owner)));
+    assert_eq!(
+        hook::codex_header(child.trim_ascii_end()),
+        CodexHeader::Pending
+    );
+    assert_eq!(hook::codex_header(b"{broken\n"), CodexHeader::Invalid);
+    let mut header = vec![b' '; transcript::READ_LIMIT - child.len()];
+    header.extend_from_slice(child);
+    assert!(matches!(hook::codex_header(&header), CodexHeader::Child(_)));
+    header.insert(0, b' ');
+    assert_eq!(hook::codex_header(&header), CodexHeader::Invalid);
+}

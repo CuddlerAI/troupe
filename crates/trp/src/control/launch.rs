@@ -523,7 +523,11 @@ pub(super) async fn manager(
     let git_checkout;
     let mut integration = project.config.integration_branch.as_str();
     let synced_integration;
-    let repo = if machine == &project.config.primary_machine_id {
+    let primary = &project.config.primary_machine_id;
+    let on_primary = machine == primary
+        || (projects::on_primary(&state.borrow(), primary, machine)?
+            && projects::plain_folder(&state.borrow(), project)?);
+    let repo = if on_primary {
         &primary_repo.path
     } else {
         let mut repository_peer = Peer::bounded(Duration::from_secs(60)).await?;
@@ -588,7 +592,7 @@ pub(super) async fn manager(
         .await?,
     )?;
     attempt.check()?;
-    if !rewinding && machine == &project.config.primary_machine_id {
+    if !rewinding && on_primary {
         worktrees::record_directory_kind(
             &state.borrow().store.db,
             core,
@@ -1747,6 +1751,13 @@ async fn run(state: &Shared, id: &PaneId, generation: i64, clock: &LaunchClock) 
     };
     let (profile_index, profile) = (live.index, &live.profile);
     let target = resolve_profile_machine(&profile.config, &fallback);
+    let target = if plan.plain_directory
+        && projects::on_primary(&state.borrow(), &wt.primary_machine_id, target)?
+    {
+        &wt.primary_machine_id
+    } else {
+        target
+    };
     let waiting_for_login =
         profile_order::login_required(&state.borrow(), target, &profile.config.cli);
     pane = store::get(&state.borrow().store.db, "pane", &id.0)?;

@@ -4,6 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -14,7 +15,24 @@ use tempfile::{NamedTempFile, TempPath};
 #[cfg(test)]
 mod release_binary;
 
-const RELEASES: &str = "https://github.com/CuddlerAI/troupe/releases/download";
+const REPO: &str = env!("TROUPE_RELEASE_REPO");
+const RELEASES: &str = concat!(
+    "https://github.com/",
+    env!("TROUPE_RELEASE_REPO"),
+    "/releases/download"
+);
+
+fn gh_paths(home: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::from("gh")];
+    if let Some(home) = home.map(Path::new).filter(|path| path.is_absolute()) {
+        paths.push(home.join(".local/bin/gh"));
+    }
+    #[cfg(target_os = "macos")]
+    paths.extend(["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].map(PathBuf::from));
+    #[cfg(not(target_os = "macos"))]
+    paths.extend(["/usr/local/bin/gh", "/usr/bin/gh"].map(PathBuf::from));
+    paths
+}
 
 pub(super) struct Artifact {
     pub file: File,
@@ -70,18 +88,44 @@ fn download(mirror: Option<&str>, tag: &str, name: &str, destination: &Path) -> 
         .arg(destination)
         .arg("--")
         .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     if output.is_ok_and(|status| status.success()) {
         return Ok(());
     }
     if mirror.is_none()
-        && BlockingCommand::new("gh")
+        && download_with_gh(
+            gh_paths(env::var_os("HOME").as_deref())
+                .into_iter()
+                .map(BlockingCommand::new),
+            tag,
+            name,
+            destination,
+        )
+    {
+        return Ok(());
+    }
+    anyhow::bail!(DownloadFailed(format!(
+        "could not download {name} for {tag}"
+    )))
+}
+
+fn download_with_gh(
+    candidates: impl IntoIterator<Item = BlockingCommand>,
+    tag: &str,
+    name: &str,
+    destination: &Path,
+) -> bool {
+    for mut command in candidates {
+        match command
             .args([
                 "release",
                 "download",
                 tag,
                 "--repo",
-                "CuddlerAI/troupe",
+                REPO,
                 "--pattern",
                 name,
                 "--clobber",
@@ -90,15 +134,16 @@ fn download(mirror: Option<&str>, tag: &str, name: &str, destination: &Path) -> 
             .arg(destination)
             .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok_and(|s| s.success())
-    {
-        return Ok(());
+        {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Ok(status) => return status.success(),
+            Err(_) => return false,
+        }
     }
-    anyhow::bail!(DownloadFailed(format!(
-        "could not download {name} for {tag}"
-    )))
+    false
 }
 
 fn checksum_entry(line: &str) -> Option<(&str, &str)> {

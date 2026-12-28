@@ -3,18 +3,11 @@ import { createPortal } from "react-dom";
 import { Icon } from "./icons";
 import type { ControlConnections } from "./connection-status";
 import { encodePairingCode } from "./control-profiles";
-import { ProfileEditor, ProfileNotice, sshAddress } from "./control-profile-editor";
+import { ManageConnections, ProfileNotice, sshAddress, switchChoices } from "./control-profile-editor";
+import { LocalPairingNote, switchProfile } from "./local-control";
 import { useEscapeHandler } from "./escape-stack";
-import { ModalDialog } from "./modal-dialog";
 import { useOverlayPresence } from "./overlay-guard";
 import type { Notify } from "./toast-stack";
-
-function ManageConnections({ control, close }: { control: ControlConnections; close(): void }) {
-  return createPortal(<ModalDialog className="sm" aria-label="Manage connections" onDismiss={close}>
-    <header className="modal-head"><strong>Manage connections</strong><button className="btn-secondary btn-sm" onClick={close}>Close</button></header>
-    <div className="modal-body"><ProfileNotice state={control.state} /><ProfileEditor control={control} onConnect={close} /></div>
-  </ModalDialog>, document.body);
-}
 
 export function ControlSwitcher({ control, onNotify }: { control: ControlConnections; onNotify: Notify }) {
   const { state, controlHostName } = control;
@@ -58,18 +51,25 @@ export function ControlSwitcher({ control, onNotify }: { control: ControlConnect
     } catch { onNotify("Clipboard unavailable. Copy the pairing code manually.", "error", code); }
   }
   async function select(id: string) {
+    const source = menu.current;
     setBusy(true);
     setError("");
-    try { control.onChanged(await control.api.selectProfile(id)); dismiss(); }
-    catch (err) { setError(err instanceof Error ? err.message : "Could not switch control planes."); }
+    try {
+      const switched = await switchProfile(control, id);
+      if (source !== menu.current) return;
+      dismiss();
+      if (!switched) setManage(true);
+    }
+    catch (err) { if (source === menu.current) setError(err instanceof Error ? err.message : "Could not switch control planes."); }
     finally { setBusy(false); }
   }
-  const { target, override, profiles, activeProfileId } = state;
+  const { target, override, activeProfileId } = state;
+  const local = target?.kind === "local";
   const name = target?.name ?? "Custom command";
-  const host = [controlHostName, target?.host].find(value => value && value !== name);
+  const host = local ? "Local" : [controlHostName, target?.host].find(value => value && value !== name);
   const dot = <span className={`dot ${override ? "dot-amber" : "dot-green"}`} aria-hidden="true" />;
   return <>
-    <button ref={trigger} className="conn-badge control-trigger" aria-label="Control plane connection"
+    <button ref={trigger} className={`conn-badge control-trigger${local ? " local-trigger" : ""}`} aria-label="Control plane connection"
       aria-haspopup="dialog" aria-expanded={!!anchor} title={`Connected to ${name}`}
       onClick={() => {
         if (anchor) { dismiss(); return; }
@@ -90,20 +90,22 @@ export function ControlSwitcher({ control, onNotify }: { control: ControlConnect
           {dot}<strong title={name}>{name}</strong><small>{override ? "Override" : "Connected"}</small>
         </div>
         {(controlHostName || target) && <dl className="control-menu-meta">
-          {controlHostName && <><dt>Host</dt><dd>{controlHostName}</dd></>}
-          {target && <><dt>SSH</dt><dd>{sshAddress(target)}</dd></>}
+          {local && <><dt>Mode</dt><dd>Direct local</dd></>}
+          {(controlHostName || local) && <><dt>Host</dt><dd>{controlHostName ?? target?.host}</dd></>}
+          {local && <><dt>Service</dt><dd>Background service</dd></>}
+          {!local && target && <><dt>SSH</dt><dd>{sshAddress(target)}</dd></>}
           {target?.proxyJump && <><dt>Jump</dt><dd>{target.proxyJump}</dd></>}
         </dl>}
         <ProfileNotice state={state} />
-        {override === "TROUPE_CONTROL_COMMAND" ? <p>This command has no shareable SSH address.</p> :
+        {local ? <LocalPairingNote /> : override === "TROUPE_CONTROL_COMMAND" ? <p>This command has no shareable SSH address.</p> :
           <><button className="btn-secondary btn-sm" onClick={copy}><Icon name="copy" size={14} />Copy pairing code</button>
             <small>Host details only — no SSH keys or tokens.</small></>}
       </div>
-      {profiles.some(profile => profile.id !== activeProfileId) && <div className="control-menu-section">
+      <div className="control-menu-section">
         <h3>Switch control plane</h3>
-        {profiles.map(profile => {
+        {switchChoices(state).map(profile => {
           const current = !override && profile.id === activeProfileId;
-          const address = sshAddress(profile);
+          const address = profile.address;
           return <button className="control-menu-item" key={profile.id} aria-current={current || undefined}
             aria-label={current ? undefined : `Switch to ${profile.name}`} disabled={current || !!override || busy}
             onClick={() => void select(profile.id)}>
@@ -111,7 +113,7 @@ export function ControlSwitcher({ control, onNotify }: { control: ControlConnect
             {current && <Icon name="check" size={14} />}
           </button>;
         })}
-      </div>}
+      </div>
       {error && <span role="alert">{error}</span>}
       <div className="control-menu-foot">
         <button onClick={() => { dismiss(); setManage(true); }}><Icon name="sliders" size={14} />Manage connections...</button>
